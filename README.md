@@ -323,10 +323,11 @@ It prints one line of JSON:
   (see Exit status), so a printed plan is never `error`.
 - **History.** `history` comes next, and says why. It is `ok` when the
   store was read, with or without runs, or was missing and has just
-  been created empty (with its directory, as `ingest` would). It is `error` when the store could not be used: it
-  was missing and could not be created, or it exists but cannot be read,
-  is corrupt, or is not a greenshift store. An existing store is only
-  read, never migrated or written.
+  been created empty (with its directory, as `ingest` would). It is
+  `error` when the store could not be used: it was missing and could not
+  be created, or it exists but cannot be read, is corrupt, or is not a
+  greenshift store. An existing store is only read, never migrated or
+  written.
 - **Tests.** A test is its `suite` and `name`, both required strings
   (the suite may be empty), compared exactly with the store's suite and
   name as ingested. Other members are ignored, blank lines are skipped,

@@ -203,10 +203,11 @@ impl std::fmt::Display for Status {
 
 impl Plan<'_> {
     /// `{"status":"ok","history":"ok","rich":[{"suite":...,"name":...},...],"poor":[...]}`
-    /// on one line, members in that order: `status` ([`HistoryState::status`])
-    /// and `history` come first, as they say how to read the groups. Strings are JSON-escaped, every control
-    /// and invisible character included, so the plan is one line and no
-    /// such character reaches a terminal raw.
+    /// on one line, members in that order: `status`
+    /// ([`HistoryState::status`]) and `history` come first, as they say
+    /// how to read the groups. Strings are JSON-escaped, every control and
+    /// invisible character included, so the plan is one line and no such
+    /// character reaches a terminal raw.
     pub fn to_json(&self, history: HistoryState) -> String {
         let group = |tests: &[&InventoryTest]| {
             let tests: Vec<String> = tests
