@@ -1796,3 +1796,85 @@ fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
         );
     }
 }
+
+#[test]
+fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_branch() {
+    for forge in ["github", "forgejo"] {
+        let dir = project(VAELII);
+        let (workflow, text) = written(dir.path(), forge);
+        let test = &workflow["jobs"]["test"];
+        assert_eq!(test["timeout-minutes"], 120, "{forge}");
+        assert_eq!(
+            test["concurrency"],
+            serde_json::json!({
+                "group": "greenshift-test-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}"
+            }),
+            "{forge}"
+        );
+        assert!(
+            text.contains("The test job stops after 120 minutes"),
+            "{forge}: {text}"
+        );
+        // The publisher keeps its own group, never cancelled.
+        assert_eq!(
+            workflow["jobs"]["publish"]["concurrency"]["cancel-in-progress"],
+            false
+        );
+        let dir = project(VAELII);
+        init(
+            dir.path(),
+            &[
+                "--ci",
+                forge,
+                "--release",
+                RELEASE,
+                "--sha256",
+                SHA256,
+                "--timeout-minutes",
+                "45",
+            ],
+        )
+        .assert()
+        .success();
+        let path = if forge == "forgejo" {
+            FORGEJO_WORKFLOW
+        } else {
+            WORKFLOW
+        };
+        assert_eq!(
+            yaml(&dir.path().join(path))["jobs"]["test"]["timeout-minutes"],
+            45
+        );
+        let text = words(&read(dir.path(), path));
+        assert!(
+            text.contains("Give it the same --timeout-minutes too"),
+            "{text}"
+        );
+        assert!(
+            text.contains("The test job stops after 45 minutes"),
+            "{text}"
+        );
+    }
+    let dir = project(VAELII);
+    for bad in ["0", "-1", "abc", "", "1.5"] {
+        init(
+            dir.path(),
+            &[
+                "--ci",
+                "--release",
+                RELEASE,
+                "--sha256",
+                SHA256,
+                "--timeout-minutes",
+                bad,
+            ],
+        )
+        .assert()
+        .code(2);
+    }
+    init(dir.path(), &["--timeout-minutes", "45"])
+        .assert()
+        .code(2);
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+}

@@ -192,6 +192,12 @@ pub struct InitLeinArgs {
     #[arg(long, value_name = "FILE", requires = "ci")]
     pub test_args_file: Option<crate::init::lein::TestArgsFile>,
 
+    /// How long the workflow's test job may run before the forge stops
+    /// it, in minutes. Default: 120.
+    #[arg(long, value_name = "MINUTES", requires = "ci",
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub timeout_minutes: Option<u32>,
+
     /// Replace a :greenshift selector or a workflow that exists and differs.
     #[arg(long)]
     pub force: bool,
@@ -745,6 +751,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             setup: args.setup.as_ref(),
             test_args: args.test_args_file.as_ref(),
             push: &push,
+            timeout_minutes: args.timeout_minutes,
         };
         actions.extend(init::decide(
             root,

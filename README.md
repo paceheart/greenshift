@@ -631,7 +631,8 @@ error, such as a missing or malformed `--release` or `--sha256`.
 greenshift init lein [--force] [--project-dir DIR]
                      [--ci [github|forgejo] --release TAG --sha256 HEX
                       [--runs-on LABEL] [--java-version VERSION]
-                      [--setup CMD] [--test-args-file FILE]]
+                      [--setup CMD] [--test-args-file FILE]
+                      [--timeout-minutes MINUTES]]
 ```
 
 `init lein` sets a Leiningen project up for `greenshift run lein`. Run it
@@ -666,7 +667,13 @@ and commit what it changes:
   it or is `ci`; `init` copies its `on.push.branches` list when every
   such workflow that has one has the same. The default branch is the
   one `origin/HEAD` names, or `main` when git names none. The workflow's
-  header says which it chose and why; to change it, edit `branches`. `--release` and `--sha256`
+  header says which it chose and why; to change it, edit `branches`.
+  The test job stops after `--timeout-minutes` (default 120), not the
+  forge's own limit, and runs one at a time on each branch: a push
+  cancels the run still going on its branch, but on the default branch,
+  where each run goes on to publish the history (there, as the forge
+  keeps one run waiting, a newer push replaces a run that has not
+  started yet). `--release` and `--sha256`
   pin the greenshift release as for `init nextest`, and are required with
   `--ci`; the release must be one with `run lein`, later than v0.2.0.
   Without `--sha256`, `init` prints the command that fetches it, as
@@ -728,7 +735,8 @@ and commit what it changes:
   is the workflow for such a setup.
 
   Running `init` again to pin a new release needs the same `--setup`,
-  `--project-dir` and `--test-args-file`, as the workflow's header says.
+  `--project-dir`, `--test-args-file` and `--timeout-minutes`, as the
+  workflow's header says.
 
 - **`.gitignore`**, with or without `--ci`: it adds `.greenshift/` as
   `init nextest` does (see **Set up a repo**), in the repository's root,

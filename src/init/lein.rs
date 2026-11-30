@@ -23,6 +23,11 @@ const LEIN_VERSION: &str = "2.12.0";
 /// workflow downloads and checks itself.
 const LEIN_SHA256: &str = "f8e1266c0c78c08bd4af6e111889ecc316c9dd56d1e8645bbee6c1703d351bc3";
 
+/// How long the test job may run, in minutes, unless `--timeout-minutes`
+/// says otherwise: a whole-suite run in one job, but well short of the
+/// forge's own limit (GitHub's is 360).
+pub const DEFAULT_TIMEOUT_MINUTES: u32 = 120;
+
 /// The project file `init lein` edits.
 pub const PROJECT_CLJ: &str = "project.clj";
 
@@ -276,6 +281,9 @@ pub struct Settings<'a> {
     pub test_args: Option<&'a TestArgsFile>,
     /// The branches the workflow runs on for pushes.
     pub push: &'a Push,
+    /// How long the test job may run, in minutes, if given; else
+    /// [`DEFAULT_TIMEOUT_MINUTES`].
+    pub timeout_minutes: Option<u32>,
 }
 
 /// Where the workflow goes for `forge`: where `init nextest` writes its.
@@ -320,6 +328,7 @@ pub fn workflow(settings: &Settings<'_>) -> String {
         (settings.setup.is_some(), "--setup"),
         (!project.is_root(), "--project-dir"),
         (settings.test_args.is_some(), "--test-args-file"),
+        (settings.timeout_minutes.is_some(), "--timeout-minutes"),
     ]
     .into_iter()
     .filter_map(|(given, flag)| given.then_some(flag))
@@ -357,10 +366,16 @@ pub fn workflow(settings: &Settings<'_>) -> String {
             )
         }
     };
+    let timeout = settings
+        .timeout_minutes
+        .unwrap_or(DEFAULT_TIMEOUT_MINUTES)
+        .to_string();
     let triggers = comment(&format!(
         "It runs on pushes to {} ({}), and by hand, not on pull requests, as a whole-suite \
          run in one job can take a long time; add `pull_request` below to run it there too \
-         (pull requests never publish).",
+         (pull requests never publish). The test job stops after {timeout} minutes \
+         (--timeout-minutes). A push cancels its branch's run still going, but on the \
+         default branch, where each run goes on to publish.",
         settings.push.listed(),
         why_these_branches(settings.push)
     ));
@@ -385,6 +400,7 @@ pub fn workflow(settings: &Settings<'_>) -> String {
         .replace("@RELEASE@", settings.release.as_str())
         .replace("@SHA256@", settings.sha256.as_str())
         .replace("@RUNS_ON@", settings.runs_on.as_str())
+        .replace("@TIMEOUT@", &timeout)
         .replace("@JAVA@", settings.java.as_str())
         .replace("@LEIN_SHA256@", LEIN_SHA256)
         .replace("@LEIN@", LEIN_VERSION)
@@ -491,6 +507,7 @@ mod tests {
                     branches: vec!["main".into()],
                     source: Source::Fallback,
                 },
+                timeout_minutes: Some(30),
             });
             // Any `@NAME@` left, whether or not `workflow` knows the name.
             let parts: Vec<&str> = text.split('@').collect();
