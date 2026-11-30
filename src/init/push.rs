@@ -101,9 +101,11 @@ const NOT_TEST_WORDS: [&str; 5] = ["latest", "attest", "contest", "protest", "de
 /// workflows, by its name: a `.yml` or `.yaml` file whose stem has `test`
 /// in it, not counting [`NOT_TEST_WORDS`], or is `ci`, and not
 /// greenshift's own. A name with `@` is not read, as the header that
-/// names it could take it for a placeholder.
+/// names it could take it for a placeholder, nor one with a character
+/// YAML may not hold even in a comment.
 fn is_test_workflow(name: &str) -> bool {
-    if name.contains('@') {
+    let unprintable = |c: char| c.is_control() || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}');
+    if name.contains('@') || name.contains(unprintable) {
         return false;
     }
     let Some(stem) = name
@@ -543,6 +545,19 @@ mod tests {
         }
         assert!(!branch_ok("@SETUP@"));
         assert!(!is_test_workflow("test@RELEASE@.yml"));
+    }
+
+    #[test]
+    fn a_workflow_name_yaml_cannot_hold_is_not_read_as_the_header_names_it() {
+        for name in [
+            "test\u{1}.yml",
+            "test\u{7f}.yml",
+            "ci\u{85}x-test.yml",
+            "test\u{feff}.yml",
+        ] {
+            assert!(!is_test_workflow(name), "{name:?}");
+        }
+        assert!(is_test_workflow("unit tests.yml"));
     }
 
     #[test]
