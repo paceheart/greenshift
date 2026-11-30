@@ -1918,8 +1918,11 @@ fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_
         );
         // GitHub follows the job's group; Forgejo follows one only for a
         // whole workflow, and the header says what holds there.
+        // On GitHub, the group keeps one run waiting: a newer push there
+        // replaces it, so not every default-branch run publishes.
         let github_claim = "A push cancels its branch's run still going, but on the default \
-                            branch, where each run goes on to publish.";
+                            branch, where a run that has started goes on to publish; there a \
+                            newer push replaces only a run still waiting to start.";
         let forgejo_says = "has no effect on Forgejo, which follows `concurrency` only for a \
                             whole workflow: a push there may cancel the run still going on its \
                             branch, the default branch's too";

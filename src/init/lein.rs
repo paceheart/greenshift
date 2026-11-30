@@ -373,7 +373,8 @@ pub fn workflow(settings: &Settings<'_>) -> String {
     let cancels = match settings.forge {
         Forge::Github => {
             "A push cancels its branch's run still going, but on the default branch, where \
-             each run goes on to publish."
+             a run that has started goes on to publish; there a newer push replaces only a \
+             run still waiting to start."
         }
         Forge::Forgejo => {
             "The test job's concurrency group, which on GitHub keeps a push from cancelling \

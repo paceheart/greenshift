@@ -19,8 +19,9 @@
 # by hand, not on pull requests, as a whole-suite run in one job can take a
 # long time; add `pull_request` below to run it there too (pull requests never
 # publish). The test job stops after 120 minutes (--timeout-minutes). A push
-# cancels its branch's run still going, but on the default branch, where each
-# run goes on to publish.
+# cancels its branch's run still going, but on the default branch, where a run
+# that has started goes on to publish; there a newer push replaces only a run
+# still waiting to start.
 #
 # Two jobs, kept apart:
 #
@@ -67,7 +68,7 @@ jobs:
     runs-on: 'ubuntu-latest'
     timeout-minutes: 120
     # One run a branch: a push cancels the one still going, but on the
-    # default branch, where each run publishes the history.
+    # default branch, where a run that has started publishes the history.
     concurrency:
       group: greenshift-test-${{ github.ref }}
       cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
