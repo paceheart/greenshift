@@ -370,12 +370,24 @@ pub fn workflow(settings: &Settings<'_>) -> String {
         .timeout_minutes
         .unwrap_or(DEFAULT_TIMEOUT_MINUTES)
         .to_string();
+    let cancels = match settings.forge {
+        Forge::Github => {
+            "A push cancels its branch's run still going, but on the default branch, where \
+             each run goes on to publish."
+        }
+        Forge::Forgejo => {
+            "The test job's concurrency group, which on GitHub keeps a push from cancelling \
+             the default branch's run, has no effect on Forgejo, which follows `concurrency` \
+             only for a whole workflow: a push there may cancel the run still going on its \
+             branch, the default branch's too (current Forgejo does so by default), and a \
+             cancelled run does not publish."
+        }
+    };
     let triggers = comment(&format!(
         "It runs on pushes to {} ({}), and by hand, not on pull requests, as a whole-suite \
          run in one job can take a long time; add `pull_request` below to run it there too \
          (pull requests never publish). The test job stops after {timeout} minutes \
-         (--timeout-minutes). A push cancels its branch's run still going, but on the \
-         default branch, where each run goes on to publish.",
+         (--timeout-minutes). {cancels}",
         settings.push.listed(),
         why_these_branches(settings.push)
     ));

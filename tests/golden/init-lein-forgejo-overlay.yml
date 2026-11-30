@@ -20,9 +20,12 @@
 # branches; edit `branches` below if main is not the default branch), and by
 # hand, not on pull requests, as a whole-suite run in one job can take a long
 # time; add `pull_request` below to run it there too (pull requests never
-# publish). The test job stops after 120 minutes (--timeout-minutes). A push
-# cancels its branch's run still going, but on the default branch, where each
-# run goes on to publish.
+# publish). The test job stops after 120 minutes (--timeout-minutes). The test
+# job's concurrency group, which on GitHub keeps a push from cancelling the
+# default branch's run, has no effect on Forgejo, which follows `concurrency`
+# only for a whole workflow: a push there may cancel the run still going on its
+# branch, the default branch's too (current Forgejo does so by default), and a
+# cancelled run does not publish.
 #
 # THIS WORKFLOW IS NOT ISOLATED. greenshift's durable-history design
 # (docs/design/durable-history.md, "Forgejo capability gate") says:
@@ -82,8 +85,9 @@ jobs:
   test:
     runs-on: 'docker'
     timeout-minutes: 120
-    # One run a branch: a push cancels the one still going, but on the
-    # default branch, where each run publishes the history.
+    # On GitHub, one run a branch: a push cancels the one still going, but
+    # on the default branch. Forgejo follows `concurrency` only for a whole
+    # workflow, so not this (see the top of the file).
     concurrency:
       group: greenshift-test-${{ github.ref }}
       cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}

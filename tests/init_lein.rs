@@ -1828,6 +1828,20 @@ fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_
             text.contains("The test job stops after 120 minutes"),
             "{forge}: {text}"
         );
+        // GitHub follows the job's group; Forgejo follows one only for a
+        // whole workflow, and the header says what holds there.
+        let github_claim = "A push cancels its branch's run still going, but on the default \
+                            branch, where each run goes on to publish.";
+        let forgejo_says = "has no effect on Forgejo, which follows `concurrency` only for a \
+                            whole workflow: a push there may cancel the run still going on its \
+                            branch, the default branch's too";
+        if forge == "forgejo" {
+            assert!(!text.contains(github_claim), "{text}");
+            assert!(text.contains(forgejo_says), "{text}");
+        } else {
+            assert!(text.contains(github_claim), "{text}");
+            assert!(!text.contains(forgejo_says), "{text}");
+        }
         // The publisher keeps its own group, never cancelled.
         assert_eq!(
             workflow["jobs"]["publish"]["concurrency"]["cancel-in-progress"],

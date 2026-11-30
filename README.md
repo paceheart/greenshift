@@ -672,11 +672,16 @@ and commit what it changes:
   one `origin/HEAD` names, or `main` when git names none. The workflow's
   header says which it chose and why; to change it, edit `branches`.
   The test job stops after `--timeout-minutes` (default 120), not the
-  forge's own limit, and runs one at a time on each branch: a push
+  forge's own limit, and on GitHub runs one at a time on each branch: a push
   cancels the run still going on its branch, but on the default branch,
   where each run goes on to publish the history (there, as the forge
   keeps one run waiting, a newer push replaces a run that has not
-  started yet). `--release` and `--sha256`
+  started yet). Forgejo follows `concurrency` only for a whole
+  workflow, not for the job, so there a
+  push may cancel the run still going on its branch, the default
+  branch's too (current Forgejo does so by default), and a cancelled run
+  does not publish; the Forgejo workflow's header says so. `--release`
+  and `--sha256`
   pin the greenshift release as for `init nextest`, and are required with
   `--ci`; the release must be one with `run lein`, later than v0.2.0.
   Without `--sha256`, `init` prints the command that fetches it, as
