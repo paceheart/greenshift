@@ -507,6 +507,7 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
         })
         .collect::<anyhow::Result<Vec<Ready>>>()?;
     let mut changed = false;
+    let mut skipped = false;
     for item in ready {
         match item {
             Ready::Write {
@@ -527,13 +528,19 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
                 }
                 changed = true;
             }
-            Ready::Skipped { note } => println!("greenshift: note: {note}"),
+            Ready::Skipped { note } => {
+                println!("greenshift: note: {note}");
+                skipped = true;
+            }
             Ready::Unchanged { path } => {
                 println!("greenshift: {} is already up to date", Tainted::from(path));
             }
         }
     }
-    if !changed {
+    if !changed && skipped {
+        // A file left alone still wants what its note says.
+        println!("greenshift: nothing else to change");
+    } else if !changed {
         println!("greenshift: nothing to change; the repository is already set up");
     }
     Ok(ExitCode::SUCCESS)

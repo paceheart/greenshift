@@ -803,6 +803,12 @@ fn a_symlinked_gitignore_is_left_alone_with_a_note_and_the_rest_is_written() {
             std::fs::read_to_string(dir.path().join("elsewhere")).unwrap(),
             "target\n"
         );
+        // Run again, nothing else changes, but the line is still to be
+        // added: the repository is not said to be set up.
+        let out = stdout_of(&mut init(dir.path(), &["--ci", "github"]));
+        assert!(out.contains("note: .gitignore is a symlink"), "{out}");
+        assert!(!out.contains("the repository is already set up"), "{out}");
+        assert!(out.contains("nothing else to change"), "{out}");
     }
 }
 
