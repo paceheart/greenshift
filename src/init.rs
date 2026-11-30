@@ -320,6 +320,9 @@ pub enum Action {
     },
     /// Nothing to do: the file is already as wanted.
     Unchanged { path: PathBuf },
+    /// Left alone, though not as wanted, with a note saying what to do
+    /// by hand; the rest is still written.
+    Skipped { note: String },
     /// The file exists and differs, and `--force` was not given; `why`
     /// says so in place of the general message, when given.
     Conflict { path: PathBuf, why: Option<String> },
@@ -389,10 +392,19 @@ pub const IGNORED: &str = ".greenshift/";
 /// `/`, and otherwise add [`IGNORED`] as a line of its own at the end,
 /// making the file if there is none. Every other byte of the file stays
 /// as it was, whatever its encoding, as git reads it as bytes. A
-/// symlinked file and one that cannot be read are errors, and then
-/// nothing is written.
+/// symlinked file is never read or written: it is skipped, with a note
+/// to add the line by hand. One that cannot be read is an error, and
+/// then nothing is written.
 pub fn gitignore_action(root: &Path) -> anyhow::Result<Action> {
     let path = PathBuf::from(GITIGNORE);
+    if std::fs::symlink_metadata(root.join(&path)).is_ok_and(|meta| meta.is_symlink()) {
+        return Ok(Action::Skipped {
+            note: format!(
+                "{GITIGNORE} is a symlink, so init leaves it alone; add {IGNORED} to the \
+                 ignore file it points to yourself"
+            ),
+        });
+    }
     let mut content = read_existing(root, &path)?.unwrap_or_default();
     let ignored = content.split(|&b| b == b'\n').any(|line| {
         let end = line
@@ -430,6 +442,9 @@ enum Ready<'a> {
     },
     Unchanged {
         path: &'a Path,
+    },
+    Skipped {
+        note: &'a str,
     },
 }
 
@@ -486,6 +501,7 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
                 file,
             })),
             Action::Unchanged { path } => Some(Ok(Ready::Unchanged { path })),
+            Action::Skipped { note } => Some(Ok(Ready::Skipped { note })),
             Action::Conflict { .. } => None,
         })
         .collect::<anyhow::Result<Vec<Ready>>>()?;
@@ -510,6 +526,7 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
                 }
                 changed = true;
             }
+            Ready::Skipped { note } => println!("greenshift: note: {note}"),
             Ready::Unchanged { path } => {
                 println!("greenshift: {} is already up to date", Tainted::from(path));
             }

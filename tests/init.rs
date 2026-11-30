@@ -773,7 +773,7 @@ fn a_gitignore_that_is_not_utf8_is_appended_to_as_it_is() {
 }
 
 #[test]
-fn a_symlinked_gitignore_is_refused_and_nothing_is_written() {
+fn a_symlinked_gitignore_is_left_alone_with_a_note_and_the_rest_is_written() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "elsewhere", "target\n");
     #[cfg(unix)]
@@ -781,9 +781,14 @@ fn a_symlinked_gitignore_is_refused_and_nothing_is_written() {
         std::os::unix::fs::symlink("elsewhere", dir.path().join(".gitignore")).unwrap();
         init(dir.path(), &["--ci", "github"])
             .assert()
-            .code(1)
-            .stderr(predicate::str::contains(".gitignore is a symlink"));
-        assert!(!dir.path().join(GITHUB_WORKFLOW).exists());
+            .success()
+            .stdout(predicate::str::contains(
+                "note: .gitignore is a symlink, so init leaves it alone; add .greenshift/",
+            ));
+        assert!(dir.path().join(GITHUB_WORKFLOW).exists());
+        assert!(std::fs::symlink_metadata(dir.path().join(".gitignore"))
+            .unwrap()
+            .is_symlink());
         assert_eq!(
             std::fs::read_to_string(dir.path().join("elsewhere")).unwrap(),
             "target\n"

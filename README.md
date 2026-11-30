@@ -592,7 +592,9 @@ one step. Commit what it writes as is:
   `.gitignore`, making the file if there is none, and says so. Every
   other byte of the file stays as it was; a line that ignores it
   already (`.greenshift/`, `/.greenshift/`, `.greenshift` or
-  `/.greenshift`) leaves the file alone.
+  `/.greenshift`) leaves the file alone. A `.gitignore` that is a
+  symlink is left alone too, and `init` says on stdout to add the line
+  by hand, and sets up the rest.
 
 That is all it writes. `run nextest` has nextest send JUnit to files of
 its own (see **JUnit** under Run nextest), so it needs no stanza in
