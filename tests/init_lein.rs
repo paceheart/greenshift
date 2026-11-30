@@ -135,7 +135,29 @@ fn init_adds_exactly_the_cards_selector_and_nothing_else() {
             "added the :greenshift test selector to project.clj",
         ));
     assert_eq!(read(dir.path(), "project.clj"), merged_vaelii(VAELII));
-    assert_eq!(snapshot(dir.path()).len(), 1, "only project.clj is there");
+    assert_eq!(read(dir.path(), ".gitignore"), ".greenshift/\n");
+    assert_eq!(
+        snapshot(dir.path()).len(),
+        2,
+        "only project.clj and .gitignore are there"
+    );
+}
+
+#[test]
+fn init_says_it_ignores_the_greenshift_directory_and_leaves_it_ignored() {
+    let dir = project(VAELII);
+    std::fs::write(dir.path().join(".gitignore"), "/target\n").unwrap();
+    init(dir.path(), &[])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("added .greenshift/ to .gitignore"));
+    assert_eq!(read(dir.path(), ".gitignore"), "/target\n.greenshift/\n");
+    init(dir.path(), &[])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(".gitignore is already up to date"))
+        .stdout(predicate::str::contains("nothing to change"));
+    assert_eq!(read(dir.path(), ".gitignore"), "/target\n.greenshift/\n");
 }
 
 #[test]
@@ -634,10 +656,12 @@ fn project_dir_names_the_project_clj_init_edits() {
         read(dir.path(), "upstream/app/project.clj"),
         merged_vaelii(VAELII)
     );
+    // The repository's .gitignore, in the root, where init runs.
+    assert_eq!(read(dir.path(), ".gitignore"), ".greenshift/\n");
     assert_eq!(
         snapshot(dir.path()).len(),
-        1,
-        "only the project.clj is there"
+        2,
+        "only the project.clj and .gitignore are there"
     );
     init(dir.path(), &["--project-dir", "./upstream/app/"])
         .assert()

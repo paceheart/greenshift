@@ -357,6 +357,50 @@ pub fn read_existing(root: &Path, path: &Path) -> anyhow::Result<Option<Vec<u8>>
     }
 }
 
+/// The repository's ignore file, which `init` makes ignore [`IGNORED`].
+pub const GITIGNORE: &str = ".gitignore";
+
+/// greenshift's own directory, where `run` keeps the history store by
+/// default and the workflows keep the history cache and artifact, as
+/// `init` adds it to [`GITIGNORE`]: at any depth, so that it covers a
+/// project in a subdirectory (`--project-dir`) run there too.
+pub const IGNORED: &str = ".greenshift/";
+
+/// What to do with [`GITIGNORE`] under `root`: nothing when a line of it
+/// is `.greenshift/` already, with or without its leading or trailing
+/// `/`, and otherwise add [`IGNORED`] as a line of its own at the end,
+/// making the file if there is none. Every other byte of the file stays
+/// as it was. A symlinked file, one that cannot be read, and one that is
+/// not UTF-8 are errors, and then nothing is written.
+pub fn gitignore_action(root: &Path) -> anyhow::Result<Action> {
+    let path = PathBuf::from(GITIGNORE);
+    let text = match read_existing(root, &path)? {
+        None => String::new(),
+        Some(bytes) => String::from_utf8(bytes)
+            .with_context(|| format!("{} is not UTF-8; nothing written", Tainted::from(&*path)))?,
+    };
+    let ignored = text.lines().any(|line| {
+        matches!(
+            line.trim_end_matches([' ', '\t', '\r']),
+            ".greenshift/" | ".greenshift" | "/.greenshift/" | "/.greenshift"
+        )
+    });
+    if ignored {
+        return Ok(Action::Unchanged { path });
+    }
+    let mut content = text;
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(IGNORED);
+    content.push('\n');
+    Ok(Action::Edit {
+        path,
+        content,
+        what: IGNORED.to_owned(),
+    })
+}
+
 /// A wanted file ready to put in place, or already there.
 enum Ready<'a> {
     Write {

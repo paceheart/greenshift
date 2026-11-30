@@ -680,3 +680,94 @@ fn one_wanted_file_that_cannot_be_staged_means_none_is_written() {
         "new.txt, staged first, is neither renamed into place nor left staged"
     );
 }
+
+#[test]
+fn init_ignores_the_greenshift_directory_creating_or_appending_to_gitignore() {
+    // Made when missing.
+    let dir = tempfile::tempdir().unwrap();
+    let out = stdout_of(&mut init(dir.path(), &["--ci", "github"]));
+    assert!(out.contains("added .greenshift/ to .gitignore"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+        ".greenshift/\n"
+    );
+    // Appended to, every other byte kept, a last line without its
+    // newline given one first.
+    for (mine, now) in [
+        ("target\n", "target\n.greenshift/\n"),
+        ("target", "target\n.greenshift/\n"),
+        (
+            "# comment\r\n*.log\r\n",
+            "# comment\r\n*.log\r\n.greenshift/\n",
+        ),
+        ("", ".greenshift/\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".gitignore", mine);
+        let out = stdout_of(&mut init(dir.path(), &["--ci", "github"]));
+        assert!(out.contains("added .greenshift/ to .gitignore"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+            now,
+            "{mine:?}"
+        );
+    }
+    // Left alone when it already ignores the directory.
+    for line in [
+        ".greenshift/",
+        "/.greenshift/",
+        ".greenshift",
+        "/.greenshift",
+    ] {
+        for mine in [
+            format!("target\n{line}\n"),
+            format!("{line}\r\n"),
+            line.to_owned(),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write(dir.path(), ".gitignore", &mine);
+            let out = stdout_of(&mut init(dir.path(), &["--ci", "github"]));
+            assert!(out.contains(".gitignore is already up to date"), "{out}");
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(),
+                mine
+            );
+        }
+    }
+    // Something else that merely mentions it is not ignoring it.
+    for mine in ["# .greenshift/\n", "!.greenshift/\n", ".greenshift/cache\n"] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".gitignore", mine);
+        let out = stdout_of(&mut init(dir.path(), &["--ci", "github"]));
+        assert!(
+            out.contains("added .greenshift/ to .gitignore"),
+            "{mine:?}: {out}"
+        );
+    }
+    // A second run changes nothing.
+    let dir = tempfile::tempdir().unwrap();
+    init(dir.path(), &["--ci", "github"]).assert().success();
+    let before = snapshot(dir.path());
+    let out = stdout_of(&mut init(dir.path(), &["--ci", "github"]));
+    assert!(out.contains("nothing to change"), "{out}");
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+#[test]
+fn a_symlinked_gitignore_is_refused_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "elsewhere", "target\n");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("elsewhere", dir.path().join(".gitignore")).unwrap();
+        init(dir.path(), &["--ci", "github"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(".gitignore is a symlink"));
+        assert!(!dir.path().join(GITHUB_WORKFLOW).exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("elsewhere")).unwrap(),
+            "target\n"
+        );
+    }
+}

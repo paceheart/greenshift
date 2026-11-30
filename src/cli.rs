@@ -116,8 +116,9 @@ pub enum Command {
     /// Restore or publish durable history, or print its immutable cache key.
     History(HistoryArgs),
     /// Set the repository up to run its tests with greenshift in CI: write
-    /// the CI workflow, pinned to a greenshift release. Changes nothing
-    /// that exists unless --force is given.
+    /// the CI workflow, pinned to a greenshift release, and add
+    /// .greenshift/ to .gitignore. Changes nothing that exists unless
+    /// --force is given, but for adding that line.
     Init(InitArgs),
 }
 
@@ -133,7 +134,8 @@ pub enum InitBackend {
     /// Set up `greenshift run nextest`, with cargo-nextest.
     Nextest(InitNextestArgs),
     /// Set up `greenshift run lein`, with Leiningen: add the :greenshift
-    /// test selector to project.clj, and with --ci, write a workflow.
+    /// test selector to project.clj and .greenshift/ to .gitignore, and
+    /// with --ci, write a workflow.
     Lein(InitLeinArgs),
 }
 
@@ -651,7 +653,8 @@ pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::R
         runs_on: &runs_on,
     };
     let wants = init::nextest::wants(&settings);
-    let actions = init::decide(root, wants, args.force)?;
+    let mut actions = init::decide(root, wants, args.force)?;
+    actions.push(init::gitignore_action(root)?);
     init::apply(root, &actions)
 }
 
@@ -731,6 +734,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             args.force,
         )?);
     }
+    actions.push(init::gitignore_action(root)?);
     init::apply(root, &actions)
 }
 

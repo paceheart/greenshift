@@ -574,6 +574,13 @@ one step. Commit what it writes as is:
   job, unless it matches `--sha256`. Neither has a default: take the
   checksum from the release's `.sha256` file (see **Install a release**)
   and check it independently.
+- **`.gitignore`.** It adds `.greenshift/`, greenshift's own directory
+  (the history store `run` keeps by default, and the workflow's history
+  cache and artifact), as a line at the end of the repository's
+  `.gitignore`, making the file if there is none, and says so. Every
+  other byte of the file stays as it was; a line that ignores it
+  already (`.greenshift/`, `/.greenshift/`, `.greenshift` or
+  `/.greenshift`) leaves the file alone.
 
 That is all it writes. `run nextest` has nextest send JUnit to files of
 its own (see **JUnit** under Run nextest), so it needs no stanza in
@@ -699,10 +706,15 @@ and commit what it changes:
   Running `init` again to pin a new release needs the same `--setup`,
   `--project-dir` and `--test-args-file`, as the workflow's header says.
 
+- **`.gitignore`**, with or without `--ci`: it adds `.greenshift/` as
+  `init nextest` does (see **Set up a repo**), in the repository's root,
+  where `init` runs. The line ignores the directory at any depth, so
+  also where `run lein` keeps its history in a `--project-dir` project.
+
 Nothing else: no reporter in the repository, no profile and nothing in
 `~/.lein`. It prints what it changed; a second run changes nothing and
 says so. A file reached through a symlink is never read or written, and
-a conflict in either file means neither is written.
+a conflict in any file means none is written.
 
 Exit status: 0 when the project is set up, 1 for a conflict, a computed
 `:test-selectors`, no project.clj, or a file that cannot be read or
