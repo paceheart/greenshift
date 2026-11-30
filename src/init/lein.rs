@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use super::push::{Push, Source};
 use super::{Action, Forge, Release, RunnerLabel, Sha256, Want};
 use crate::lein::{self, Merge};
 use crate::tainted::Tainted;
@@ -273,6 +274,8 @@ pub struct Settings<'a> {
     /// The file of `lein test` arguments the tests run with, if any;
     /// without it, `lein test`'s default selection.
     pub test_args: Option<&'a TestArgsFile>,
+    /// The branches the workflow runs on for pushes.
+    pub push: &'a Push,
 }
 
 /// Where the workflow goes for `forge`: where `init nextest` writes its.
@@ -354,6 +357,13 @@ pub fn workflow(settings: &Settings<'_>) -> String {
             )
         }
     };
+    let triggers = comment(&format!(
+        "It runs on pushes to {} ({}), and by hand, not on pull requests, as a whole-suite \
+         run in one job can take a long time; add `pull_request` below to run it there too \
+         (pull requests never publish).",
+        settings.push.listed(),
+        why_these_branches(settings.push)
+    ));
     let setup = settings.setup.map_or_else(String::new, |setup| {
         format!(
             "      # From --setup: run in the repository root, before the tests.\n      \
@@ -364,6 +374,8 @@ pub fn workflow(settings: &Settings<'_>) -> String {
     super::forgejo_paragraphs(template)
         .replace("@AGAIN@\n", &again)
         .replace("@SELECTION@\n", &selection)
+        .replace("@TRIGGERS@\n", &triggers)
+        .replace("@PUSH_BRANCHES@", &settings.push.yaml())
         .replace("@READ_TEST_ARGS@\n", &read_test_args)
         .replace("@TEST_ARGS@", test_args)
         .replace("@WORKING_DIRECTORY@\n", &working_directory)
@@ -378,6 +390,23 @@ pub fn workflow(settings: &Settings<'_>) -> String {
         .replace("@LEIN@", LEIN_VERSION)
         // Last, so that nothing in the command is taken for a placeholder.
         .replace("@SETUP@\n", &setup)
+}
+
+/// Why the workflow runs on `push`'s branches, for its header.
+fn why_these_branches(push: &Push) -> String {
+    let none_limited = "the repository has no test workflow whose pushes are limited to branches";
+    match &push.source {
+        Source::Copied(path) => format!(
+            "as {} does: init copied its push branch filter",
+            path.display()
+        ),
+        Source::DefaultBranch => format!("the default branch, as {none_limited}"),
+        Source::Fallback => format!(
+            "taken for the default branch, which git could not name, as {none_limited}; \
+             edit `branches` below if {} is not the default branch",
+            push.listed()
+        ),
+    }
 }
 
 /// What to do with `project.clj` in `project` under `root`: add the
@@ -458,6 +487,10 @@ mod tests {
                 project,
                 setup: Some(&setup),
                 test_args: Some(&test_args),
+                push: &Push {
+                    branches: vec!["main".into()],
+                    source: Source::Fallback,
+                },
             });
             // Any `@NAME@` left, whether or not `workflow` knows the name.
             let parts: Vec<&str> = text.split('@').collect();

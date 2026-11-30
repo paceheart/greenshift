@@ -657,7 +657,16 @@ and commit what it changes:
   default 25, by actions/setup-java v6.3.0), lein 2.12.0 and a cache of
   `~/.m2`, its other actions pinned as for `init nextest`. It is separate from
   the project's own test workflow, which it leaves alone, and runs on
-  pushes and by hand, not on pull requests. `--release` and `--sha256`
+  pushes and by hand, not on pull requests: pushes to the branches the
+  repository's test workflow limits its own pushes to, and otherwise to
+  the default branch alone, so that it starts no more whole-suite runs
+  than the project's own CI. A test workflow is one in the forge's
+  workflow directory (on Forgejo, any of `.forgejo/workflows`,
+  `.gitea/workflows` and `.github/workflows`) whose name has `test` in
+  it or is `ci`; `init` copies its `on.push.branches` list when every
+  such workflow that has one has the same. The default branch is the
+  one `origin/HEAD` names, or `main` when git names none. The workflow's
+  header says which it chose and why; to change it, edit `branches`. `--release` and `--sha256`
   pin the greenshift release as for `init nextest`, and are required with
   `--ci`; the release must be one with `run lein`, later than v0.2.0.
   Without `--sha256`, `init` prints the command that fetches it, as

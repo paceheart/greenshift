@@ -367,9 +367,11 @@ fn the_workflow_is_yaml_with_the_two_job_shape() {
 /// every action pinned to a commit.
 fn assert_two_jobs(workflow: &serde_json::Value) {
     assert_eq!(workflow["jobs"]["publish"]["needs"], "test");
+    // Pushes to the branches init chose (the default branch, in a
+    // scratch repository with no git), and by hand.
     assert_eq!(
         workflow["on"],
-        serde_json::json!(["push", "workflow_dispatch"])
+        serde_json::json!({"push": {"branches": ["main"]}, "workflow_dispatch": null})
     );
     for step in workflow["jobs"]["publish"]["steps"].as_array().unwrap() {
         assert!(!step["uses"].as_str().unwrap_or("").contains("checkout"));
@@ -1659,5 +1661,138 @@ fn the_github_workflow_pins_the_current_releases() {
             .success();
         let written = read(dir.path(), WORKFLOW);
         assert_eq!(action_pins::assert_current("init lein", &written), 8);
+    }
+}
+
+/// The workflow `init lein --ci <forge>` writes in `dir`, as JSON and as
+/// text.
+fn written(dir: &Path, forge: &str) -> (serde_json::Value, String) {
+    let path = if forge == "forgejo" {
+        FORGEJO_WORKFLOW
+    } else {
+        WORKFLOW
+    };
+    init(
+        dir,
+        &["--ci", forge, "--release", RELEASE, "--sha256", SHA256],
+    )
+    .assert()
+    .success();
+    (yaml(&dir.join(path)), words(&read(dir, path)))
+}
+
+#[test]
+fn with_no_test_workflow_filter_pushes_run_on_the_default_branch_alone() {
+    for forge in ["github", "forgejo"] {
+        // No git to name the default branch: main, and the header says
+        // it was taken for it.
+        let dir = project(VAELII);
+        let (workflow, text) = written(dir.path(), forge);
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main"]),
+            "{forge}"
+        );
+        assert!(
+            text.contains(
+                "It runs on pushes to main (taken for the default branch, which git could not name"
+            ),
+            "{forge}: {text}"
+        );
+        // A clone whose origin/HEAD names trunk.
+        let dir = project(VAELII);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ]);
+        let (workflow, text) = written(dir.path(), forge);
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["trunk"]),
+            "{forge}"
+        );
+        assert!(
+            text.contains("It runs on pushes to trunk (the default branch, as the repository has no test workflow whose pushes"),
+            "{forge}: {text}"
+        );
+        assert_eq!(workflow["on"]["workflow_dispatch"], serde_json::Value::Null);
+        assert!(workflow["on"]["pull_request"].is_null());
+    }
+}
+
+#[test]
+fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
+    // vaelii's test.yml, in short, and a release workflow that is not a
+    // test workflow and is not read.
+    let test_yml = "name: test\non:\n  push:\n    branches: [main, develop]\n  pull_request:\n\
+                    \n  workflow_dispatch:\njobs: {}\n";
+    let release_yml = "on:\n  push:\n    branches: [release]\njobs: {}\n";
+    for (forge, dir_name) in [("github", ".github"), ("forgejo", ".forgejo")] {
+        let dir = project(VAELII);
+        let workflows = dir.path().join(dir_name).join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("test.yml"), test_yml).unwrap();
+        std::fs::write(workflows.join("release.yml"), release_yml).unwrap();
+        let (workflow, text) = written(dir.path(), forge);
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main", "develop"]),
+            "{forge}"
+        );
+        assert!(
+            text.contains(&format!(
+                "It runs on pushes to main and develop (as {dir_name}/workflows/test.yml does: \
+                 init copied its push branch filter)"
+            )),
+            "{forge}: {text}"
+        );
+        // Run again, it finds its own workflow as it would write it.
+        init(
+            dir.path(),
+            &["--ci", forge, "--release", RELEASE, "--sha256", SHA256],
+        )
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to change"));
+        // A block list, quoted, reads the same.
+        std::fs::write(
+            workflows.join("test.yml"),
+            "on:\n  push:\n    branches:\n      - 'main'\n      - \"release/**\"\n",
+        )
+        .unwrap();
+        init(
+            dir.path(),
+            &[
+                "--ci",
+                forge,
+                "--release",
+                RELEASE,
+                "--sha256",
+                SHA256,
+                "--force",
+            ],
+        )
+        .assert()
+        .success();
+        let path = dir.path().join(dir_name).join("workflows/greenshift.yml");
+        assert_eq!(
+            yaml(&path)["on"]["push"]["branches"],
+            serde_json::json!(["main", "release/**"]),
+            "{forge}"
+        );
     }
 }

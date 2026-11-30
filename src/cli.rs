@@ -734,6 +734,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             .clone()
             .unwrap_or_else(|| forge.default_runner());
         let java = args.java_version.clone().unwrap_or_default();
+        let push = init::push::detect(root, forge);
         let settings = init::lein::Settings {
             forge,
             release,
@@ -743,6 +744,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             project: &project,
             setup: args.setup.as_ref(),
             test_args: args.test_args_file.as_ref(),
+            push: &push,
         };
         actions.extend(init::decide(
             root,

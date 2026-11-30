@@ -12,10 +12,9 @@
 # refs/greenshift/history (greenshift's docs/design/durable-history.md),
 # and records every deftest's result. This workflow is separate from the
 # repository's own test workflow and changes nothing in it: make it a
-# required check only if you mean to. It runs on pushes and by hand, not
-# on pull requests, as a whole-suite run in one job can take a long time;
-# add `pull_request` below to run it there too (pull requests never
-# publish).
+# required check only if you mean to.
+#
+@TRIGGERS@
 #
 @NOT_ISOLATED@
 #
@@ -34,7 +33,10 @@
 # its pinned checksum, so the runner needs to reach both.
 name: greenshift
 
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: @PUSH_BRANCHES@
+  workflow_dispatch:
 
 env:
   GREENSHIFT_RELEASE: '@RELEASE@'
