@@ -529,3 +529,50 @@ fn the_run_is_recorded_with_its_tag() {
         ]
     );
 }
+
+#[test]
+fn junit_dir_keeps_each_file_and_a_copy_that_fails_changes_nothing_else() {
+    let p = Project::new();
+    let kept = p.dir.path().join("reports");
+    let args = [
+        "--junit-dir",
+        kept.to_str().unwrap(),
+        "--",
+        "--no-fail-fast",
+    ];
+    let out = p.run(&args, &["gamma"]);
+    assert_eq!(out.status.code(), Some(100), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("kept 1 JUnit file in"),
+        "{}",
+        stderr(&out)
+    );
+    let names: Vec<String> = std::fs::read_dir(&kept)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["rich-1.xml"]);
+    let xml = std::fs::read_to_string(kept.join("rich-1.xml")).unwrap();
+    assert!(xml.contains("gamma"), "{xml}");
+    // A directory that cannot be made, and a file that cannot be copied:
+    // each is named on stderr, and the exit status and the record are
+    // as they would be without --junit-dir.
+    let blocked = p.dir.path().join("a-file");
+    std::fs::write(&blocked, "").unwrap();
+    let taken = p.dir.path().join("taken");
+    std::fs::create_dir_all(taken.join("rich-1.xml")).unwrap();
+    for (dir, says) in [
+        (&blocked, "could not create"),
+        (&taken, "could not keep JUnit at"),
+    ] {
+        let args = ["--junit-dir", dir.to_str().unwrap(), "--", "--no-fail-fast"];
+        let out = p.run(&args, &["gamma"]);
+        assert_eq!(out.status.code(), Some(100), "{}", stderr(&out));
+        assert!(stderr(&out).contains(says), "{}", stderr(&out));
+    }
+    let runs = p.runs();
+    assert_eq!(runs.len(), 3);
+    for run in &runs {
+        assert_eq!(run.results, every_test(&["gamma"]));
+    }
+}
