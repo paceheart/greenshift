@@ -666,7 +666,8 @@ and commit what it changes:
   whatever the push changes. A test workflow is one in the forge's
   workflow directory (on Forgejo, any of `.forgejo/workflows`,
   `.gitea/workflows` and `.github/workflows`) whose name has `test` in
-  it or is `ci`; `init` copies its `on.push.branches` list when every
+  it (not counting `latest`, `attest`, `contest`, `protest` or `detest`)
+  or is `ci`; `init` copies its `on.push.branches` list when every
   such workflow that has one has the same, adding the default branch
   when the list lacks it, as the publisher runs only on pushes there. The default branch is the
   one `origin/HEAD` names, else the one of `origin/main` and

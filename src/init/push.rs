@@ -93,10 +93,15 @@ fn workflows_dirs(forge: Forge) -> &'static [&'static str] {
     }
 }
 
+/// Words with `test` in them that do not name tests, as in
+/// `publish-latest.yml` or `attestation.yml`.
+const NOT_TEST_WORDS: [&str; 5] = ["latest", "attest", "contest", "protest", "detest"];
+
 /// Whether the workflow file `name` is one of the repository's test
 /// workflows, by its name: a `.yml` or `.yaml` file whose stem has `test`
-/// in it or is `ci`, and not greenshift's own. A name with `@` is not
-/// read, as the header that names it could take it for a placeholder.
+/// in it, not counting [`NOT_TEST_WORDS`], or is `ci`, and not
+/// greenshift's own. A name with `@` is not read, as the header that
+/// names it could take it for a placeholder.
 fn is_test_workflow(name: &str) -> bool {
     if name.contains('@') {
         return false;
@@ -108,7 +113,11 @@ fn is_test_workflow(name: &str) -> bool {
         return false;
     };
     let stem = stem.to_ascii_lowercase();
-    stem != "greenshift" && (stem.contains("test") || stem == "ci")
+    let tested = NOT_TEST_WORDS
+        .iter()
+        .fold(stem.clone(), |stem, word| stem.replace(word, " "))
+        .contains("test");
+    stem != "greenshift" && (tested || stem == "ci")
 }
 
 /// The branches the workflow `init` writes for `forge` under `root` runs
@@ -497,6 +506,11 @@ mod tests {
             "ci.yml",
             "unit-tests.yml",
             "Test.yml",
+            "unittest.yml",
+            "e2eTests.yml",
+            "pytest.yaml",
+            "testing.yml",
+            "latest-tests.yml",
         ] {
             assert!(is_test_workflow(name), "{name}");
         }
@@ -506,6 +520,12 @@ mod tests {
             "deploy.yaml",
             "test.txt",
             "ci.yml.bak",
+            "publish-latest.yml",
+            "attest.yml",
+            "attestation.yml",
+            "contest.yml",
+            "protest.yml",
+            "detest.yml",
         ] {
             assert!(!is_test_workflow(name), "{name}");
         }
