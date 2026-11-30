@@ -1796,7 +1796,7 @@ fn with_no_test_workflow_filter_pushes_run_on_the_default_branch_alone() {
             "{forge}"
         );
         assert!(
-            text.contains("It runs on pushes to trunk (the default branch, as the repository has no test workflow whose pushes"),
+            text.contains("It runs on pushes to trunk (the default branch, as the repository's test workflows have no one push branch filter for init to copy)"),
             "{forge}: {text}"
         );
         assert_eq!(workflow["on"]["workflow_dispatch"], serde_json::Value::Null);
@@ -1865,6 +1865,36 @@ fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
             "{forge}"
         );
     }
+}
+
+#[test]
+fn test_workflows_whose_filters_differ_run_on_the_default_branch_and_say_why() {
+    let dir = project(VAELII);
+    let workflows = dir.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("test.yml"),
+        "on:\n  push:\n    branches: [main, develop]\njobs: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workflows.join("ci.yml"),
+        "on:\n  push:\n    branches: [main]\njobs: {}\n",
+    )
+    .unwrap();
+    let (workflow, text) = written(dir.path(), "github");
+    assert_eq!(
+        workflow["on"]["push"]["branches"],
+        serde_json::json!(["main"])
+    );
+    // Both limit their pushes: the header must not say none does.
+    assert!(
+        text.contains(
+            "as the repository's test workflows have no one push branch filter for init to copy"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("no test workflow whose pushes"), "{text}");
 }
 
 #[test]

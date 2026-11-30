@@ -14,10 +14,10 @@
 # required check only if you mean to.
 #
 # It runs on pushes to main (taken for the default branch, which git could not
-# name, as the repository has no test workflow whose pushes are limited to
-# branches; edit `branches` below if main is not the default branch), and by
-# hand, not on pull requests, as a whole-suite run in one job can take a long
-# time; add `pull_request` below to run it there too (pull requests never
+# name, as the repository's test workflows have no one push branch filter for
+# init to copy; edit `branches` below if main is not the default branch), and
+# by hand, not on pull requests, as a whole-suite run in one job can take a
+# long time; add `pull_request` below to run it there too (pull requests never
 # publish). The test job stops after 120 minutes (--timeout-minutes). The test
 # job's concurrency group, which on GitHub keeps a push from cancelling the
 # default branch's run, has no effect on Forgejo, which follows `concurrency`

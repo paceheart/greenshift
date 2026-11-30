@@ -422,7 +422,8 @@ pub fn workflow(settings: &Settings<'_>) -> String {
 
 /// Why the workflow runs on `push`'s branches, for its header.
 fn why_these_branches(push: &Push) -> String {
-    let none_limited = "the repository has no test workflow whose pushes are limited to branches";
+    let no_filter =
+        "the repository's test workflows have no one push branch filter for init to copy";
     match &push.source {
         Source::Copied {
             path,
@@ -446,9 +447,9 @@ fn why_these_branches(push: &Push) -> String {
                 ),
             }
         }
-        Source::DefaultBranch => format!("the default branch, as {none_limited}"),
+        Source::DefaultBranch => format!("the default branch, as {no_filter}"),
         Source::Fallback => format!(
-            "taken for the default branch, which git could not name, as {none_limited}; \
+            "taken for the default branch, which git could not name, as {no_filter}; \
              edit `branches` below if {} is not the default branch",
             push.listed()
         ),
