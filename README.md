@@ -660,8 +660,10 @@ and commit what it changes:
   the project's own test workflow, which it leaves alone, and runs on
   pushes and by hand, not on pull requests: pushes to the branches the
   repository's test workflow limits its own pushes to, and otherwise to
-  the default branch alone, so that it starts no more whole-suite runs
-  than the project's own CI. A test workflow is one in the forge's
+  the default branch alone, so that it runs on no more branches than
+  the project's own CI. Only the branch list is copied, not a `paths` or
+  `paths-ignore` filter beside it: every push to those branches runs it,
+  whatever the push changes. A test workflow is one in the forge's
   workflow directory (on Forgejo, any of `.forgejo/workflows`,
   `.gitea/workflows` and `.github/workflows`) whose name has `test` in
   it or is `ci`; `init` copies its `on.push.branches` list when every
