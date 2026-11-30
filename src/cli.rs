@@ -1122,8 +1122,8 @@ pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
 /// by suite and name, as one line of JSON. A missing store is created
 /// empty, through [`Store::open`]; an existing one is only read. With no
 /// history there are no lines, so every test is rich. A store that cannot
-/// be created or read is no history too: the plan's `history` is `error`,
-/// stderr names the error, and it still exits 0, so a broken store never
+/// be created or read is no history too: the plan's `status` is `warning`
+/// and its `history` `error`, stderr names the error, and it still exits 0, so a broken store never
 /// stops the tests from running. The inventory is read first, so a bad
 /// one fails, with nothing printed, before the store is touched.
 pub fn plan(args: &PlanArgs) -> anyhow::Result<ExitCode> {

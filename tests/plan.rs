@@ -151,13 +151,14 @@ fn stderr(assert: &assert_cmd::assert::Assert) -> String {
 
 type Groups = (Vec<(String, String)>, Vec<(String, String)>);
 
-/// The history state of a plan, and its rich and poor groups as
-/// `(suite, name)`s.
-fn read_plan(out: &str) -> (String, Groups) {
+/// The status and history state of a plan, and its rich and poor groups
+/// as `(suite, name)`s. The status is `ok` exactly when the history state
+/// is, and `warning` exactly when it is `error`.
+fn read_plan(out: &str) -> (String, String, Groups) {
     assert!(out.ends_with('\n') && out.lines().count() == 1, "{out:?}");
     assert!(
-        out.starts_with(r#"{"history":"#),
-        "history is not first: {out}"
+        out.starts_with(r#"{"status":"#),
+        "status is not first: {out}"
     );
     let plan: serde_json::Value = serde_json::from_str(out).unwrap();
     let group = |key: &str| {
@@ -173,17 +174,26 @@ fn read_plan(out: &str) -> (String, Groups) {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(plan.as_object().unwrap().len(), 3, "{out}");
-    let history = plan["history"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no history string: {out}"))
-        .to_owned();
-    (history, (group("rich"), group("poor")))
+    assert_eq!(plan.as_object().unwrap().len(), 4, "{out}");
+    let string = |key: &str| {
+        plan[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("no {key} string: {out}"))
+            .to_owned()
+    };
+    let (status, history) = (string("status"), string("history"));
+    let paired = [("ok", "ok"), ("warning", "error")];
+    assert!(
+        paired.contains(&(status.as_str(), history.as_str())),
+        "{out}"
+    );
+    (status, history, (group("rich"), group("poor")))
 }
 
-/// The rich and poor groups of a plan whose history is `ok`.
+/// The rich and poor groups of a plan whose status and history are `ok`.
 fn groups(out: &str) -> Groups {
-    let (history, groups) = read_plan(out);
+    let (status, history, groups) = read_plan(out);
+    assert_eq!(status, "ok", "{out}");
     assert_eq!(history, "ok", "{out}");
     groups
 }
@@ -325,7 +335,7 @@ fn an_empty_inventory_plans_nothing() {
         let out = h.plan(text, &["--min-runs", "3"]).success();
         assert_eq!(
             stdout(&out),
-            "{\"history\":\"ok\",\"rich\":[],\"poor\":[]}\n"
+            "{\"status\":\"ok\",\"history\":\"ok\",\"rich\":[],\"poor\":[]}\n"
         );
     }
 }
@@ -533,12 +543,13 @@ fn the_inventory_is_required() {
     assert_eq!(stdout(&out), "");
 }
 
-/// A plan of [`NOW`] on a store `h` cannot use: history `error`, every
-/// test rich, exit 0, and one line on stderr naming the error, which
-/// says `why`.
+/// A plan of [`NOW`] on a store `h` cannot use: status `warning`, history
+/// `error`, every test rich, exit 0, and one line on stderr naming the
+/// error, which says `why`.
 fn assert_store_error(h: &History, why: &str) {
     let out = h.plan(&inventory(NOW), &["--min-runs", "1"]).success();
-    let (history, plan) = read_plan(&stdout(&out));
+    let (status, history, plan) = read_plan(&stdout(&out));
+    assert_eq!(status, "warning");
     assert_eq!(history, "error");
     assert_eq!(plan.0, owned(NOW));
     assert!(plan.1.is_empty(), "{plan:?}");

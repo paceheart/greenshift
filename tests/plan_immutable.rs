@@ -170,7 +170,7 @@ fn production_inventory_listing_and_plan_preserve_parsing_order_and_consumption(
     assert_eq!(groups.len(), 0);
     assert_eq!(
         planned.to_json(plan::HistoryState::Ok),
-        r#"{"history":"ok","rich":[{"suite":"b","name":"two"},{"suite":"a","name":"one"}],"poor":[]}"#
+        r#"{"status":"ok","history":"ok","rich":[{"suite":"b","name":"two"},{"suite":"a","name":"one"}],"poor":[]}"#
     );
     let json = r#"{"rust-suites":{"b":{"binary-id":"b","status":"listed","testcases":{"two":{"filter-match":{"status":"matches"}}}},"a":{"binary-id":"a","status":"listed","testcases":{"one":{"filter-match":{"status":"matches"}}}}}}"#;
     let listing = nextest::listing(json).unwrap();
