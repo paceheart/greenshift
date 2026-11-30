@@ -311,13 +311,19 @@ a poor group, to run after.
 It prints one line of JSON:
 
 ```
-{"history":"ok","rich":[{"suite":"…","name":"…"},…],"poor":[{"suite":"…","name":"…"},…]}
+{"status":"ok","history":"ok","rich":[{"suite":"…","name":"…"},…],"poor":[{"suite":"…","name":"…"},…]}
 ```
 
-- **History.** `history` comes first, as it says how to read the groups.
-  It is `ok` when the store was read, with or without runs, or was
-  missing and has just been created empty (with its directory, as
-  `ingest` would). It is `error` when the store could not be used: it
+- **Status.** `status` comes first, as it says how far to trust the
+  groups. It is `ok` when the plan came from usable history, or there
+  was none yet (a store with no runs, or one just created). It is
+  `warning` when the plan fell back to every inventory test rich because
+  the store could not be used (`history` is `error`); stderr names the
+  cause. A plan that cannot be made at all prints nothing and exits 1
+  (see Exit status), so a printed plan is never `error`.
+- **History.** `history` comes next, and says why. It is `ok` when the
+  store was read, with or without runs, or was missing and has just
+  been created empty (with its directory, as `ingest` would). It is `error` when the store could not be used: it
   was missing and could not be created, or it exists but cannot be read,
   is corrupt, or is not a greenshift store. An existing store is only
   read, never migrated or written.
@@ -354,12 +360,12 @@ inventory test is rich; stderr still says `no history: run the full
 suite`. With `history` `error` every inventory test is rich too, and
 stderr names the error instead, so a store greenshift cannot use slows
 the tests down but never stops them. An empty inventory prints
-`{"history":"ok","rich":[],"poor":[]}`.
+`{"status":"ok","history":"ok","rich":[],"poor":[]}`.
 
 Exit status:
 
 - 0: the plan was printed, with or without history, and whether
-  `history` is `ok` or `error`. stderr names any store error, and any
+  `status` is `ok` or `warning`. stderr names any store error, and any
   `--coverage` or `--confidence` threshold never reached, as for
   `select`.
 - 1: the inventory could not be used, and nothing is printed to stdout:
@@ -367,6 +373,21 @@ Exit status:
   `suite` and `name` (stderr names the line). No line is skipped, as a
   skipped test would be in neither group.
 - 2: a usage error, such as no `--inventory`.
+
+In CI, run the plan's groups whatever its `status`, and turn `warning`
+into an annotation, so a fallback shows as ⚠️ rather than ✅. On GitHub
+and Forgejo Actions, `::warning::` does that:
+
+```sh
+greenshift plan --inventory inventory.jsonl > plan.json
+if [ "$(jq -r .status plan.json)" = warning ]; then
+  echo '::warning::⚠ greenshift plan fell back to running every test as rich; see the step log'
+fi
+# run jq -c '.rich[]' plan.json, then jq -c '.poor[]' plan.json
+```
+
+The step fails if `plan` exits nonzero, as it does when the inventory
+cannot be used, so no `error` status needs handling.
 
 ## Run nextest
 
