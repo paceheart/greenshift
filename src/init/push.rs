@@ -84,8 +84,12 @@ fn workflows_dirs(forge: Forge) -> &'static [&'static str] {
 
 /// Whether the workflow file `name` is one of the repository's test
 /// workflows, by its name: a `.yml` or `.yaml` file whose stem has `test`
-/// in it or is `ci`, and not greenshift's own.
+/// in it or is `ci`, and not greenshift's own. A name with `@` is not
+/// read, as the header that names it could take it for a placeholder.
 fn is_test_workflow(name: &str) -> bool {
+    if name.contains('@') {
+        return false;
+    }
     let Some(stem) = name
         .strip_suffix(".yml")
         .or_else(|| name.strip_suffix(".yaml"))
@@ -196,13 +200,14 @@ fn default_branch(root: &Path) -> Option<String> {
 
 /// Whether `branch` can go into the workflow, quoted, and its header
 /// comment: a nonempty name or pattern of at most 255 bytes, with no
-/// whitespace or control character.
+/// whitespace, control character or `@`, which would let it be taken for
+/// one of the template's `@NAME@` placeholders.
 fn branch_ok(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 255
         && branch
             .chars()
-            .all(|c| !c.is_control() && !c.is_whitespace())
+            .all(|c| !c.is_control() && !c.is_whitespace() && c != '@')
 }
 
 /// One line of a workflow: its indentation and its content, comment
@@ -473,6 +478,20 @@ mod tests {
         ] {
             assert!(!is_test_workflow(name), "{name}");
         }
+    }
+
+    #[test]
+    fn text_with_an_at_sign_is_not_copied_as_it_could_fill_a_placeholder() {
+        // `workflow` fills `@NAME@` placeholders after the branches go in.
+        for text in [
+            "on:\n  push:\n    branches: ['a@RELEASE@b']\n",
+            "on:\n  push:\n    branches:\n      - main\n      - \"@INSTALL@\"\n",
+            "on:\n  push:\n    branches: x@RUNS_ON@\n",
+        ] {
+            assert_eq!(push_branches(text), None, "{text:?}");
+        }
+        assert!(!branch_ok("@SETUP@"));
+        assert!(!is_test_workflow("test@RELEASE@.yml"));
     }
 
     #[test]
