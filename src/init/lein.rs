@@ -492,7 +492,7 @@ pub fn project_action(
         Merge::Unchanged => Action::Unchanged { path },
         Merge::Changed(content) => Action::Edit {
             path,
-            content,
+            content: content.into_bytes(),
             what: "the :greenshift test selector".to_owned(),
         },
         Merge::Conflict => Action::Conflict {

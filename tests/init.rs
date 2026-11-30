@@ -754,6 +754,25 @@ fn init_ignores_the_greenshift_directory_creating_or_appending_to_gitignore() {
 }
 
 #[test]
+fn a_gitignore_that_is_not_utf8_is_appended_to_as_it_is() {
+    // Git reads .gitignore as bytes: a Latin-1 comment is no reason to
+    // refuse it, or to set nothing up.
+    for (mine, now) in [
+        (
+            &b"# caf\xe9\ntarget\n"[..],
+            &b"# caf\xe9\ntarget\n.greenshift/\n"[..],
+        ),
+        (b"# caf\xe9\n.greenshift/\n", b"# caf\xe9\n.greenshift/\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), mine).unwrap();
+        init(dir.path(), &["--ci", "github"]).assert().success();
+        assert_eq!(std::fs::read(dir.path().join(".gitignore")).unwrap(), now);
+        assert!(dir.path().join(GITHUB_WORKFLOW).exists());
+    }
+}
+
+#[test]
 fn a_symlinked_gitignore_is_refused_and_nothing_is_written() {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "elsewhere", "target\n");

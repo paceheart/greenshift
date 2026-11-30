@@ -312,10 +312,10 @@ pub enum Action {
         replaces: bool,
     },
     /// Replace the file that is there with `content`, an edit of it that
-    /// adds `what`.
+    /// adds `what`: bytes, as the file it edits may not be UTF-8.
     Edit {
         path: PathBuf,
-        content: String,
+        content: Vec<u8>,
         what: String,
     },
     /// Nothing to do: the file is already as wanted.
@@ -388,30 +388,30 @@ pub const IGNORED: &str = ".greenshift/";
 /// is `.greenshift/` already, with or without its leading or trailing
 /// `/`, and otherwise add [`IGNORED`] as a line of its own at the end,
 /// making the file if there is none. Every other byte of the file stays
-/// as it was. A symlinked file, one that cannot be read, and one that is
-/// not UTF-8 are errors, and then nothing is written.
+/// as it was, whatever its encoding, as git reads it as bytes. A
+/// symlinked file and one that cannot be read are errors, and then
+/// nothing is written.
 pub fn gitignore_action(root: &Path) -> anyhow::Result<Action> {
     let path = PathBuf::from(GITIGNORE);
-    let text = match read_existing(root, &path)? {
-        None => String::new(),
-        Some(bytes) => String::from_utf8(bytes)
-            .with_context(|| format!("{} is not UTF-8; nothing written", Tainted::from(&*path)))?,
-    };
-    let ignored = text.lines().any(|line| {
+    let mut content = read_existing(root, &path)?.unwrap_or_default();
+    let ignored = content.split(|&b| b == b'\n').any(|line| {
+        let end = line
+            .iter()
+            .rposition(|b| !b" \t\r".contains(b))
+            .map_or(0, |at| at + 1);
         matches!(
-            line.trim_end_matches([' ', '\t', '\r']),
-            ".greenshift/" | ".greenshift" | "/.greenshift/" | "/.greenshift"
+            &line[..end],
+            b".greenshift/" | b".greenshift" | b"/.greenshift/" | b"/.greenshift"
         )
     });
     if ignored {
         return Ok(Action::Unchanged { path });
     }
-    let mut content = text;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
+    if !content.is_empty() && !content.ends_with(b"\n") {
+        content.push(b'\n');
     }
-    content.push_str(IGNORED);
-    content.push('\n');
+    content.extend_from_slice(IGNORED.as_bytes());
+    content.push(b'\n');
     Ok(Action::Edit {
         path,
         content,
@@ -467,12 +467,14 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
                 path,
                 content,
                 replaces,
-            } => Some(staged(root, path, content).map(|file| Ready::Write {
-                path,
-                replaces: *replaces,
-                adds: None,
-                file,
-            })),
+            } => Some(
+                staged(root, path, content.as_bytes()).map(|file| Ready::Write {
+                    path,
+                    replaces: *replaces,
+                    adds: None,
+                    file,
+                }),
+            ),
             Action::Edit {
                 path,
                 content,
@@ -520,7 +522,7 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
 }
 
 /// [`stage`] for `path` under `root`, with an error naming it.
-fn staged(root: &Path, path: &Path, content: &str) -> anyhow::Result<tempfile::NamedTempFile> {
+fn staged(root: &Path, path: &Path, content: &[u8]) -> anyhow::Result<tempfile::NamedTempFile> {
     stage(&root.join(path), content)
         .with_context(|| format!("could not write {}; nothing written", Tainted::from(path)))
 }
@@ -529,7 +531,7 @@ fn staged(root: &Path, path: &Path, content: &str) -> anyhow::Result<tempfile::N
 /// for renaming into place, so the file is never left half written. It
 /// has the mode of the file it replaces, or else the mode any new file
 /// gets.
-fn stage(path: &Path, content: &str) -> std::io::Result<tempfile::NamedTempFile> {
+fn stage(path: &Path, content: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     let dir = dir.unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -547,7 +549,7 @@ fn stage(path: &Path, content: &str) -> std::io::Result<tempfile::NamedTempFile>
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    std::io::Write::write_all(&mut file, content.as_bytes())?;
+    std::io::Write::write_all(&mut file, content)?;
     Ok(file)
 }
 
