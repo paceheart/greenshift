@@ -569,9 +569,9 @@ one step. Commit what it writes as is:
   (default `ubuntu-latest` on GitHub, `docker` on Forgejo), which must be
   an x86_64 Linux runner: releases ship only for
   `x86_64-unknown-linux-musl`. Every action is pinned to a commit, with
-  its release in a comment. The GitHub workflow pins current releases
-  (actions/checkout v7.0.1, actions/cache v6.1.0, upload-artifact
-  v7.0.2, download-artifact v8.0.2), which run on Node 24: a
+  its release in a comment. The GitHub workflow pins actions/checkout
+  v7.0.1, actions/cache v6.1.0, upload-artifact v7.0.2 and
+  download-artifact v8.0.2, which run on Node 24: a
   self-hosted runner needs Actions Runner 2.327.1 or later. The Forgejo
   workflow keeps checkout and cache at the v4 releases on Forgejo's
   mirror, and Forgejo's own forks of the artifact actions.

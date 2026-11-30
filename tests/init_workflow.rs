@@ -837,3 +837,24 @@ fn the_github_workflow_and_the_reference_pin_the_current_releases() {
     .unwrap();
     assert_eq!(action_pins::assert_current("reference", &reference), 5);
 }
+
+#[test]
+fn the_readme_names_the_releases_the_github_workflows_pin() {
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut named = 0;
+    for (action, _, release) in action_pins::GITHUB {
+        let Some(short) = action.strip_prefix("actions/") else {
+            continue;
+        };
+        assert!(
+            readme.contains(&format!("{short} {release}")),
+            "the README names {action} at {release}"
+        );
+        named += 1;
+    }
+    assert_eq!(named, 5);
+}
