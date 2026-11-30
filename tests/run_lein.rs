@@ -260,7 +260,9 @@ fn text(bytes: &[u8]) -> String {
 }
 
 /// Every default test with the outcome a run gives it, failing `failed`
-/// too, plus the two fixtures testcases.
+/// too, plus the fixtures testcase of the namespace whose fixture throws.
+/// A fixture whose assertions all pass has no testcase: it is not a test
+/// the listing could ever plan.
 fn expected_results(failed: &[&str]) -> Vec<(String, String, String)> {
     let mut out: Vec<(String, String, String)> = DEFAULT
         .iter()
@@ -275,11 +277,6 @@ fn expected_results(failed: &[&str]) -> Vec<(String, String, String)> {
             (suite.to_owned(), name.to_owned(), outcome.to_owned())
         })
         .collect();
-    out.push((
-        "scratch.errors-test".into(),
-        "fixtures".into(),
-        "passed".into(),
-    ));
     out.push((
         "scratch.fixture-test".into(),
         "fixtures".into(),
@@ -487,6 +484,9 @@ fn i5_i6_a_run_records_every_outcome_and_the_second_plans_rich_and_poor() {
     let stderr = text(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("lein listed 9 tests in"), "{stderr}");
+    // The listed tests and the one fixture that threw: no passing fixture.
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("run 1 with 10 tests"), "{stdout}");
     let runs = project.runs();
     assert_eq!(runs.len(), 1);
     assert_eq!(
@@ -897,4 +897,71 @@ fn a_report_var_a_project_injection_made_a_function_still_has_every_result_recor
     assert_eq!(runs.len(), 1, "{}", text(&out.stderr));
     assert!(!runs[0].partial);
     assert_eq!(runs[0].results, expected_results(&[]));
+}
+
+#[test]
+fn a_fixture_has_a_testcase_only_when_it_fails_or_throws() {
+    let _turn = turn();
+    if !lein_ready() {
+        return;
+    }
+    let project = Project::new();
+    project.init();
+    // One namespace whose fixture's assertions pass, one whose fixture's
+    // assertion fails after the test: only the second is a result.
+    std::fs::write(
+        project.root().join("test/scratch/fixture_checks_test.clj"),
+        "(ns scratch.fixture-checks-test (:require [clojure.test :refer :all]))\n\
+         (use-fixtures :each (fn [f] (f) (is (= 1 2) \"fixture check\")))\n\
+         (deftest checked (is true))\n",
+    )
+    .unwrap();
+    let dir = project.dir.path();
+    let names = dir.join("group.names");
+    std::fs::write(
+        &names,
+        "scratch.errors-test/passes\nscratch.fixture-checks-test/checked\n",
+    )
+    .unwrap();
+    let junit = dir.join("group.xml");
+    let script = dir.join("group.clj");
+    std::fs::write(
+        &script,
+        greenshift::run::lein::run_script(&names, &junit).unwrap(),
+    )
+    .unwrap();
+    let injection = greenshift::run::lein::injection(&script).unwrap();
+    let out = project.lein(
+        &[
+            "update-in",
+            ":injections",
+            "conj",
+            injection.to_str().unwrap(),
+            "--",
+            "test",
+            ":greenshift",
+        ],
+        &[],
+    );
+    assert!(
+        text(&out.stdout).contains("fixture check"),
+        "{}",
+        text(&out.stdout)
+    );
+    let xml = std::fs::read_to_string(&junit).unwrap();
+    let fixtures: Vec<&str> = xml
+        .split("<testcase ")
+        .filter(|case| case.contains("name=\"fixtures\""))
+        .collect();
+    assert_eq!(fixtures.len(), 1, "{xml}");
+    assert!(
+        fixtures[0].contains("classname=\"scratch.fixture-checks-test\""),
+        "{xml}"
+    );
+    assert!(
+        fixtures[0].contains("<failure message=\"fixture check\""),
+        "{xml}"
+    );
+    assert_eq!(xml.matches("<testcase ").count(), 3, "{xml}");
+    assert!(xml.contains("tests=\"3\""), "{xml}");
 }

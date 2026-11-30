@@ -17,7 +17,9 @@
 ;; - An assertion outside any var (in a :once or :each fixture), and a
 ;;   fixture's exception (which lein catches and reports as an error), go on
 ;;   a testcase named "fixtures" in that namespace, so the file's failures
-;;   and errors agree with clojure.test's counts.
+;;   and errors agree with clojure.test's counts. The testcase is written
+;;   only when a fixture failed or threw: one whose assertions all passed
+;;   is no test the listing could plan, and would count as one.
 ;; - A namespace the names file names runs even when lein did not select
 ;;   it (lein selects one only for a public test, so a group of its private
 ;;   tests alone would never run), its unnamed tests set aside meanwhile.
@@ -79,7 +81,8 @@
 (defn- fixtures-index! [ns-name-str]
   (or (first (keep-indexed (fn [i c] (when (and (= ns-name-str (:ns c)) (= "fixtures" (:name c))) i))
                            @cases))
-      (do (swap! cases conj {:ns ns-name-str :name "fixtures" :pass 0 :fail 0 :error 0 :problems []})
+      (do (swap! cases conj {:ns ns-name-str :name "fixtures" :fixtures true
+                             :pass 0 :fail 0 :error 0 :problems []})
           (dec (count @cases)))))
 
 (defn- note!
@@ -153,8 +156,9 @@
          "/>\n")))
 
 (defn- finished-cases
-  "The cases recorded, every var that never ended as an error, then a
-  skipped case for every name in names that has none."
+  "The cases recorded, every var that never ended as an error, but for
+  fixtures cases with nothing failed, then a skipped case for every name
+  in names that has none."
   [names]
   (let [cs (reduce (fn [cs i]
                      (update cs i
@@ -165,6 +169,7 @@
                                           {:kind :error :message "did not finish: the JVM exited during it"
                                            :type "exit" :body "The test began and never ended."}))))
                    @cases @current)
+        cs (into [] (remove #(and (:fixtures %) (empty? (:problems %)))) cs)
         ran (set (map (juxt :ns :name) cs))
         failed-ns @fixture-errors]
     (into cs

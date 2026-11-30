@@ -487,8 +487,12 @@ greenshift run lein --commit "$(git rev-parse HEAD)"
   (ported from vaelii-lacuna's run-vars reporter) and runs the group's
   namespaces in the order the group first names them. One testcase per
   var, with a `<failure>` per failed assertion and an `<error>` per
-  exception. An assertion in a fixture, and a fixture that throws, go on
-  a testcase named `fixtures` in the namespace; tests the group named
+  exception. A fixture assertion that fails, and a fixture that throws,
+  go on a testcase named `fixtures` in the namespace; a namespace whose
+  fixtures pass has no such testcase, so the run records only the tests
+  listed, plus a `fixtures` testcase for each fixture that failed
+  (greenshift 0.6.3 and earlier recorded passing fixtures as well, and
+  such results in a history are kept as they are); tests the group named
   that never ran (after a fixture error, say) are skipped. The file is
   written before lein exits, or by a shutdown hook when a test exits the
   JVM; a JVM that fails before any test runs (a namespace that does not
