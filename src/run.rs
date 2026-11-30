@@ -163,10 +163,13 @@ pub(crate) fn run_with_control(
             return Ok(ExitCode::from(2));
         }
     }
+    let junit: Vec<PathBuf> = invocations.into_iter().map(|inv| inv.junit).collect();
+    if let Some(keep) = &options.junit_dir {
+        keep_junit(keep, &junit);
+    }
     if tests.is_empty() {
         eprintln!("greenshift: no tests to run, so nothing to record");
     } else {
-        let junit: Vec<PathBuf> = invocations.into_iter().map(|inv| inv.junit).collect();
         record(options, backend.name(), &junit);
     }
     if let Some(path) = &options.history_artifact {
@@ -251,6 +254,39 @@ pub fn exit_code(status: ExitStatus) -> u8 {
 /// they ran: the first that is not 0, or 0 when all are.
 pub fn combined(codes: impl IntoIterator<Item = u8>) -> u8 {
     codes.into_iter().find(|&code| code != 0).unwrap_or(0)
+}
+
+/// Copy each of the `junit` files that exists into `dir`, creating it,
+/// under the file's own name, and say on stderr how many were kept. Any
+/// error is named on stderr and does not change the exit status: the
+/// tests have run, and the run is still recorded.
+fn keep_junit(dir: &Path, junit: &[PathBuf]) {
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        eprintln!(
+            "greenshift: ⚠ could not create {} ({err}); no JUnit kept",
+            Tainted::from(dir)
+        );
+        return;
+    }
+    let mut kept = 0;
+    for file in junit.iter().filter(|file| file.exists()) {
+        let Some(name) = file.file_name() else {
+            continue;
+        };
+        let to = dir.join(name);
+        match std::fs::copy(file, &to) {
+            Ok(_) => kept += 1,
+            Err(err) => eprintln!(
+                "greenshift: ⚠ could not keep JUnit at {} ({err})",
+                Tainted::from(to.as_path())
+            ),
+        }
+    }
+    eprintln!(
+        "greenshift: kept {kept} JUnit file{} in {}",
+        if kept == 1 { "" } else { "s" },
+        Tainted::from(dir)
+    );
 }
 
 /// Record this execution's existing JUnit files as one distinct run:

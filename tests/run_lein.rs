@@ -965,3 +965,42 @@ fn a_fixture_has_a_testcase_only_when_it_fails_or_throws() {
     assert_eq!(xml.matches("<testcase ").count(), 3, "{xml}");
     assert!(xml.contains("tests=\"3\""), "{xml}");
 }
+
+#[test]
+fn junit_dir_keeps_a_copy_of_each_groups_junit() {
+    let _turn = turn();
+    if !lein_ready() {
+        return;
+    }
+    let project = Project::new();
+    project.init();
+    let kept = project.dir.path().join("reports/junit");
+    let kept_arg = kept.to_str().unwrap();
+    // The first cycle runs every test as one rich group; the second
+    // splits them into rich and poor, a file each.
+    for (cycle, files) in [(1, &["rich-1.xml"][..]), (2, &["poor-1.xml", "rich-1.xml"])] {
+        let out = project.run(&["--min-runs", "1", "--junit-dir", kept_arg], &[]);
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out.stderr));
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains(&format!("kept {} JUnit file", files.len())),
+            "{stderr}"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(&kept)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, files, "cycle {cycle}");
+        let runs = project.runs();
+        assert_eq!(runs.len(), cycle, "the run is still recorded");
+    }
+    // The copies are the group's JUnit: between them, every result.
+    let mut cases = 0;
+    for name in ["poor-1.xml", "rich-1.xml"] {
+        let xml = std::fs::read_to_string(kept.join(name)).unwrap();
+        assert!(xml.starts_with("<?xml"), "{xml}");
+        cases += xml.matches("<testcase ").count();
+    }
+    assert_eq!(cases, expected_results(&[]).len());
+}

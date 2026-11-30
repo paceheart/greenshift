@@ -375,6 +375,7 @@ greenshift run nextest [--db PATH] [--source NAME] [--commit SHA]
                        [--branch NAME | --tag NAME] [--min-runs N]
                        [--coverage N] [--confidence N]
                        [--estimator wilson|empirical|smoothed]
+                       [--junit-dir DIR]
                        [--max-filterset-bytes BYTES] [-- NEXTEST_ARGS...]
 ```
 
@@ -416,6 +417,14 @@ greenshift run nextest --commit "$(git rev-parse HEAD)" -- --no-fail-fast
   `--profile` among NEXTEST_ARGS, or else a nonempty `NEXTEST_PROFILE`,
   is used instead, and then works only if `.config/nextest.toml` does
   not set that profile's `junit.path`.
+- **`--junit-dir DIR`** keeps a copy of each JUnit file the run wrote in
+  `DIR`, created if missing, under the name the run gave it: `rich-1.xml`
+  for the rich group's first `cargo nextest run`, then `rich-2.xml`,
+  `poor-1.xml` and so on. A file there of the same name is replaced and
+  any other is left alone, so give each run an empty directory to upload
+  its reports as a CI artifact. stderr says how many it kept; a file
+  that cannot be copied is named there, and changes neither the exit
+  status nor what is recorded.
 - **Record.** Every JUnit file written is ingested as one run, as
   `ingest` records it, with `--commit` if given, and the branch or tag
   as `ingest` finds it: `--branch` or `--tag`, else the CI environment.
@@ -449,6 +458,7 @@ greenshift run lein [--db PATH] [--source NAME] [--commit SHA]
                     [--branch NAME | --tag NAME] [--min-runs N]
                     [--coverage N] [--confidence N]
                     [--estimator wilson|empirical|smoothed]
+                    [--junit-dir DIR]
                     [--max-only-bytes BYTES] [-- LEIN_TEST_ARGS...]
 ```
 
@@ -502,6 +512,9 @@ greenshift run lein --commit "$(git rev-parse HEAD)"
   lein's output stay as they are; a `report` method that a test
   namespace defines as it loads is chained to as well, when the run
   starts.
+- **`--junit-dir DIR`** keeps a copy of each group's JUnit file, as for
+  `run nextest`: `rich-1.xml`, `poor-1.xml`, and with `:only` batches,
+  `rich-2.xml` and so on.
 - **Record.** As `run nextest` records.
 - **LEIN_TEST_ARGS**, after `--`, go to the listing's `lein test` only:
   selectors such as `:slow` and namespaces. The runs get only

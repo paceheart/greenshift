@@ -317,6 +317,12 @@ pub struct RunOptions {
     /// Optional directory restored by stock actions/cache.
     #[arg(long)]
     pub history_cache_dir: Option<PathBuf>,
+
+    /// Keep a copy of each JUnit file the run writes in DIR (created if
+    /// missing), named as the run names it: rich-1.xml, poor-1.xml and so
+    /// on. A file there of the same name is replaced; others are left.
+    #[arg(long, value_name = "DIR")]
+    pub junit_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
