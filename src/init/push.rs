@@ -104,7 +104,6 @@ const NOT_TEST_WORDS: [&str; 5] = ["latest", "attest", "contest", "protest", "de
 /// names it could take it for a placeholder, nor one with a character
 /// YAML may not hold even in a comment.
 fn is_test_workflow(name: &str) -> bool {
-    let unprintable = |c: char| c.is_control() || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}');
     if name.contains('@') || name.contains(unprintable) {
         return false;
     }
@@ -240,16 +239,25 @@ fn default_branch(root: &Path) -> Option<String> {
     branch_ok(&branch).then_some(branch)
 }
 
+/// Whether `c` is a character YAML may not hold, even in a comment or a
+/// quoted string: a control character (but for tab and the line breaks,
+/// which init never copies either), U+FFFE or U+FFFF, or a byte order
+/// mark, which may begin a stream only.
+fn unprintable(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+}
+
 /// Whether `branch` can go into the workflow, quoted, and its header
 /// comment: a nonempty name or pattern of at most 255 bytes, with no
-/// whitespace, control character or `@`, which would let it be taken for
-/// one of the template's `@NAME@` placeholders.
+/// whitespace, character YAML may not hold ([`unprintable`]) or `@`,
+/// which would let it be taken for one of the template's `@NAME@`
+/// placeholders.
 fn branch_ok(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 255
         && branch
             .chars()
-            .all(|c| !c.is_control() && !c.is_whitespace() && c != '@')
+            .all(|c| !unprintable(c) && !c.is_whitespace() && c != '@')
 }
 
 /// One line of a workflow: its indentation and its content, comment
@@ -568,7 +576,16 @@ mod tests {
         };
         assert_eq!(push.yaml(), "['main', 'it''s', 'v*']");
         assert_eq!(push.listed(), "main, it's and v*");
-        for bad in ["", "a b", "a\tb", "a\nb", &"x".repeat(256)] {
+        for bad in [
+            "",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "main\u{fffe}",
+            "main\u{ffff}",
+            "\u{feff}main",
+            &"x".repeat(256),
+        ] {
             assert!(!branch_ok(bad), "{bad:?}");
         }
     }
