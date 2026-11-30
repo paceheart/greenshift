@@ -412,10 +412,28 @@ pub fn workflow(settings: &Settings<'_>) -> String {
 fn why_these_branches(push: &Push) -> String {
     let none_limited = "the repository has no test workflow whose pushes are limited to branches";
     match &push.source {
-        Source::Copied(path) => format!(
-            "as {} does: init copied its push branch filter",
-            path.display()
-        ),
+        Source::Copied {
+            path,
+            added,
+            guessed,
+        } => {
+            let copied = format!(
+                "as {} does: init copied its push branch filter",
+                path.display()
+            );
+            match added {
+                None => copied,
+                Some(branch) if *guessed => format!(
+                    "{copied}, and added {branch}, the default branch as far as init can tell \
+                     (git could not name it), so that pushes there run and publish the history; \
+                     edit `branches` below if {branch} is not the default branch"
+                ),
+                Some(branch) => format!(
+                    "{copied}, and added {branch}, the default branch, so that pushes there \
+                     run and publish the history"
+                ),
+            }
+        }
         Source::DefaultBranch => format!("the default branch, as {none_limited}"),
         Source::Fallback => format!(
             "taken for the default branch, which git could not name, as {none_limited}; \

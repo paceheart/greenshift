@@ -1878,3 +1878,65 @@ fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_
         .code(2);
     assert_eq!(read(dir.path(), "project.clj"), VAELII);
 }
+
+#[test]
+fn a_copied_filter_without_the_default_branch_gets_it_added_so_the_publisher_runs() {
+    for (forge, dir_name) in [("github", ".github"), ("forgejo", ".forgejo")] {
+        for with_git in [false, true] {
+            let dir = project(VAELII);
+            let workflows = dir.path().join(dir_name).join("workflows");
+            std::fs::create_dir_all(&workflows).unwrap();
+            std::fs::write(
+                workflows.join("test.yml"),
+                "on:\n  push:\n    branches: [develop, 'release/**']\njobs: {}\n",
+            )
+            .unwrap();
+            let default = if with_git {
+                for args in [
+                    &["init", "--quiet"][..],
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/HEAD",
+                        "refs/remotes/origin/trunk",
+                    ],
+                ] {
+                    let out = std::process::Command::new("git")
+                        .current_dir(dir.path())
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                "trunk"
+            } else {
+                "main"
+            };
+            let (workflow, text) = written(dir.path(), forge);
+            assert_eq!(
+                workflow["on"]["push"]["branches"],
+                serde_json::json!(["develop", "release/**", default]),
+                "{forge} git={with_git}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "It runs on pushes to develop, release/** and {default} (as \
+                     {dir_name}/workflows/test.yml does: init copied its push branch filter, \
+                     and added {default}, the default branch"
+                )),
+                "{forge} git={with_git}: {text}"
+            );
+            // A second run finds its own workflow as it would write it.
+            init(
+                dir.path(),
+                &["--ci", forge, "--release", RELEASE, "--sha256", SHA256],
+            )
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("nothing to change"));
+        }
+    }
+}

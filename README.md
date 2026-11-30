@@ -665,7 +665,8 @@ and commit what it changes:
   workflow directory (on Forgejo, any of `.forgejo/workflows`,
   `.gitea/workflows` and `.github/workflows`) whose name has `test` in
   it or is `ci`; `init` copies its `on.push.branches` list when every
-  such workflow that has one has the same. The default branch is the
+  such workflow that has one has the same, adding the default branch
+  when the list lacks it, as the publisher runs only on pushes there. The default branch is the
   one `origin/HEAD` names, or `main` when git names none. The workflow's
   header says which it chose and why; to change it, edit `branches`.
   The test job stops after `--timeout-minutes` (default 120), not the

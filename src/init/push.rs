@@ -1,7 +1,9 @@
 //! The branches a workflow `init lein --ci` writes runs on for pushes: the
 //! `push` branch filter of the repository's own test workflow, when it has
 //! one, and otherwise the default branch alone, so that the whole-suite
-//! run starts no more often than the project's own CI.
+//! run starts no more often than the project's own CI. A copied filter
+//! gets the default branch added when it lacks it: the publisher runs
+//! only for pushes there.
 //!
 //! The repository's workflows are read, never run or changed, by a small
 //! reader of the one shape a branch filter takes ([`push_branches`]):
@@ -16,9 +18,16 @@ use super::Forge;
 /// Where the pushed branches come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
-    /// The `push` filter of this workflow, relative to the repository
-    /// root.
-    Copied(PathBuf),
+    /// The `push` filter of the workflow at `path`, relative to the
+    /// repository root, with the default branch added to it when it was
+    /// not there (`added`), so that the publisher, which runs on pushes
+    /// to the default branch, runs; `guessed` when that branch is
+    /// [`FALLBACK`], as git names none.
+    Copied {
+        path: PathBuf,
+        added: Option<String>,
+        guessed: bool,
+    },
     /// The default branch, as git names it (`origin/HEAD`).
     DefaultBranch,
     /// [`FALLBACK`], as git names no default branch.
@@ -90,8 +99,8 @@ fn is_test_workflow(name: &str) -> bool {
 /// The branches the workflow `init` writes for `forge` under `root` runs
 /// on for pushes: the filter of the repository's test workflows
 /// ([`is_test_workflow`], in [`workflows_dirs`]) when every one with a
-/// filter has the same, read through no symlink, and otherwise the
-/// default branch.
+/// filter has the same, read through no symlink, with the default branch
+/// added when it is not in it; otherwise the default branch alone.
 pub fn detect(root: &Path, forge: Forge) -> Push {
     let mut paths: Vec<PathBuf> = Vec::new();
     for dir in workflows_dirs(forge) {
@@ -115,22 +124,33 @@ pub fn detect(root: &Path, forge: Forge) -> Push {
             Some((path, branches))
         })
         .collect();
+    let (default, guessed) = match default_branch(root) {
+        Some(branch) => (branch, false),
+        None => (FALLBACK.to_owned(), true),
+    };
     if let Some((first, branches)) = filters.first() {
         if filters.iter().all(|(_, other)| other == branches) {
+            let mut branches = branches.clone();
+            let added = (!branches.contains(&default)).then(|| {
+                branches.push(default.clone());
+                default
+            });
             return Push {
-                branches: branches.clone(),
-                source: Source::Copied(first.clone()),
+                branches,
+                source: Source::Copied {
+                    path: first.clone(),
+                    added,
+                    guessed,
+                },
             };
         }
     }
-    match default_branch(root) {
-        Some(branch) => Push {
-            branches: vec![branch],
-            source: Source::DefaultBranch,
-        },
-        None => Push {
-            branches: vec![FALLBACK.to_owned()],
-            source: Source::Fallback,
+    Push {
+        branches: vec![default],
+        source: if guessed {
+            Source::Fallback
+        } else {
+            Source::DefaultBranch
         },
     }
 }
