@@ -718,6 +718,7 @@ fn init_ignores_the_greenshift_directory_creating_or_appending_to_gitignore() {
         "/.greenshift/",
         ".greenshift",
         "/.greenshift",
+        ".greenshift/  ",
     ] {
         for mine in [
             format!("target\n{line}\n"),
@@ -735,7 +736,16 @@ fn init_ignores_the_greenshift_directory_creating_or_appending_to_gitignore() {
         }
     }
     // Something else that merely mentions it is not ignoring it.
-    for mine in ["# .greenshift/\n", "!.greenshift/\n", ".greenshift/cache\n"] {
+    // Nor is a line git reads as another pattern: it keeps a trailing
+    // tab, and a `\r` that does not end the line.
+    for mine in [
+        "# .greenshift/\n",
+        "!.greenshift/\n",
+        ".greenshift/cache\n",
+        ".greenshift/\t\n",
+        ".greenshift\t",
+        ".greenshift/\r \n",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), ".gitignore", mine);
         let out = stdout_of(&mut init(dir.path(), &["--ci", "github"]));

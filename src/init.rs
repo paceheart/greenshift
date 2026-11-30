@@ -389,8 +389,9 @@ pub const IGNORED: &str = ".greenshift/";
 
 /// What to do with [`GITIGNORE`] under `root`: nothing when a line of it
 /// is `.greenshift/` already, with or without its leading or trailing
-/// `/`, and otherwise add [`IGNORED`] as a line of its own at the end,
-/// making the file if there is none. Every other byte of the file stays
+/// `/`, as git reads the line (trailing spaces aside), and otherwise add
+/// [`IGNORED`] as a line of its own at the end, making the file if there
+/// is none. Every other byte of the file stays
 /// as it was, whatever its encoding, as git reads it as bytes. A
 /// symlinked file is never read or written: it is skipped, with a note
 /// to add the line by hand. One that cannot be read is an error, and
@@ -407,10 +408,10 @@ pub fn gitignore_action(root: &Path) -> anyhow::Result<Action> {
     }
     let mut content = read_existing(root, &path)?.unwrap_or_default();
     let ignored = content.split(|&b| b == b'\n').any(|line| {
-        let end = line
-            .iter()
-            .rposition(|b| !b" \t\r".contains(b))
-            .map_or(0, |at| at + 1);
+        // As git reads the line: one `\r` before its newline dropped, then
+        // trailing spaces, but not tabs.
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let end = line.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
         matches!(
             &line[..end],
             b".greenshift/" | b".greenshift" | b"/.greenshift/" | b"/.greenshift"
