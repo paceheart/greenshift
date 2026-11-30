@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use assert_cmd::Command;
 use predicates::prelude::*;
 
+#[path = "common/action_pins.rs"]
+mod action_pins;
+
 const RELEASE: &str = "v0.3.0";
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WORKFLOW: &str = ".github/workflows/greenshift.yml";
@@ -135,7 +138,29 @@ fn init_adds_exactly_the_cards_selector_and_nothing_else() {
             "added the :greenshift test selector to project.clj",
         ));
     assert_eq!(read(dir.path(), "project.clj"), merged_vaelii(VAELII));
-    assert_eq!(snapshot(dir.path()).len(), 1, "only project.clj is there");
+    assert_eq!(read(dir.path(), ".gitignore"), ".greenshift/\n");
+    assert_eq!(
+        snapshot(dir.path()).len(),
+        2,
+        "only project.clj and .gitignore are there"
+    );
+}
+
+#[test]
+fn init_says_it_ignores_the_greenshift_directory_and_leaves_it_ignored() {
+    let dir = project(VAELII);
+    std::fs::write(dir.path().join(".gitignore"), "/target\n").unwrap();
+    init(dir.path(), &[])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("added .greenshift/ to .gitignore"));
+    assert_eq!(read(dir.path(), ".gitignore"), "/target\n.greenshift/\n");
+    init(dir.path(), &[])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(".gitignore is already up to date"))
+        .stdout(predicate::str::contains("nothing to change"));
+    assert_eq!(read(dir.path(), ".gitignore"), "/target\n.greenshift/\n");
 }
 
 #[test]
@@ -342,9 +367,11 @@ fn the_workflow_is_yaml_with_the_two_job_shape() {
 /// every action pinned to a commit.
 fn assert_two_jobs(workflow: &serde_json::Value) {
     assert_eq!(workflow["jobs"]["publish"]["needs"], "test");
+    // Pushes to the branches init chose (the default branch, in a
+    // scratch repository with no git), and by hand.
     assert_eq!(
         workflow["on"],
-        serde_json::json!(["push", "workflow_dispatch"])
+        serde_json::json!({"push": {"branches": ["main"]}, "workflow_dispatch": null})
     );
     for step in workflow["jobs"]["publish"]["steps"].as_array().unwrap() {
         assert!(!step["uses"].as_str().unwrap_or("").contains("checkout"));
@@ -581,14 +608,36 @@ fn assert_forges_agree(extra: &[&str], repo: impl Fn() -> tempfile::TempDir) {
                 }
             } else if github.starts_with("actions/checkout@") || github.starts_with("actions/cache")
             {
-                // Forgejo's mirror: the same repository at the same commit.
-                assert_eq!(forgejo, format!("https://data.forgejo.org/{github}"));
+                // Forgejo's mirror: the same repository, pinned to the v4
+                // commit Forgejo's runners have run, where GitHub's is the
+                // current release.
+                let (action, _) = github.rsplit_once('@').unwrap();
+                let (mirror, rev) = forgejo.rsplit_once('@').unwrap();
+                assert_eq!(mirror, format!("https://data.forgejo.org/{action}"));
+                assert_eq!(Some(rev), forgejo_v4_pin(action), "{forgejo}");
             } else {
                 assert_eq!(forgejo, format!("https://github.com/{github}"));
             }
             // Name, `id`, `if`, `with`, `env`, `run` and the rest.
             assert_eq!(github_step, forgejo_step, "{job}: {github}");
         }
+    }
+}
+
+/// The commit Forgejo's workflows pin `action` (on its mirror) to: the
+/// v4 releases they were first written with, kept there while the GitHub
+/// workflows move to current releases.
+fn forgejo_v4_pin(action: &str) -> Option<&'static str> {
+    match action
+        .split('/')
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("/")
+        .as_str()
+    {
+        "actions/checkout" => Some("11d5960a326750d5838078e36cf38b85af677262"),
+        "actions/cache" => Some("0057852bfaa89a56745cba8c7296529d2fc39830"),
+        _ => None,
     }
 }
 
@@ -634,10 +683,12 @@ fn project_dir_names_the_project_clj_init_edits() {
         read(dir.path(), "upstream/app/project.clj"),
         merged_vaelii(VAELII)
     );
+    // The repository's .gitignore, in the root, where init runs.
+    assert_eq!(read(dir.path(), ".gitignore"), ".greenshift/\n");
     assert_eq!(
         snapshot(dir.path()).len(),
-        1,
-        "only the project.clj is there"
+        2,
+        "only the project.clj and .gitignore are there"
     );
     init(dir.path(), &["--project-dir", "./upstream/app/"])
         .assert()
@@ -1573,5 +1624,436 @@ fn a_lein_download_matching_the_pin_is_installed_on_the_path_and_run() {
             "{}",
             ran.stdout
         );
+    }
+}
+
+#[test]
+fn ci_without_a_checksum_says_how_to_fetch_it() {
+    let dir = project(VAELII);
+    let fetch = "curl -fsSL https://github.com/paceheart/greenshift/releases/download/v0.6.3/\
+                 greenshift-v0.6.3-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1";
+    for forge in ["github", "forgejo"] {
+        let out = init(dir.path(), &["--ci", forge, "--release", "v0.6.3"])
+            .assert()
+            .code(2);
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(stderr.contains("--sha256"), "{stderr}");
+        assert!(stderr.contains(fetch), "{forge}: {stderr}");
+    }
+    // With no release, the command is shown for the TAG to be given.
+    let out = init(dir.path(), &["--ci"]).assert().code(2);
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("--release and --sha256"), "{stderr}");
+    assert!(
+        stderr.contains("releases/download/TAG/greenshift-TAG-x86_64-unknown-linux-musl.sha256"),
+        "{stderr}"
+    );
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+    assert_eq!(snapshot(dir.path()).len(), 1, "nothing written");
+}
+
+#[test]
+fn ci_with_a_checksum_but_no_release_asks_for_the_release_alone() {
+    let dir = project(VAELII);
+    let out = init(dir.path(), &["--ci", "--sha256", SHA256])
+        .assert()
+        .code(2);
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("--ci needs --release too"), "{stderr}");
+    assert!(!stderr.contains("curl"), "{stderr}");
+    assert_eq!(snapshot(dir.path()).len(), 1, "nothing written");
+}
+
+#[test]
+fn the_github_workflow_pins_the_current_releases() {
+    for extra in [&[][..], &["--test-args-file", "ci/args", "--setup", "make"]] {
+        let dir = project(VAELII);
+        init(dir.path(), &[&ci_args()[..], extra].concat())
+            .assert()
+            .success();
+        let written = read(dir.path(), WORKFLOW);
+        assert_eq!(action_pins::assert_current("init lein", &written), 8);
+    }
+}
+
+/// The workflow `init lein --ci <forge>` writes in `dir`, as JSON and as
+/// text.
+fn written(dir: &Path, forge: &str) -> (serde_json::Value, String) {
+    let path = if forge == "forgejo" {
+        FORGEJO_WORKFLOW
+    } else {
+        WORKFLOW
+    };
+    init(
+        dir,
+        &["--ci", forge, "--release", RELEASE, "--sha256", SHA256],
+    )
+    .assert()
+    .success();
+    (yaml(&dir.join(path)), words(&read(dir, path)))
+}
+
+/// Run git in `dir`, as a scratch identity, and assert it succeeds.
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn with_no_origin_head_the_one_of_origin_main_and_master_there_is_is_taken() {
+    let ci = ["--ci", "--release", RELEASE, "--sha256", SHA256];
+    let note = "git remote set-head origin --auto";
+    // No git at all: main is a guess, and init says so on stdout.
+    let dir = project(VAELII);
+    init(dir.path(), &ci)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(note));
+    // A clone with no origin/HEAD and origin/master alone: master, no
+    // guess; with origin/main as well, main, a guess again.
+    for (refs, want, guessed) in [
+        (&["master"][..], "master", false),
+        (&["master", "main"], "main", true),
+    ] {
+        let dir = project(VAELII);
+        git_in(dir.path(), &["init", "--quiet", "--initial-branch", "work"]);
+        git_in(
+            dir.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "first"],
+        );
+        for branch in refs {
+            git_in(
+                dir.path(),
+                &[
+                    "update-ref",
+                    &format!("refs/remotes/origin/{branch}"),
+                    "HEAD",
+                ],
+            );
+        }
+        let out = init(dir.path(), &ci).assert().success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert_eq!(stdout.contains(note), guessed, "{refs:?}: {stdout}");
+        assert_eq!(
+            yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+            serde_json::json!([want]),
+            "{refs:?}"
+        );
+    }
+}
+
+#[test]
+fn with_no_test_workflow_filter_pushes_run_on_the_default_branch_alone() {
+    for forge in ["github", "forgejo"] {
+        // No git to name the default branch: main, and the header says
+        // it was taken for it.
+        let dir = project(VAELII);
+        let (workflow, text) = written(dir.path(), forge);
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main"]),
+            "{forge}"
+        );
+        assert!(
+            text.contains(
+                "It runs on pushes to main (taken for the default branch, which git could not name"
+            ),
+            "{forge}: {text}"
+        );
+        // A clone whose origin/HEAD names trunk.
+        let dir = project(VAELII);
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "--quiet"]);
+        git(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/trunk",
+        ]);
+        let (workflow, text) = written(dir.path(), forge);
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["trunk"]),
+            "{forge}"
+        );
+        assert!(
+            text.contains("It runs on pushes to trunk (the default branch, as the repository's test workflows have no one push branch filter for init to copy)"),
+            "{forge}: {text}"
+        );
+        assert_eq!(workflow["on"]["workflow_dispatch"], serde_json::Value::Null);
+        assert!(workflow["on"]["pull_request"].is_null());
+    }
+}
+
+#[test]
+fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
+    // vaelii's test.yml, in short, and a release workflow that is not a
+    // test workflow and is not read.
+    let test_yml = "name: test\non:\n  push:\n    branches: [main, develop]\n  pull_request:\n\
+                    \n  workflow_dispatch:\njobs: {}\n";
+    let release_yml = "on:\n  push:\n    branches: [release]\njobs: {}\n";
+    for (forge, dir_name) in [("github", ".github"), ("forgejo", ".forgejo")] {
+        let dir = project(VAELII);
+        let workflows = dir.path().join(dir_name).join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("test.yml"), test_yml).unwrap();
+        std::fs::write(workflows.join("release.yml"), release_yml).unwrap();
+        let (workflow, text) = written(dir.path(), forge);
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main", "develop"]),
+            "{forge}"
+        );
+        assert!(
+            text.contains(&format!(
+                "It runs on pushes to main and develop (as {dir_name}/workflows/test.yml does: \
+                 init copied its push branch filter)"
+            )),
+            "{forge}: {text}"
+        );
+        // Run again, it finds its own workflow as it would write it.
+        init(
+            dir.path(),
+            &["--ci", forge, "--release", RELEASE, "--sha256", SHA256],
+        )
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("nothing to change"));
+        // A block list, quoted, reads the same.
+        std::fs::write(
+            workflows.join("test.yml"),
+            "on:\n  push:\n    branches:\n      - 'main'\n      - \"release/**\"\n",
+        )
+        .unwrap();
+        init(
+            dir.path(),
+            &[
+                "--ci",
+                forge,
+                "--release",
+                RELEASE,
+                "--sha256",
+                SHA256,
+                "--force",
+            ],
+        )
+        .assert()
+        .success();
+        let path = dir.path().join(dir_name).join("workflows/greenshift.yml");
+        assert_eq!(
+            yaml(&path)["on"]["push"]["branches"],
+            serde_json::json!(["main", "release/**"]),
+            "{forge}"
+        );
+    }
+}
+
+#[test]
+fn test_workflows_whose_filters_differ_run_on_the_default_branch_and_say_why() {
+    let dir = project(VAELII);
+    let workflows = dir.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("test.yml"),
+        "on:\n  push:\n    branches: [main, develop]\njobs: {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        workflows.join("ci.yml"),
+        "on:\n  push:\n    branches: [main]\njobs: {}\n",
+    )
+    .unwrap();
+    let (workflow, text) = written(dir.path(), "github");
+    assert_eq!(
+        workflow["on"]["push"]["branches"],
+        serde_json::json!(["main"])
+    );
+    // Both limit their pushes: the header must not say none does.
+    assert!(
+        text.contains(
+            "as the repository's test workflows have no one push branch filter for init to copy"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("no test workflow whose pushes"), "{text}");
+}
+
+#[test]
+fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_branch() {
+    for forge in ["github", "forgejo"] {
+        let dir = project(VAELII);
+        let (workflow, text) = written(dir.path(), forge);
+        let test = &workflow["jobs"]["test"];
+        assert_eq!(test["timeout-minutes"], 120, "{forge}");
+        assert_eq!(
+            test["concurrency"],
+            serde_json::json!({
+                "group": "greenshift-test-${{ github.ref }}",
+                "cancel-in-progress": "${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}"
+            }),
+            "{forge}"
+        );
+        assert!(
+            text.contains("The test job stops after 120 minutes"),
+            "{forge}: {text}"
+        );
+        // GitHub follows the job's group; Forgejo follows one only for a
+        // whole workflow, and the header says what holds there.
+        // On GitHub, the group keeps one run waiting: a newer push there
+        // replaces it, so not every default-branch run publishes.
+        let github_claim = "A push cancels its branch's run still going, but on the default \
+                            branch, where a run that has started goes on to publish; there a \
+                            newer push replaces only a run still waiting to start.";
+        let forgejo_says = "has no effect on Forgejo, which follows `concurrency` only for a \
+                            whole workflow: a push there may cancel the run still going on its \
+                            branch, the default branch's too";
+        if forge == "forgejo" {
+            assert!(!text.contains(github_claim), "{text}");
+            assert!(text.contains(forgejo_says), "{text}");
+        } else {
+            assert!(text.contains(github_claim), "{text}");
+            assert!(!text.contains(forgejo_says), "{text}");
+        }
+        // The publisher keeps its own group, never cancelled.
+        assert_eq!(
+            workflow["jobs"]["publish"]["concurrency"]["cancel-in-progress"],
+            false
+        );
+        let dir = project(VAELII);
+        init(
+            dir.path(),
+            &[
+                "--ci",
+                forge,
+                "--release",
+                RELEASE,
+                "--sha256",
+                SHA256,
+                "--timeout-minutes",
+                "45",
+            ],
+        )
+        .assert()
+        .success();
+        let path = if forge == "forgejo" {
+            FORGEJO_WORKFLOW
+        } else {
+            WORKFLOW
+        };
+        assert_eq!(
+            yaml(&dir.path().join(path))["jobs"]["test"]["timeout-minutes"],
+            45
+        );
+        let text = words(&read(dir.path(), path));
+        assert!(
+            text.contains("Give it the same --timeout-minutes too"),
+            "{text}"
+        );
+        assert!(
+            text.contains("The test job stops after 45 minutes"),
+            "{text}"
+        );
+    }
+    let dir = project(VAELII);
+    for bad in ["0", "-1", "abc", "", "1.5"] {
+        init(
+            dir.path(),
+            &[
+                "--ci",
+                "--release",
+                RELEASE,
+                "--sha256",
+                SHA256,
+                "--timeout-minutes",
+                bad,
+            ],
+        )
+        .assert()
+        .code(2);
+    }
+    init(dir.path(), &["--timeout-minutes", "45"])
+        .assert()
+        .code(2);
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+}
+
+#[test]
+fn a_copied_filter_without_the_default_branch_gets_it_added_so_the_publisher_runs() {
+    for (forge, dir_name) in [("github", ".github"), ("forgejo", ".forgejo")] {
+        for with_git in [false, true] {
+            let dir = project(VAELII);
+            let workflows = dir.path().join(dir_name).join("workflows");
+            std::fs::create_dir_all(&workflows).unwrap();
+            std::fs::write(
+                workflows.join("test.yml"),
+                "on:\n  push:\n    branches: [develop, 'release/**']\njobs: {}\n",
+            )
+            .unwrap();
+            let default = if with_git {
+                for args in [
+                    &["init", "--quiet"][..],
+                    &[
+                        "symbolic-ref",
+                        "refs/remotes/origin/HEAD",
+                        "refs/remotes/origin/trunk",
+                    ],
+                ] {
+                    let out = std::process::Command::new("git")
+                        .current_dir(dir.path())
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                }
+                "trunk"
+            } else {
+                "main"
+            };
+            let (workflow, text) = written(dir.path(), forge);
+            assert_eq!(
+                workflow["on"]["push"]["branches"],
+                serde_json::json!(["develop", "release/**", default]),
+                "{forge} git={with_git}"
+            );
+            assert!(
+                text.contains(&format!(
+                    "It runs on pushes to develop, release/** and {default} (as \
+                     {dir_name}/workflows/test.yml does: init copied its push branch filter, \
+                     and added {default}, the default branch"
+                )),
+                "{forge} git={with_git}: {text}"
+            );
+            // A second run finds its own workflow as it would write it.
+            init(
+                dir.path(),
+                &["--ci", forge, "--release", RELEASE, "--sha256", SHA256],
+            )
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("nothing to change"));
+        }
     }
 }

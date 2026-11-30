@@ -13,10 +13,19 @@
 # refs/greenshift/history (greenshift's docs/design/durable-history.md),
 # and records every deftest's result. This workflow is separate from the
 # repository's own test workflow and changes nothing in it: make it a
-# required check only if you mean to. It runs on pushes and by hand, not
-# on pull requests, as a whole-suite run in one job can take a long time;
-# add `pull_request` below to run it there too (pull requests never
-# publish).
+# required check only if you mean to.
+#
+# It runs on pushes to main (taken for the default branch, which git could not
+# name, as the repository's test workflows have no one push branch filter for
+# init to copy; edit `branches` below if main is not the default branch), and
+# by hand, not on pull requests, as a whole-suite run in one job can take a
+# long time; add `pull_request` below to run it there too (pull requests never
+# publish). The test job stops after 120 minutes (--timeout-minutes). The test
+# job's concurrency group, which on GitHub keeps a push from cancelling the
+# default branch's run, has no effect on Forgejo, which follows `concurrency`
+# only for a whole workflow: a push there may cancel the run still going on its
+# branch, the default branch's too (current Forgejo does so by default), and a
+# cancelled run does not publish.
 #
 # THIS WORKFLOW IS NOT ISOLATED. greenshift's durable-history design
 # (docs/design/durable-history.md, "Forgejo capability gate") says:
@@ -62,7 +71,10 @@
 # its pinned checksum, so the runner needs to reach both.
 name: greenshift
 
-on: [push, workflow_dispatch]
+on:
+  push:
+    branches: ['main']
+  workflow_dispatch:
 
 env:
   GREENSHIFT_RELEASE: 'v0.3.0'
@@ -72,6 +84,13 @@ env:
 jobs:
   test:
     runs-on: 'docker'
+    timeout-minutes: 120
+    # On GitHub, one run a branch: a push cancels the one still going, but
+    # on the default branch. Forgejo follows `concurrency` only for a whole
+    # workflow, so not this (see the top of the file).
+    concurrency:
+      group: greenshift-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
     steps:
       - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -112,7 +131,7 @@ jobs:
           path: .greenshift/cache
           key: ${{ steps.history.outputs.key }}
       - name: Set up JDK 25
-        uses: https://github.com/actions/setup-java@77dd5b2ce225ea11469928ac317850245a74ae78 # v6.2.0
+        uses: https://github.com/actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
           java-version: '25'

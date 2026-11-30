@@ -30,6 +30,7 @@ use crate::tainted::Tainted;
 
 pub mod lein;
 pub mod nextest;
+pub mod push;
 
 /// The last published release without `run nextest` and durable history:
 /// a workflow pinned to it, or to anything older, could not work.
@@ -242,6 +243,23 @@ impl std::str::FromStr for Sha256 {
     }
 }
 
+/// Why `--sha256` is needed and the command that fetches the checksum
+/// `release` publishes beside its binary, or for a `TAG` still to be
+/// chosen: for a usage error when it is missing. The command reads only
+/// the release's own `.sha256` file, so the message also says to check
+/// the checksum independently, as the pin is meant to be.
+pub fn sha256_help(release: Option<&Release>) -> String {
+    let tag = release.map_or("TAG", Release::as_str);
+    format!(
+        "--sha256 is the SHA-256 of the release's binary. The release publishes it in a \
+         .sha256 file beside the binary; this prints it:\n\n    curl -fsSL \
+         https://github.com/paceheart/greenshift/releases/download/{tag}/\
+         greenshift-{tag}-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1\n\n\
+         Check it independently before you pin it: the workflow trusts the binary \
+         only as far as this checksum."
+    )
+}
+
 /// A runner label for `runs-on`: letters, digits and `.`, `_`, `-`, `:`,
 /// so that it goes into a single-quoted YAML string as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,14 +312,17 @@ pub enum Action {
         replaces: bool,
     },
     /// Replace the file that is there with `content`, an edit of it that
-    /// adds `what`.
+    /// adds `what`: bytes, as the file it edits may not be UTF-8.
     Edit {
         path: PathBuf,
-        content: String,
+        content: Vec<u8>,
         what: String,
     },
     /// Nothing to do: the file is already as wanted.
     Unchanged { path: PathBuf },
+    /// Left alone, though not as wanted, with a note saying what to do
+    /// by hand; the rest is still written.
+    Skipped { note: String },
     /// The file exists and differs, and `--force` was not given; `why`
     /// says so in place of the general message, when given.
     Conflict { path: PathBuf, why: Option<String> },
@@ -357,6 +378,60 @@ pub fn read_existing(root: &Path, path: &Path) -> anyhow::Result<Option<Vec<u8>>
     }
 }
 
+/// The repository's ignore file, which `init` makes ignore [`IGNORED`].
+pub const GITIGNORE: &str = ".gitignore";
+
+/// greenshift's own directory, where `run` keeps the history store by
+/// default and the workflows keep the history cache and artifact, as
+/// `init` adds it to [`GITIGNORE`]: at any depth, so that it covers a
+/// project in a subdirectory (`--project-dir`) run there too.
+pub const IGNORED: &str = ".greenshift/";
+
+/// What to do with [`GITIGNORE`] under `root`: nothing when a line of it
+/// is `.greenshift/` already, with or without its leading or trailing
+/// `/`, as git reads the line (trailing spaces aside), and otherwise add
+/// [`IGNORED`] as a line of its own at the end, making the file if there
+/// is none. Every other byte of the file stays
+/// as it was, whatever its encoding, as git reads it as bytes. A
+/// symlinked file is never read or written: it is skipped, with a note
+/// to add the line by hand. One that cannot be read is an error, and
+/// then nothing is written.
+pub fn gitignore_action(root: &Path) -> anyhow::Result<Action> {
+    let path = PathBuf::from(GITIGNORE);
+    if std::fs::symlink_metadata(root.join(&path)).is_ok_and(|meta| meta.is_symlink()) {
+        return Ok(Action::Skipped {
+            note: format!(
+                "{GITIGNORE} is a symlink, so init leaves it alone; add {IGNORED} to the \
+                 ignore file it points to yourself"
+            ),
+        });
+    }
+    let mut content = read_existing(root, &path)?.unwrap_or_default();
+    let ignored = content.split(|&b| b == b'\n').any(|line| {
+        // As git reads the line: one `\r` before its newline dropped, then
+        // trailing spaces, but not tabs.
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let end = line.iter().rposition(|&b| b != b' ').map_or(0, |at| at + 1);
+        matches!(
+            &line[..end],
+            b".greenshift/" | b".greenshift" | b"/.greenshift/" | b"/.greenshift"
+        )
+    });
+    if ignored {
+        return Ok(Action::Unchanged { path });
+    }
+    if !content.is_empty() && !content.ends_with(b"\n") {
+        content.push(b'\n');
+    }
+    content.extend_from_slice(IGNORED.as_bytes());
+    content.push(b'\n');
+    Ok(Action::Edit {
+        path,
+        content,
+        what: IGNORED.to_owned(),
+    })
+}
+
 /// A wanted file ready to put in place, or already there.
 enum Ready<'a> {
     Write {
@@ -368,6 +443,9 @@ enum Ready<'a> {
     },
     Unchanged {
         path: &'a Path,
+    },
+    Skipped {
+        note: &'a str,
     },
 }
 
@@ -405,12 +483,14 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
                 path,
                 content,
                 replaces,
-            } => Some(staged(root, path, content).map(|file| Ready::Write {
-                path,
-                replaces: *replaces,
-                adds: None,
-                file,
-            })),
+            } => Some(
+                staged(root, path, content.as_bytes()).map(|file| Ready::Write {
+                    path,
+                    replaces: *replaces,
+                    adds: None,
+                    file,
+                }),
+            ),
             Action::Edit {
                 path,
                 content,
@@ -422,10 +502,12 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
                 file,
             })),
             Action::Unchanged { path } => Some(Ok(Ready::Unchanged { path })),
+            Action::Skipped { note } => Some(Ok(Ready::Skipped { note })),
             Action::Conflict { .. } => None,
         })
         .collect::<anyhow::Result<Vec<Ready>>>()?;
     let mut changed = false;
+    let mut skipped = false;
     for item in ready {
         match item {
             Ready::Write {
@@ -446,19 +528,26 @@ pub fn apply(root: &Path, actions: &[Action]) -> anyhow::Result<ExitCode> {
                 }
                 changed = true;
             }
+            Ready::Skipped { note } => {
+                println!("greenshift: note: {note}");
+                skipped = true;
+            }
             Ready::Unchanged { path } => {
                 println!("greenshift: {} is already up to date", Tainted::from(path));
             }
         }
     }
-    if !changed {
+    if !changed && skipped {
+        // A file left alone still wants what its note says.
+        println!("greenshift: nothing else to change");
+    } else if !changed {
         println!("greenshift: nothing to change; the repository is already set up");
     }
     Ok(ExitCode::SUCCESS)
 }
 
 /// [`stage`] for `path` under `root`, with an error naming it.
-fn staged(root: &Path, path: &Path, content: &str) -> anyhow::Result<tempfile::NamedTempFile> {
+fn staged(root: &Path, path: &Path, content: &[u8]) -> anyhow::Result<tempfile::NamedTempFile> {
     stage(&root.join(path), content)
         .with_context(|| format!("could not write {}; nothing written", Tainted::from(path)))
 }
@@ -467,7 +556,7 @@ fn staged(root: &Path, path: &Path, content: &str) -> anyhow::Result<tempfile::N
 /// for renaming into place, so the file is never left half written. It
 /// has the mode of the file it replaces, or else the mode any new file
 /// gets.
-fn stage(path: &Path, content: &str) -> std::io::Result<tempfile::NamedTempFile> {
+fn stage(path: &Path, content: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
     let dir = dir.unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir)?;
@@ -485,7 +574,7 @@ fn stage(path: &Path, content: &str) -> std::io::Result<tempfile::NamedTempFile>
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    std::io::Write::write_all(&mut file, content.as_bytes())?;
+    std::io::Write::write_all(&mut file, content)?;
     Ok(file)
 }
 

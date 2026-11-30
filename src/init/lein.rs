@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
+use super::push::{Push, Source};
 use super::{Action, Forge, Release, RunnerLabel, Sha256, Want};
 use crate::lein::{self, Merge};
 use crate::tainted::Tainted;
@@ -21,6 +22,11 @@ const LEIN_VERSION: &str = "2.12.0";
 /// The SHA-256 of [`LEIN_VERSION`]'s `bin/lein`, which the Forgejo
 /// workflow downloads and checks itself.
 const LEIN_SHA256: &str = "f8e1266c0c78c08bd4af6e111889ecc316c9dd56d1e8645bbee6c1703d351bc3";
+
+/// How long the test job may run, in minutes, unless `--timeout-minutes`
+/// says otherwise: a whole-suite run in one job, but well short of the
+/// forge's own limit (GitHub's is 360).
+pub const DEFAULT_TIMEOUT_MINUTES: u32 = 120;
 
 /// The project file `init lein` edits.
 pub const PROJECT_CLJ: &str = "project.clj";
@@ -273,6 +279,11 @@ pub struct Settings<'a> {
     /// The file of `lein test` arguments the tests run with, if any;
     /// without it, `lein test`'s default selection.
     pub test_args: Option<&'a TestArgsFile>,
+    /// The branches the workflow runs on for pushes.
+    pub push: &'a Push,
+    /// How long the test job may run, in minutes, if given; else
+    /// [`DEFAULT_TIMEOUT_MINUTES`].
+    pub timeout_minutes: Option<u32>,
 }
 
 /// Where the workflow goes for `forge`: where `init nextest` writes its.
@@ -317,6 +328,7 @@ pub fn workflow(settings: &Settings<'_>) -> String {
         (settings.setup.is_some(), "--setup"),
         (!project.is_root(), "--project-dir"),
         (settings.test_args.is_some(), "--test-args-file"),
+        (settings.timeout_minutes.is_some(), "--timeout-minutes"),
     ]
     .into_iter()
     .filter_map(|(given, flag)| given.then_some(flag))
@@ -354,6 +366,32 @@ pub fn workflow(settings: &Settings<'_>) -> String {
             )
         }
     };
+    let timeout = settings
+        .timeout_minutes
+        .unwrap_or(DEFAULT_TIMEOUT_MINUTES)
+        .to_string();
+    let cancels = match settings.forge {
+        Forge::Github => {
+            "A push cancels its branch's run still going, but on the default branch, where \
+             a run that has started goes on to publish; there a newer push replaces only a \
+             run still waiting to start."
+        }
+        Forge::Forgejo => {
+            "The test job's concurrency group, which on GitHub keeps a push from cancelling \
+             the default branch's run, has no effect on Forgejo, which follows `concurrency` \
+             only for a whole workflow: a push there may cancel the run still going on its \
+             branch, the default branch's too (current Forgejo does so by default), and a \
+             cancelled run does not publish."
+        }
+    };
+    let triggers = comment(&format!(
+        "It runs on pushes to {} ({}), and by hand, not on pull requests, as a whole-suite \
+         run in one job can take a long time; add `pull_request` below to run it there too \
+         (pull requests never publish). The test job stops after {timeout} minutes \
+         (--timeout-minutes). {cancels}",
+        settings.push.listed(),
+        why_these_branches(settings.push)
+    ));
     let setup = settings.setup.map_or_else(String::new, |setup| {
         format!(
             "      # From --setup: run in the repository root, before the tests.\n      \
@@ -364,6 +402,8 @@ pub fn workflow(settings: &Settings<'_>) -> String {
     super::forgejo_paragraphs(template)
         .replace("@AGAIN@\n", &again)
         .replace("@SELECTION@\n", &selection)
+        .replace("@TRIGGERS@\n", &triggers)
+        .replace("@PUSH_BRANCHES@", &settings.push.yaml())
         .replace("@READ_TEST_ARGS@\n", &read_test_args)
         .replace("@TEST_ARGS@", test_args)
         .replace("@WORKING_DIRECTORY@\n", &working_directory)
@@ -373,11 +413,48 @@ pub fn workflow(settings: &Settings<'_>) -> String {
         .replace("@RELEASE@", settings.release.as_str())
         .replace("@SHA256@", settings.sha256.as_str())
         .replace("@RUNS_ON@", settings.runs_on.as_str())
+        .replace("@TIMEOUT@", &timeout)
         .replace("@JAVA@", settings.java.as_str())
         .replace("@LEIN_SHA256@", LEIN_SHA256)
         .replace("@LEIN@", LEIN_VERSION)
         // Last, so that nothing in the command is taken for a placeholder.
         .replace("@SETUP@\n", &setup)
+}
+
+/// Why the workflow runs on `push`'s branches, for its header.
+fn why_these_branches(push: &Push) -> String {
+    let no_filter =
+        "the repository's test workflows have no one push branch filter for init to copy";
+    match &push.source {
+        Source::Copied {
+            path,
+            added,
+            guessed,
+        } => {
+            let copied = format!(
+                "as {} does: init copied its push branch filter",
+                path.display()
+            );
+            match added {
+                None => copied,
+                Some(branch) if *guessed => format!(
+                    "{copied}, and added {branch}, the default branch as far as init can tell \
+                     (git could not name it), so that pushes there run and publish the history; \
+                     edit `branches` below if {branch} is not the default branch"
+                ),
+                Some(branch) => format!(
+                    "{copied}, and added {branch}, the default branch, so that pushes there \
+                     run and publish the history"
+                ),
+            }
+        }
+        Source::DefaultBranch => format!("the default branch, as {no_filter}"),
+        Source::Fallback => format!(
+            "taken for the default branch, which git could not name, as {no_filter}; \
+             edit `branches` below if {} is not the default branch",
+            push.listed()
+        ),
+    }
 }
 
 /// What to do with `project.clj` in `project` under `root`: add the
@@ -417,7 +494,7 @@ pub fn project_action(
         Merge::Unchanged => Action::Unchanged { path },
         Merge::Changed(content) => Action::Edit {
             path,
-            content,
+            content: content.into_bytes(),
             what: "the :greenshift test selector".to_owned(),
         },
         Merge::Conflict => Action::Conflict {
@@ -458,6 +535,11 @@ mod tests {
                 project,
                 setup: Some(&setup),
                 test_args: Some(&test_args),
+                push: &Push {
+                    branches: vec!["main".into()],
+                    source: Source::Fallback,
+                },
+                timeout_minutes: Some(30),
             });
             // Any `@NAME@` left, whether or not `workflow` knows the name.
             let parts: Vec<&str> = text.split('@').collect();

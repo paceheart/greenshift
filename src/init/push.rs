@@ -1,0 +1,592 @@
+//! The branches a workflow `init lein --ci` writes runs on for pushes: the
+//! `push` branch filter of the repository's own test workflow, when it has
+//! one, and otherwise the default branch alone, so that the whole-suite
+//! run goes to no more branches than the project's own CI. A copied
+//! filter gets the default branch added when it lacks it: the publisher
+//! runs only for pushes there. Only the branches are copied, not a
+//! `paths` or `paths-ignore` filter beside them.
+//!
+//! The repository's workflows are read, never run or changed, by a small
+//! reader of the one shape a branch filter takes ([`push_branches`]):
+//! anything it does not follow is taken as no filter, and then the default
+//! branch is used, which is never more runs than the filter would give.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::Forge;
+
+/// Where the pushed branches come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// The `push` filter of the workflow at `path`, relative to the
+    /// repository root, with the default branch added to it when it was
+    /// not there (`added`), so that the publisher, which runs on pushes
+    /// to the default branch, runs; `guessed` when that branch is
+    /// [`FALLBACK`], as git names none.
+    Copied {
+        path: PathBuf,
+        added: Option<String>,
+        guessed: bool,
+    },
+    /// The default branch, as git names it: `origin/HEAD`, or the only
+    /// one of `origin/main` and `origin/master` there is.
+    DefaultBranch,
+    /// [`FALLBACK`], as git names no default branch.
+    Fallback,
+}
+
+/// The branch taken as the default when git names none.
+pub const FALLBACK: &str = "main";
+
+/// The branches a workflow runs on for pushes, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Push {
+    /// The branch names or patterns, as `on.push.branches` takes them.
+    pub branches: Vec<String>,
+    pub source: Source,
+}
+
+impl Push {
+    /// `on.push.branches` as a YAML flow sequence of single-quoted
+    /// strings.
+    pub fn yaml(&self) -> String {
+        let quoted: Vec<String> = self
+            .branches
+            .iter()
+            .map(|branch| format!("'{}'", branch.replace('\'', "''")))
+            .collect();
+        format!("[{}]", quoted.join(", "))
+    }
+
+    /// Whether the default branch among the branches is [`FALLBACK`],
+    /// taken for it as git names none.
+    pub fn guessed(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Fallback | Source::Copied { guessed: true, .. }
+        )
+    }
+
+    /// The branches as a sentence names them: `a`, `a and b`, `a, b and c`.
+    pub fn listed(&self) -> String {
+        match self.branches.as_slice() {
+            [] => String::new(),
+            [one] => one.clone(),
+            [init @ .., last] => format!("{} and {last}", init.join(", ")),
+        }
+    }
+}
+
+/// The directories of workflows read for `forge`: for GitHub,
+/// `.github/workflows`; for Forgejo, each it may run, as a repository on
+/// it may keep its test workflow in any of them (and `init` itself adds
+/// `.forgejo/workflows`, so that a second run reads what the first did).
+fn workflows_dirs(forge: Forge) -> &'static [&'static str] {
+    match forge {
+        Forge::Github => &[".github/workflows"],
+        Forge::Forgejo => &[
+            ".forgejo/workflows",
+            ".gitea/workflows",
+            ".github/workflows",
+        ],
+    }
+}
+
+/// Words with `test` in them that do not name tests, as in
+/// `publish-latest.yml` or `attestation.yml`.
+const NOT_TEST_WORDS: [&str; 5] = ["latest", "attest", "contest", "protest", "detest"];
+
+/// Whether the workflow file `name` is one of the repository's test
+/// workflows, by its name: a `.yml` or `.yaml` file whose stem has `test`
+/// in it, not counting [`NOT_TEST_WORDS`], or is `ci`, and not
+/// greenshift's own. A name with `@` is not read, as the header that
+/// names it could take it for a placeholder, nor one with a character
+/// YAML may not hold even in a comment.
+fn is_test_workflow(name: &str) -> bool {
+    if name.contains('@') || name.contains(unprintable) {
+        return false;
+    }
+    let Some(stem) = name
+        .strip_suffix(".yml")
+        .or_else(|| name.strip_suffix(".yaml"))
+    else {
+        return false;
+    };
+    let stem = stem.to_ascii_lowercase();
+    let tested = NOT_TEST_WORDS
+        .iter()
+        .fold(stem.clone(), |stem, word| stem.replace(word, " "))
+        .contains("test");
+    stem != "greenshift" && (tested || stem == "ci")
+}
+
+/// The branches the workflow `init` writes for `forge` under `root` runs
+/// on for pushes: the filter of the repository's test workflows
+/// ([`is_test_workflow`], in [`workflows_dirs`]) when every one with a
+/// filter has the same, read through no symlink, with the default branch
+/// added when it is not in it; otherwise the default branch alone.
+pub fn detect(root: &Path, forge: Forge) -> Push {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for dir in workflows_dirs(forge) {
+        let mut names: Vec<String> = std::fs::read_dir(root.join(dir))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| is_test_workflow(name))
+            .collect();
+        names.sort();
+        paths.extend(names.into_iter().map(|name| Path::new(dir).join(name)));
+    }
+    let filters: Vec<(PathBuf, Vec<String>)> = paths
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = super::read_existing(root, &path).ok()??;
+            let text = String::from_utf8(bytes).ok()?;
+            let branches = push_branches(&text)?;
+            Some((path, branches))
+        })
+        .collect();
+    let (default, guessed) = match default_branch(root) {
+        Some(branch) => (branch, false),
+        None => (FALLBACK.to_owned(), true),
+    };
+    if let Some((first, branches)) = filters.first() {
+        if filters.iter().all(|(_, other)| other == branches) {
+            let mut branches = branches.clone();
+            let added = (!branches.contains(&default)).then(|| {
+                branches.push(default.clone());
+                default
+            });
+            return Push {
+                branches,
+                source: Source::Copied {
+                    path: first.clone(),
+                    added,
+                    guessed,
+                },
+            };
+        }
+    }
+    Push {
+        branches: vec![default],
+        source: if guessed {
+            Source::Fallback
+        } else {
+            Source::DefaultBranch
+        },
+    }
+}
+
+/// The default branch of the repository at `root`, as its `origin/HEAD`
+/// names it, or else the one of `origin/main` and `origin/master` there
+/// is, when there is exactly one, if git can say. Git runs with no
+/// inherited `GIT_*` variable and finds no repository above `root`; a
+/// branch whose name could not go into the workflow as it is counts as
+/// none.
+fn default_branch(root: &Path) -> Option<String> {
+    let root = std::path::absolute(root).ok()?;
+    let ceiling = std::env::join_paths([root.parent()?]).ok()?;
+    let git = |args: &[&str]| -> Option<String> {
+        let mut git = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                git.env_remove(key);
+            }
+        }
+        let out = git
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    };
+    let branch = match git(&[
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+    ]) {
+        Some(text) => text
+            .trim_end_matches('\n')
+            .strip_prefix("origin/")?
+            .to_owned(),
+        None => {
+            // A repository pushed from a local one has no origin/HEAD;
+            // its default branch is most often the one of these it has.
+            let wanted = ["refs/remotes/origin/main", "refs/remotes/origin/master"];
+            let text = git(&[&["for-each-ref", "--format=%(refname)"][..], &wanted].concat())?;
+            let found: Vec<&str> = text.lines().filter(|r| wanted.contains(r)).collect();
+            match found.as_slice() {
+                [one] => one.strip_prefix("refs/remotes/origin/")?.to_owned(),
+                _ => return None,
+            }
+        }
+    };
+    branch_ok(&branch).then_some(branch)
+}
+
+/// Whether `c` is a character YAML may not hold, even in a comment or a
+/// quoted string: a control character (but for tab and the line breaks,
+/// which init never copies either), U+FFFE or U+FFFF, or a byte order
+/// mark, which may begin a stream only.
+fn unprintable(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{feff}' | '\u{fffe}' | '\u{ffff}')
+}
+
+/// Whether `branch` can go into the workflow, quoted, and its header
+/// comment: a nonempty name or pattern of at most 255 bytes, with no
+/// whitespace, character YAML may not hold ([`unprintable`]) or `@`,
+/// which would let it be taken for one of the template's `@NAME@`
+/// placeholders.
+fn branch_ok(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= 255
+        && branch
+            .chars()
+            .all(|c| !unprintable(c) && !c.is_whitespace() && c != '@')
+}
+
+/// One line of a workflow: its indentation and its content, comment
+/// removed and trailing whitespace trimmed; `None` for a line with a tab
+/// in its indentation, which YAML does not allow and this reader does not
+/// follow.
+fn line(text: &str) -> Option<(usize, &str)> {
+    let content = text.trim_start_matches(' ');
+    if content.starts_with('\t') {
+        return None;
+    }
+    let indent = text.len() - content.len();
+    // A `#` at the start or after whitespace begins a comment. One inside
+    // a quoted scalar is taken for one too, leaving the quote unpaired,
+    // which `scalar` refuses: such a pattern is not followed.
+    let mut end = content.len();
+    let mut previous = ' ';
+    for (at, c) in content.char_indices() {
+        if c == '#' && previous.is_whitespace() {
+            end = at;
+            break;
+        }
+        previous = c;
+    }
+    Some((indent, content[..end].trim_end()))
+}
+
+/// The lines of `text` as [`line`] gives them, blank ones and comments
+/// dropped, or `None` when any cannot be followed. A document marker or
+/// a second document is not followed either.
+fn lines(text: &str) -> Option<Vec<(usize, &str)>> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let (indent, content) = line(raw)?;
+        if content.is_empty() {
+            continue;
+        }
+        if indent == 0 && (content == "---" || content == "...") {
+            if out.is_empty() && content == "---" {
+                continue;
+            }
+            return None;
+        }
+        out.push((indent, content));
+    }
+    Some(out)
+}
+
+/// `content` as `key: value` with `key` (plain, or quoted with either
+/// quote) one of `keys`: the value, trimmed, possibly empty.
+fn value_of<'a>(content: &'a str, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        [key.to_string(), format!("'{key}'"), format!("\"{key}\"")]
+            .iter()
+            .find_map(|spelled| {
+                content
+                    .strip_prefix(spelled.as_str())?
+                    .strip_prefix(':')
+                    .filter(|rest| rest.is_empty() || rest.starts_with(' '))
+                    .map(str::trim)
+            })
+    })
+}
+
+/// The lines of the block under the line at `at`: those after it
+/// indented more than it, up to the first that is not. A sequence's
+/// items may sit at the key's own indentation, so with `items`, lines
+/// at that indentation that begin `- ` belong too.
+fn block<'a>(lines: &'a [(usize, &'a str)], at: usize, items: bool) -> &'a [(usize, &'a str)] {
+    let indent = lines[at].0;
+    let rest = &lines[at + 1..];
+    let end = rest
+        .iter()
+        .position(|&(i, content)| {
+            !(i > indent || (items && i == indent && (content == "-" || content.starts_with("- "))))
+        })
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The keys of a block mapping: the index of each line at the block's
+/// first indentation.
+fn keys(block: &[(usize, &str)]) -> Vec<usize> {
+    let indent = block.first().map_or(0, |&(i, _)| i);
+    (0..block.len())
+        .filter(|&at| block[at].0 == indent)
+        .collect()
+}
+
+/// A YAML scalar as a branch filter takes it: plain, or quoted with
+/// either quote and no escape; `None` for anything else, or a branch
+/// [`branch_ok`] refuses.
+fn scalar(text: &str) -> Option<String> {
+    let text = text.trim();
+    let value = if let Some(inner) = text.strip_prefix('\'') {
+        inner.strip_suffix('\'')?.replace("''", "'")
+    } else if let Some(inner) = text.strip_prefix('"') {
+        let inner = inner.strip_suffix('"')?;
+        if inner.contains('\\') {
+            return None;
+        }
+        inner.to_owned()
+    } else {
+        // A plain scalar that YAML reads as an alias, tag, block scalar
+        // or something else again, or one holding flow syntax, is not
+        // followed.
+        let indicator = text.starts_with([
+            '&', '*', '!', '|', '>', '%', '@', '`', '{', '[', '\'', '"', '?', ':',
+        ]);
+        if indicator
+            || text == "-"
+            || text.starts_with("- ")
+            || text.contains(": ")
+            || text.contains([',', '[', ']', '{', '}'])
+        {
+            return None;
+        }
+        text.to_owned()
+    };
+    branch_ok(&value).then_some(value)
+}
+
+/// A flow sequence of scalars, `[a, 'b', "c"]`, on one line.
+fn flow_sequence(text: &str) -> Option<Vec<String>> {
+    let inner = text.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.contains(['[', ']', '{', '}']) {
+        return None;
+    }
+    // A comma splits a quoted item too, leaving its quotes unpaired,
+    // which `scalar` refuses: a pattern with a comma is not followed.
+    let items: Vec<&str> = inner
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .collect();
+    items.into_iter().map(scalar).collect()
+}
+
+/// The branches the workflow `text` runs on for pushes, when its `on`
+/// limits `push` with a `branches` list: `on: {push: {branches: [...]}}`
+/// in block style, the list in either style. `None` when it has no such
+/// filter (no `push`, a `push` of every branch, only `branches-ignore` or
+/// `tags`), or when the reader cannot follow the file.
+pub fn push_branches(text: &str) -> Option<Vec<String>> {
+    let lines = lines(text)?;
+    let on = lines
+        .iter()
+        .position(|&(indent, content)| indent == 0 && value_of(content, &["on"]).is_some())?;
+    if !value_of(lines[on].1, &["on"])?.is_empty() {
+        // `on: push`, `on: [push, ...]` or a flow mapping: no filter this
+        // reader follows.
+        return None;
+    }
+    let on_block = block(&lines, on, false);
+    let push = keys(on_block)
+        .into_iter()
+        .find(|&at| value_of(on_block[at].1, &["push"]).is_some())?;
+    if !value_of(on_block[push].1, &["push"])?.is_empty() {
+        return None;
+    }
+    let push_block = block(on_block, push, false);
+    let branches = keys(push_block)
+        .into_iter()
+        .find(|&at| value_of(push_block[at].1, &["branches"]).is_some())?;
+    let value = value_of(push_block[branches].1, &["branches"])?;
+    let list = if value.is_empty() {
+        let items = block(push_block, branches, true);
+        let indent = items.first()?.0;
+        items
+            .iter()
+            .map(|&(i, content)| {
+                if i != indent {
+                    return None;
+                }
+                scalar(content.strip_prefix("- ")?)
+            })
+            .collect::<Option<Vec<String>>>()?
+    } else if value.starts_with('[') {
+        flow_sequence(value)?
+    } else {
+        vec![scalar(value)?]
+    };
+    (!list.is_empty()).then_some(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(items: &[&str]) -> Option<Vec<String>> {
+        Some(items.iter().map(|&item| item.to_owned()).collect())
+    }
+
+    #[test]
+    fn a_push_branch_filter_is_read_in_either_list_style() {
+        for (text, want) in [
+            (
+                "on:\n  push:\n    branches: [main, develop]\n  pull_request:\n",
+                strings(&["main", "develop"]),
+            ),
+            (
+                "name: test\n# comment\non:\n  push:\n    branches:\n      - main\n      - 'release/**'\n",
+                strings(&["main", "release/**"]),
+            ),
+            (
+                "'on':\n  push:\n    paths: ['src/**']\n    branches:\n    - \"main\"  # the trunk\n  workflow_dispatch:\njobs: {}\n",
+                strings(&["main"]),
+            ),
+            (
+                "on:\n  workflow_dispatch:\n  push:\n    branches: main\n",
+                strings(&["main"]),
+            ),
+            (
+                "---\non:\n    push:\n        branches: [ 'it''s' , \"v1\" ]\n",
+                strings(&["it's", "v1"]),
+            ),
+            // vaelii's test.yml, in short.
+            (
+                "name: test\non:\n  push:\n    branches: [main, develop]\n  pull_request:\n  schedule:\n    - cron: \"0 8 * * 1\"\n  workflow_dispatch:\n\npermissions:\n  contents: read\n",
+                strings(&["main", "develop"]),
+            ),
+        ] {
+            assert_eq!(push_branches(text), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn no_filter_or_one_the_reader_does_not_follow_is_none() {
+        for text in [
+            "",
+            "on: push\n",
+            "on: [push, pull_request]\n",
+            "on: {push: {branches: [main]}}\n",
+            "on:\n  push:\n  pull_request:\n",
+            "on:\n  pull_request:\n    branches: [main]\n",
+            "on:\n  push:\n    branches-ignore: [wip]\n",
+            "on:\n  push:\n    tags: ['v*']\n",
+            "on:\n  push:\n    branches: []\n",
+            "on:\n  push:\n    branches: *anchor\n",
+            "on:\n  push:\n    branches: [\"a\\tb\"]\n",
+            "on:\n  push:\n    branches: [[main]]\n",
+            "on:\n\tpush:\n",
+            "on:\n  push:\n    branches:\n      - main\n        - nested\n",
+            "jobs:\n  on:\n    push:\n      branches: [main]\n",
+            "on:\n  push:\n    branches: [main]\n---\non: push\n",
+        ] {
+            assert_eq!(push_branches(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn only_test_workflows_are_read() {
+        for name in [
+            "test.yml",
+            "tests.yaml",
+            "ci.yml",
+            "unit-tests.yml",
+            "Test.yml",
+            "unittest.yml",
+            "e2eTests.yml",
+            "pytest.yaml",
+            "testing.yml",
+            "latest-tests.yml",
+        ] {
+            assert!(is_test_workflow(name), "{name}");
+        }
+        for name in [
+            "greenshift.yml",
+            "release.yml",
+            "deploy.yaml",
+            "test.txt",
+            "ci.yml.bak",
+            "publish-latest.yml",
+            "attest.yml",
+            "attestation.yml",
+            "contest.yml",
+            "protest.yml",
+            "detest.yml",
+        ] {
+            assert!(!is_test_workflow(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn text_with_an_at_sign_is_not_copied_as_it_could_fill_a_placeholder() {
+        // `workflow` fills `@NAME@` placeholders after the branches go in.
+        for text in [
+            "on:\n  push:\n    branches: ['a@RELEASE@b']\n",
+            "on:\n  push:\n    branches:\n      - main\n      - \"@INSTALL@\"\n",
+            "on:\n  push:\n    branches: x@RUNS_ON@\n",
+        ] {
+            assert_eq!(push_branches(text), None, "{text:?}");
+        }
+        assert!(!branch_ok("@SETUP@"));
+        assert!(!is_test_workflow("test@RELEASE@.yml"));
+    }
+
+    #[test]
+    fn a_workflow_name_yaml_cannot_hold_is_not_read_as_the_header_names_it() {
+        for name in [
+            "test\u{1}.yml",
+            "test\u{7f}.yml",
+            "ci\u{85}x-test.yml",
+            "test\u{feff}.yml",
+        ] {
+            assert!(!is_test_workflow(name), "{name:?}");
+        }
+        assert!(is_test_workflow("unit tests.yml"));
+    }
+
+    #[test]
+    fn branches_go_into_yaml_and_prose_as_they_are() {
+        let push = Push {
+            branches: vec!["main".into(), "it's".into(), "v*".into()],
+            source: Source::Fallback,
+        };
+        assert_eq!(push.yaml(), "['main', 'it''s', 'v*']");
+        assert_eq!(push.listed(), "main, it's and v*");
+        for bad in [
+            "",
+            "a b",
+            "a\tb",
+            "a\nb",
+            "main\u{fffe}",
+            "main\u{ffff}",
+            "\u{feff}main",
+            &"x".repeat(256),
+        ] {
+            assert!(!branch_ok(bad), "{bad:?}");
+        }
+    }
+}

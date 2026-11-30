@@ -8,6 +8,9 @@ use std::process::Command;
 
 use serde_json::Value;
 
+#[path = "common/action_pins.rs"]
+mod action_pins;
+
 const RELEASE: &str = "v0.2.0";
 
 /// The workflow `init nextest --ci <forge>` writes, as JSON, with `sha256`
@@ -582,18 +585,33 @@ fn the_pins_are_the_reference_workflows() {
         );
         let mut compared = 0;
         for (action, rev) in pins(&workflow) {
-            // Forgejo's mirror of GitHub's actions is the same repository
-            // at the same commits; its forks of the artifact actions have
-            // no counterpart in the reference.
-            let action = action
-                .strip_prefix("https://data.forgejo.org/")
-                .unwrap_or(&action);
+            // Forgejo's mirror of GitHub's actions is the same repository,
+            // pinned to the v4 commits Forgejo's runners have run, where
+            // the reference and the GitHub workflow pin current releases;
+            // its forks of the artifact actions have no counterpart in
+            // the reference.
+            if let Some(mirrored) = action.strip_prefix("https://data.forgejo.org/") {
+                assert!(
+                    reference_pins
+                        .iter()
+                        .any(|(name, _)| name.as_str() == mirrored),
+                    "{forge}: {mirrored} is not in the reference"
+                );
+                let v4 = match mirrored.split('/').nth(1) {
+                    Some("checkout") => "11d5960a326750d5838078e36cf38b85af677262",
+                    Some("cache") => "0057852bfaa89a56745cba8c7296529d2fc39830",
+                    _ => panic!("{forge}: {mirrored} has no Forgejo pin"),
+                };
+                assert_eq!(rev, v4, "{forge}: {mirrored}");
+                compared += 1;
+                continue;
+            }
             if action.starts_with("https://code.forgejo.org/forgejo/") {
                 continue;
             }
             let expected: Vec<&String> = reference_pins
                 .iter()
-                .filter(|(name, _)| name == action)
+                .filter(|(name, _)| *name == action)
                 .map(|(_, rev)| rev)
                 .collect();
             assert!(
@@ -797,4 +815,46 @@ fn a_broken_rustup_download_or_a_failing_rustup_fails_the_step_and_leaves_nothin
     assert!(failed.ran, "the matching rustup-init is run");
     assert!(!failed.ok, "and its failure fails the step");
     assert!(failed.github_path.is_empty(), "and PATH is left as it is");
+}
+
+#[test]
+fn the_github_workflow_and_the_reference_pin_the_current_releases() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["init", "nextest", "--ci", "github", "--release", RELEASE])
+        .args(["--sha256", &"a".repeat(64)])
+        .assert()
+        .success();
+    let written =
+        std::fs::read_to_string(dir.path().join(".github/workflows/greenshift.yml")).unwrap();
+    assert_eq!(action_pins::assert_current("init nextest", &written), 5);
+    let reference = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/durable-history.github.yml"
+    ))
+    .unwrap();
+    assert_eq!(action_pins::assert_current("reference", &reference), 5);
+}
+
+#[test]
+fn the_readme_names_the_releases_the_github_workflows_pin() {
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"))
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut named = 0;
+    for (action, _, release) in action_pins::GITHUB {
+        let Some(short) = action.strip_prefix("actions/") else {
+            continue;
+        };
+        assert!(
+            readme.contains(&format!("{short} {release}")),
+            "the README names {action} at {release}"
+        );
+        named += 1;
+    }
+    assert_eq!(named, 5);
 }

@@ -116,8 +116,9 @@ pub enum Command {
     /// Restore or publish durable history, or print its immutable cache key.
     History(HistoryArgs),
     /// Set the repository up to run its tests with greenshift in CI: write
-    /// the CI workflow, pinned to a greenshift release. Changes nothing
-    /// that exists unless --force is given.
+    /// the CI workflow, pinned to a greenshift release, and add
+    /// .greenshift/ to .gitignore. Changes nothing that exists unless
+    /// --force is given, but for adding that line.
     Init(InitArgs),
 }
 
@@ -133,7 +134,8 @@ pub enum InitBackend {
     /// Set up `greenshift run nextest`, with cargo-nextest.
     Nextest(InitNextestArgs),
     /// Set up `greenshift run lein`, with Leiningen: add the :greenshift
-    /// test selector to project.clj, and with --ci, write a workflow.
+    /// test selector to project.clj and .greenshift/ to .gitignore, and
+    /// with --ci, write a workflow.
     Lein(InitLeinArgs),
 }
 
@@ -190,6 +192,12 @@ pub struct InitLeinArgs {
     #[arg(long, value_name = "FILE", requires = "ci")]
     pub test_args_file: Option<crate::init::lein::TestArgsFile>,
 
+    /// How long the workflow's test job may run before the forge stops
+    /// it, in minutes. Default: 120.
+    #[arg(long, value_name = "MINUTES", requires = "ci",
+          value_parser = clap::value_parser!(u32).range(1..))]
+    pub timeout_minutes: Option<u32>,
+
     /// Replace a :greenshift selector or a workflow that exists and differs.
     #[arg(long)]
     pub force: bool,
@@ -211,9 +219,10 @@ pub struct InitNextestArgs {
 
     /// The release binary's SHA-256, from the release's .sha256 file,
     /// checked independently. The workflow refuses a binary that does not
-    /// match it.
-    #[arg(long, value_name = "HEX", required = true)]
-    pub sha256: crate::init::Sha256,
+    /// match it. Required; without it, init prints the command that
+    /// fetches it.
+    #[arg(long, value_name = "HEX")]
+    pub sha256: Option<crate::init::Sha256>,
 
     /// The runner label the jobs run on, an x86_64 Linux runner: releases
     /// ship only for x86_64-unknown-linux-musl. Default: ubuntu-latest on
@@ -317,6 +326,12 @@ pub struct RunOptions {
     /// Optional directory restored by stock actions/cache.
     #[arg(long)]
     pub history_cache_dir: Option<PathBuf>,
+
+    /// Keep a copy of each JUnit file the run writes in DIR (created if
+    /// missing), named as the run names it: rich-1.xml, poor-1.xml and so
+    /// on. A file there of the same name is replaced; others are left.
+    #[arg(long, value_name = "DIR")]
+    pub junit_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -618,6 +633,13 @@ pub fn run_with_control(control: &TransportControl) -> anyhow::Result<ExitCode> 
 /// `root`; see [`crate::init`].
 pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::Result<ExitCode> {
     use crate::init::{self, Forge};
+    let Some(sha256) = &args.sha256 else {
+        eprintln!(
+            "greenshift: usage error: init nextest needs --sha256\n{}",
+            init::sha256_help(Some(&args.release))
+        );
+        return Ok(ExitCode::from(2));
+    };
     let forge = match args.ci {
         Some(forge) => forge,
         None => match init::detect_forge(root) {
@@ -641,11 +663,12 @@ pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::R
     let settings = init::nextest::Settings {
         forge,
         release: &args.release,
-        sha256: &args.sha256,
+        sha256,
         runs_on: &runs_on,
     };
     let wants = init::nextest::wants(&settings);
-    let actions = init::decide(root, wants, args.force)?;
+    let mut actions = init::decide(root, wants, args.force)?;
+    actions.push(init::gitignore_action(root)?);
     init::apply(root, &actions)
 }
 
@@ -683,8 +706,20 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             return Ok(ExitCode::from(2));
         }
         (Some(forge), Some(release), Some(sha256)) => Some((forge, release, sha256)),
-        (Some(_), ..) => {
-            eprintln!("greenshift: usage error: --ci needs --release and --sha256");
+        (Some(_), None, Some(_)) => {
+            eprintln!("greenshift: usage error: --ci needs --release too");
+            return Ok(ExitCode::from(2));
+        }
+        (Some(_), release, None) => {
+            let needs = if release.is_some() {
+                "--sha256 too"
+            } else {
+                "--release and --sha256"
+            };
+            eprintln!(
+                "greenshift: usage error: --ci needs {needs}\n{}",
+                init::sha256_help(release.as_ref())
+            );
             return Ok(ExitCode::from(2));
         }
     };
@@ -709,6 +744,18 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             .clone()
             .unwrap_or_else(|| forge.default_runner());
         let java = args.java_version.clone().unwrap_or_default();
+        let push = init::push::detect(root, forge);
+        if push.guessed() {
+            println!(
+                "greenshift: note: git names no default branch here (no origin/HEAD, and not \
+                 just one of origin/main and origin/master), so the workflow takes {} for it \
+                 and runs on pushes to {}; if that is not the default branch, run \
+                 `git remote set-head origin --auto` and init again with --force, or edit \
+                 `branches` in the workflow",
+                init::push::FALLBACK,
+                push.listed()
+            );
+        }
         let settings = init::lein::Settings {
             forge,
             release,
@@ -718,6 +765,8 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             project: &project,
             setup: args.setup.as_ref(),
             test_args: args.test_args_file.as_ref(),
+            push: &push,
+            timeout_minutes: args.timeout_minutes,
         };
         actions.extend(init::decide(
             root,
@@ -725,6 +774,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             args.force,
         )?);
     }
+    actions.push(init::gitignore_action(root)?);
     init::apply(root, &actions)
 }
 

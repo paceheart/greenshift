@@ -375,6 +375,7 @@ greenshift run nextest [--db PATH] [--source NAME] [--commit SHA]
                        [--branch NAME | --tag NAME] [--min-runs N]
                        [--coverage N] [--confidence N]
                        [--estimator wilson|empirical|smoothed]
+                       [--junit-dir DIR]
                        [--max-filterset-bytes BYTES] [-- NEXTEST_ARGS...]
 ```
 
@@ -416,6 +417,14 @@ greenshift run nextest --commit "$(git rev-parse HEAD)" -- --no-fail-fast
   `--profile` among NEXTEST_ARGS, or else a nonempty `NEXTEST_PROFILE`,
   is used instead, and then works only if `.config/nextest.toml` does
   not set that profile's `junit.path`.
+- **`--junit-dir DIR`** keeps a copy of each JUnit file the run wrote in
+  `DIR`, created if missing, under the name the run gave it: `rich-1.xml`
+  for the rich group's first `cargo nextest run`, then `rich-2.xml`,
+  `poor-1.xml` and so on. A file there of the same name is replaced and
+  any other is left alone, so give each run an empty directory to upload
+  its reports as a CI artifact. stderr says how many it kept; a file
+  that cannot be copied is named there, and changes neither the exit
+  status nor what is recorded.
 - **Record.** Every JUnit file written is ingested as one run, as
   `ingest` records it, with `--commit` if given, and the branch or tag
   as `ingest` finds it: `--branch` or `--tag`, else the CI environment.
@@ -449,6 +458,7 @@ greenshift run lein [--db PATH] [--source NAME] [--commit SHA]
                     [--branch NAME | --tag NAME] [--min-runs N]
                     [--coverage N] [--confidence N]
                     [--estimator wilson|empirical|smoothed]
+                    [--junit-dir DIR]
                     [--max-only-bytes BYTES] [-- LEIN_TEST_ARGS...]
 ```
 
@@ -487,9 +497,14 @@ greenshift run lein --commit "$(git rev-parse HEAD)"
   (ported from vaelii-lacuna's run-vars reporter) and runs the group's
   namespaces in the order the group first names them. One testcase per
   var, with a `<failure>` per failed assertion and an `<error>` per
-  exception. An assertion in a fixture, and a fixture that throws, go on
-  a testcase named `fixtures` in the namespace; tests the group named
-  that never ran (after a fixture error, say) are skipped. The file is
+  exception. A fixture assertion that fails, and a fixture that throws,
+  go on a testcase named `fixtures` in the namespace; a namespace whose
+  fixtures pass has no such testcase, so the run records only the tests
+  listed, plus one `fixtures` testcase for each namespace with a fixture
+  that failed (greenshift 0.6.3 and earlier recorded passing fixtures as
+  well, and such results in a history are kept as they are); tests the
+  group named that never ran (after a fixture error, say) are skipped.
+  The file is
   written before lein exits, or by a shutdown hook when a test exits the
   JVM; a JVM that fails before any test runs (a namespace that does not
   compile) writes none, and the run is recorded as partial, or not at
@@ -498,6 +513,9 @@ greenshift run lein --commit "$(git rev-parse HEAD)"
   lein's output stay as they are; a `report` method that a test
   namespace defines as it loads is chained to as well, when the run
   starts.
+- **`--junit-dir DIR`** keeps a copy of each group's JUnit file, as for
+  `run nextest`: `rich-1.xml`, `poor-1.xml`, and with `:only` batches,
+  `rich-2.xml` and so on.
 - **Record.** As `run nextest` records.
 - **LEIN_TEST_ARGS**, after `--`, go to the listing's `lein test` only:
   selectors such as `:slow` and namespaces. The runs get only
@@ -551,12 +569,33 @@ one step. Commit what it writes as is:
   `.forgejo` the repository has. `--runs-on` names the runner label
   (default `ubuntu-latest` on GitHub, `docker` on Forgejo), which must be
   an x86_64 Linux runner: releases ship only for
-  `x86_64-unknown-linux-musl`.
+  `x86_64-unknown-linux-musl`. Every action is pinned to a commit, with
+  its release in a comment. The GitHub workflow pins actions/checkout
+  v7.0.1, actions/cache v6.1.0, upload-artifact v7.0.2 and
+  download-artifact v8.0.2, which run on Node 24: a
+  self-hosted runner needs Actions Runner 2.327.1 or later. The Forgejo
+  workflow keeps checkout and cache at the v4 releases on Forgejo's
+  mirror, and Forgejo's own forks of the artifact actions.
 - **The pin.** The workflow installs the release `--release` names (newer
   than v0.1.0, which predates `run nextest`) and refuses it, failing the
   job, unless it matches `--sha256`. Neither has a default: take the
   checksum from the release's `.sha256` file (see **Install a release**)
-  and check it independently.
+  and check it independently. Without `--sha256`, `init` refuses (exit
+  2) and prints the command that fetches that file's checksum for the
+  `--release` given:
+
+  ```
+  curl -fsSL https://github.com/paceheart/greenshift/releases/download/TAG/greenshift-TAG-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1
+  ```
+- **`.gitignore`.** It adds `.greenshift/`, greenshift's own directory
+  (the history store `run` keeps by default, and the workflow's history
+  cache and artifact), as a line at the end of the repository's
+  `.gitignore`, making the file if there is none, and says so. Every
+  other byte of the file stays as it was; a line that ignores it
+  already (`.greenshift/`, `/.greenshift/`, `.greenshift` or
+  `/.greenshift`) leaves the file alone. A `.gitignore` that is a
+  symlink is left alone too, and `init` says on stdout to add the line
+  by hand, and sets up the rest.
 
 That is all it writes. `run nextest` has nextest send JUnit to files of
 its own (see **JUnit** under Run nextest), so it needs no stanza in
@@ -584,8 +623,9 @@ alone, and then nothing at all is written, unless `--force` is given.
 To pin a new release, run it again with the new `--release`, `--sha256`
 and `--force`.
 
-Exit status: 0 when the repository is set up, 1 for a file left alone,
-one reached through a symlink (never followed or replaced), or one that
+Exit status: 0 when the repository is set up (with a symlinked
+`.gitignore` left alone, as above), 1 for a file left alone, one
+reached through a symlink (never followed or replaced), or one that
 cannot be read or written, with nothing written, and 2 for a usage
 error, such as a missing or malformed `--release` or `--sha256`.
 
@@ -595,7 +635,8 @@ error, such as a missing or malformed `--release` or `--sha256`.
 greenshift init lein [--force] [--project-dir DIR]
                      [--ci [github|forgejo] --release TAG --sha256 HEX
                       [--runs-on LABEL] [--java-version VERSION]
-                      [--setup CMD] [--test-args-file FILE]]
+                      [--setup CMD] [--test-args-file FILE]
+                      [--timeout-minutes MINUTES]]
 ```
 
 `init lein` sets a Leiningen project up for `greenshift run lein`. Run it
@@ -618,11 +659,40 @@ and commit what it changes:
   its own that runs `greenshift run lein` with
   [durable history](docs/design/durable-history.md), in the shape
   `init nextest` writes for that forge, with Temurin (`--java-version`,
-  default 25), lein 2.12.0 and a cache of `~/.m2`. It is separate from
+  default 25, by actions/setup-java v6.3.0), lein 2.12.0 and a cache of
+  `~/.m2`, its other actions pinned as for `init nextest`. It is separate from
   the project's own test workflow, which it leaves alone, and runs on
-  pushes and by hand, not on pull requests. `--release` and `--sha256`
+  pushes and by hand, not on pull requests: pushes to the branches the
+  repository's test workflow limits its own pushes to, and otherwise to
+  the default branch alone, so that it runs on no more branches than
+  the project's own CI. Only the branch list is copied, not a `paths` or
+  `paths-ignore` filter beside it: every push to those branches runs it,
+  whatever the push changes. A test workflow is one in the forge's
+  workflow directory (on Forgejo, any of `.forgejo/workflows`,
+  `.gitea/workflows` and `.github/workflows`) whose name has `test` in
+  it (not counting `latest`, `attest`, `contest`, `protest` or `detest`)
+  or is `ci`; `init` copies its `on.push.branches` list when every
+  such workflow that has one has the same, adding the default branch
+  when the list lacks it, as the publisher runs only on pushes there. The default branch is the
+  one `origin/HEAD` names, else the one of `origin/main` and
+  `origin/master` the clone has, if it has just one, or else `main`, and
+  then `init` says on stdout that it guessed. The workflow's
+  header says which it chose and why; to change it, edit `branches`.
+  The test job stops after `--timeout-minutes` (default 120), not the
+  forge's own limit, and on GitHub runs one at a time on each branch: a push
+  cancels the run still going on its branch, but on the default branch,
+  where each run goes on to publish the history (there, as the forge
+  keeps one run waiting, a newer push replaces a run that has not
+  started yet). Forgejo follows `concurrency` only for a whole
+  workflow, not for the job, so there a
+  push may cancel the run still going on its branch, the default
+  branch's too (current Forgejo does so by default), and a cancelled run
+  does not publish; the Forgejo workflow's header says so. `--release`
+  and `--sha256`
   pin the greenshift release as for `init nextest`, and are required with
   `--ci`; the release must be one with `run lein`, later than v0.2.0.
+  Without `--sha256`, `init` prints the command that fetches it, as
+  `init nextest` does.
   `--runs-on` names the runner label (default `ubuntu-latest` on GitHub,
   `docker` on Forgejo). On Forgejo the workflow is **not isolated**, as
   for `init nextest` (see **Set up a repo**): the file says so at the
@@ -680,12 +750,18 @@ and commit what it changes:
   is the workflow for such a setup.
 
   Running `init` again to pin a new release needs the same `--setup`,
-  `--project-dir` and `--test-args-file`, as the workflow's header says.
+  `--project-dir`, `--test-args-file` and `--timeout-minutes`, as the
+  workflow's header says.
+
+- **`.gitignore`**, with or without `--ci`: it adds `.greenshift/` as
+  `init nextest` does (see **Set up a repo**), in the repository's root,
+  where `init` runs. The line ignores the directory at any depth, so
+  also where `run lein` keeps its history in a `--project-dir` project.
 
 Nothing else: no reporter in the repository, no profile and nothing in
 `~/.lein`. It prints what it changed; a second run changes nothing and
 says so. A file reached through a symlink is never read or written, and
-a conflict in either file means neither is written.
+a conflict in any file means none is written.
 
 Exit status: 0 when the project is set up, 1 for a conflict, a computed
 `:test-selectors`, no project.clj, or a file that cannot be read or
