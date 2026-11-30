@@ -568,7 +568,13 @@ one step. Commit what it writes as is:
   `.forgejo` the repository has. `--runs-on` names the runner label
   (default `ubuntu-latest` on GitHub, `docker` on Forgejo), which must be
   an x86_64 Linux runner: releases ship only for
-  `x86_64-unknown-linux-musl`.
+  `x86_64-unknown-linux-musl`. Every action is pinned to a commit, with
+  its release in a comment. The GitHub workflow pins current releases
+  (actions/checkout v7.0.1, actions/cache v6.1.0, upload-artifact
+  v7.0.2, download-artifact v8.0.2), which run on Node 24: a
+  self-hosted runner needs Actions Runner 2.327.1 or later. The Forgejo
+  workflow keeps checkout and cache at the v4 releases on Forgejo's
+  mirror, and Forgejo's own forks of the artifact actions.
 - **The pin.** The workflow installs the release `--release` names (newer
   than v0.1.0, which predates `run nextest`) and refuses it, failing the
   job, unless it matches `--sha256`. Neither has a default: take the
@@ -648,7 +654,8 @@ and commit what it changes:
   its own that runs `greenshift run lein` with
   [durable history](docs/design/durable-history.md), in the shape
   `init nextest` writes for that forge, with Temurin (`--java-version`,
-  default 25), lein 2.12.0 and a cache of `~/.m2`. It is separate from
+  default 25, by actions/setup-java v6.3.0), lein 2.12.0 and a cache of
+  `~/.m2`, its other actions pinned as for `init nextest`. It is separate from
   the project's own test workflow, which it leaves alone, and runs on
   pushes and by hand, not on pull requests. `--release` and `--sha256`
   pin the greenshift release as for `init nextest`, and are required with

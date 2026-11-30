@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use assert_cmd::Command;
 use predicates::prelude::*;
 
+#[path = "common/action_pins.rs"]
+mod action_pins;
+
 const RELEASE: &str = "v0.3.0";
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WORKFLOW: &str = ".github/workflows/greenshift.yml";
@@ -603,14 +606,36 @@ fn assert_forges_agree(extra: &[&str], repo: impl Fn() -> tempfile::TempDir) {
                 }
             } else if github.starts_with("actions/checkout@") || github.starts_with("actions/cache")
             {
-                // Forgejo's mirror: the same repository at the same commit.
-                assert_eq!(forgejo, format!("https://data.forgejo.org/{github}"));
+                // Forgejo's mirror: the same repository, pinned to the v4
+                // commit Forgejo's runners have run, where GitHub's is the
+                // current release.
+                let (action, _) = github.rsplit_once('@').unwrap();
+                let (mirror, rev) = forgejo.rsplit_once('@').unwrap();
+                assert_eq!(mirror, format!("https://data.forgejo.org/{action}"));
+                assert_eq!(Some(rev), forgejo_v4_pin(action), "{forgejo}");
             } else {
                 assert_eq!(forgejo, format!("https://github.com/{github}"));
             }
             // Name, `id`, `if`, `with`, `env`, `run` and the rest.
             assert_eq!(github_step, forgejo_step, "{job}: {github}");
         }
+    }
+}
+
+/// The commit Forgejo's workflows pin `action` (on its mirror) to: the
+/// v4 releases they were first written with, kept there while the GitHub
+/// workflows move to current releases.
+fn forgejo_v4_pin(action: &str) -> Option<&'static str> {
+    match action
+        .split('/')
+        .take(2)
+        .collect::<Vec<_>>()
+        .join("/")
+        .as_str()
+    {
+        "actions/checkout" => Some("11d5960a326750d5838078e36cf38b85af677262"),
+        "actions/cache" => Some("0057852bfaa89a56745cba8c7296529d2fc39830"),
+        _ => None,
     }
 }
 
@@ -1623,4 +1648,16 @@ fn ci_without_a_checksum_says_how_to_fetch_it() {
     );
     assert_eq!(read(dir.path(), "project.clj"), VAELII);
     assert_eq!(snapshot(dir.path()).len(), 1, "nothing written");
+}
+
+#[test]
+fn the_github_workflow_pins_the_current_releases() {
+    for extra in [&[][..], &["--test-args-file", "ci/args", "--setup", "make"]] {
+        let dir = project(VAELII);
+        init(dir.path(), &[&ci_args()[..], extra].concat())
+            .assert()
+            .success();
+        let written = read(dir.path(), WORKFLOW);
+        assert_eq!(action_pins::assert_current("init lein", &written), 8);
+    }
 }
