@@ -745,6 +745,17 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             .unwrap_or_else(|| forge.default_runner());
         let java = args.java_version.clone().unwrap_or_default();
         let push = init::push::detect(root, forge);
+        if push.guessed() {
+            println!(
+                "greenshift: note: git names no default branch here (no origin/HEAD, and not \
+                 just one of origin/main and origin/master), so the workflow takes {} for it \
+                 and runs on pushes to {}; if that is not the default branch, run \
+                 `git remote set-head origin --auto` and init again with --force, or edit \
+                 `branches` in the workflow",
+                init::push::FALLBACK,
+                push.listed()
+            );
+        }
         let settings = init::lein::Settings {
             forge,
             release,

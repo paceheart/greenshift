@@ -1693,6 +1693,64 @@ fn written(dir: &Path, forge: &str) -> (serde_json::Value, String) {
     (yaml(&dir.join(path)), words(&read(dir, path)))
 }
 
+/// Run git in `dir`, as a scratch identity, and assert it succeeds.
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn with_no_origin_head_the_one_of_origin_main_and_master_there_is_is_taken() {
+    let ci = ["--ci", "--release", RELEASE, "--sha256", SHA256];
+    let note = "git remote set-head origin --auto";
+    // No git at all: main is a guess, and init says so on stdout.
+    let dir = project(VAELII);
+    init(dir.path(), &ci)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(note));
+    // A clone with no origin/HEAD and origin/master alone: master, no
+    // guess; with origin/main as well, main, a guess again.
+    for (refs, want, guessed) in [
+        (&["master"][..], "master", false),
+        (&["master", "main"], "main", true),
+    ] {
+        let dir = project(VAELII);
+        git_in(dir.path(), &["init", "--quiet", "--initial-branch", "work"]);
+        git_in(
+            dir.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "first"],
+        );
+        for branch in refs {
+            git_in(
+                dir.path(),
+                &[
+                    "update-ref",
+                    &format!("refs/remotes/origin/{branch}"),
+                    "HEAD",
+                ],
+            );
+        }
+        let out = init(dir.path(), &ci).assert().success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        assert_eq!(stdout.contains(note), guessed, "{refs:?}: {stdout}");
+        assert_eq!(
+            yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+            serde_json::json!([want]),
+            "{refs:?}"
+        );
+    }
+}
+
 #[test]
 fn with_no_test_workflow_filter_pushes_run_on_the_default_branch_alone() {
     for forge in ["github", "forgejo"] {

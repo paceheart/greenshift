@@ -669,7 +669,9 @@ and commit what it changes:
   it or is `ci`; `init` copies its `on.push.branches` list when every
   such workflow that has one has the same, adding the default branch
   when the list lacks it, as the publisher runs only on pushes there. The default branch is the
-  one `origin/HEAD` names, or `main` when git names none. The workflow's
+  one `origin/HEAD` names, else the one of `origin/main` and
+  `origin/master` the clone has, if it has just one, or else `main`, and
+  then `init` says on stdout that it guessed. The workflow's
   header says which it chose and why; to change it, edit `branches`.
   The test job stops after `--timeout-minutes` (default 120), not the
   forge's own limit, and on GitHub runs one at a time on each branch: a push

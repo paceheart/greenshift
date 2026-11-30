@@ -29,7 +29,8 @@ pub enum Source {
         added: Option<String>,
         guessed: bool,
     },
-    /// The default branch, as git names it (`origin/HEAD`).
+    /// The default branch, as git names it: `origin/HEAD`, or the only
+    /// one of `origin/main` and `origin/master` there is.
     DefaultBranch,
     /// [`FALLBACK`], as git names no default branch.
     Fallback,
@@ -56,6 +57,15 @@ impl Push {
             .map(|branch| format!("'{}'", branch.replace('\'', "''")))
             .collect();
         format!("[{}]", quoted.join(", "))
+    }
+
+    /// Whether the default branch among the branches is [`FALLBACK`],
+    /// taken for it as git names none.
+    pub fn guessed(&self) -> bool {
+        matches!(
+            self.source,
+            Source::Fallback | Source::Copied { guessed: true, .. }
+        )
     }
 
     /// The branches as a sentence names them: `a`, `a and b`, `a, b and c`.
@@ -161,42 +171,62 @@ pub fn detect(root: &Path, forge: Forge) -> Push {
 }
 
 /// The default branch of the repository at `root`, as its `origin/HEAD`
-/// names it, if git can say. Git runs with no inherited `GIT_*` variable
-/// and finds no repository above `root`; a branch whose name could not go
-/// into the workflow as it is counts as none.
+/// names it, or else the one of `origin/main` and `origin/master` there
+/// is, when there is exactly one, if git can say. Git runs with no
+/// inherited `GIT_*` variable and finds no repository above `root`; a
+/// branch whose name could not go into the workflow as it is counts as
+/// none.
 fn default_branch(root: &Path) -> Option<String> {
     let root = std::path::absolute(root).ok()?;
     let ceiling = std::env::join_paths([root.parent()?]).ok()?;
-    let mut git = Command::new("git");
-    for (key, _) in std::env::vars_os() {
-        if key
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("GIT_")
-        {
-            git.env_remove(key);
+    let git = |args: &[&str]| -> Option<String> {
+        let mut git = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key
+                .to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("GIT_")
+            {
+                git.env_remove(key);
+            }
         }
-    }
-    let out = git
-        .env("GIT_CEILING_DIRECTORIES", ceiling)
-        .arg("-C")
-        .arg(&root)
-        .args([
-            "symbolic-ref",
-            "--quiet",
-            "--short",
-            "refs/remotes/origin/HEAD",
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8(out.stdout).ok()?;
-    let branch = text.trim_end_matches('\n').strip_prefix("origin/")?;
-    branch_ok(branch).then(|| branch.to_owned())
+        let out = git
+            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .arg("-C")
+            .arg(&root)
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok()
+    };
+    let branch = match git(&[
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        "refs/remotes/origin/HEAD",
+    ]) {
+        Some(text) => text
+            .trim_end_matches('\n')
+            .strip_prefix("origin/")?
+            .to_owned(),
+        None => {
+            // A repository pushed from a local one has no origin/HEAD;
+            // its default branch is most often the one of these it has.
+            let wanted = ["refs/remotes/origin/main", "refs/remotes/origin/master"];
+            let text = git(&[&["for-each-ref", "--format=%(refname)"][..], &wanted].concat())?;
+            let found: Vec<&str> = text.lines().filter(|r| wanted.contains(r)).collect();
+            match found.as_slice() {
+                [one] => one.strip_prefix("refs/remotes/origin/")?.to_owned(),
+                _ => return None,
+            }
+        }
+    };
+    branch_ok(&branch).then_some(branch)
 }
 
 /// Whether `branch` can go into the workflow, quoted, and its header
