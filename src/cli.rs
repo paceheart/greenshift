@@ -213,9 +213,10 @@ pub struct InitNextestArgs {
 
     /// The release binary's SHA-256, from the release's .sha256 file,
     /// checked independently. The workflow refuses a binary that does not
-    /// match it.
-    #[arg(long, value_name = "HEX", required = true)]
-    pub sha256: crate::init::Sha256,
+    /// match it. Required; without it, init prints the command that
+    /// fetches it.
+    #[arg(long, value_name = "HEX")]
+    pub sha256: Option<crate::init::Sha256>,
 
     /// The runner label the jobs run on, an x86_64 Linux runner: releases
     /// ship only for x86_64-unknown-linux-musl. Default: ubuntu-latest on
@@ -626,6 +627,13 @@ pub fn run_with_control(control: &TransportControl) -> anyhow::Result<ExitCode> 
 /// `root`; see [`crate::init`].
 pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::Result<ExitCode> {
     use crate::init::{self, Forge};
+    let Some(sha256) = &args.sha256 else {
+        eprintln!(
+            "greenshift: usage error: init nextest needs --sha256\n{}",
+            init::sha256_help(Some(&args.release))
+        );
+        return Ok(ExitCode::from(2));
+    };
     let forge = match args.ci {
         Some(forge) => forge,
         None => match init::detect_forge(root) {
@@ -649,7 +657,7 @@ pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::R
     let settings = init::nextest::Settings {
         forge,
         release: &args.release,
-        sha256: &args.sha256,
+        sha256,
         runs_on: &runs_on,
     };
     let wants = init::nextest::wants(&settings);
@@ -692,8 +700,16 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             return Ok(ExitCode::from(2));
         }
         (Some(forge), Some(release), Some(sha256)) => Some((forge, release, sha256)),
-        (Some(_), ..) => {
-            eprintln!("greenshift: usage error: --ci needs --release and --sha256");
+        (Some(_), release, _) => {
+            let needs = if release.is_some() {
+                "--sha256 too"
+            } else {
+                "--release and --sha256"
+            };
+            eprintln!(
+                "greenshift: usage error: --ci needs {needs}\n{}",
+                init::sha256_help(release.as_ref())
+            );
             return Ok(ExitCode::from(2));
         }
     };

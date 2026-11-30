@@ -242,6 +242,23 @@ impl std::str::FromStr for Sha256 {
     }
 }
 
+/// Why `--sha256` is needed and the command that fetches the checksum
+/// `release` publishes beside its binary, or for a `TAG` still to be
+/// chosen: for a usage error when it is missing. The command reads only
+/// the release's own `.sha256` file, so the message also says to check
+/// the checksum independently, as the pin is meant to be.
+pub fn sha256_help(release: Option<&Release>) -> String {
+    let tag = release.map_or("TAG", Release::as_str);
+    format!(
+        "--sha256 is the SHA-256 of the release's binary. The release publishes it in a \
+         .sha256 file beside the binary; this prints it:\n\n    curl -fsSL \
+         https://github.com/paceheart/greenshift/releases/download/{tag}/\
+         greenshift-{tag}-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1\n\n\
+         Check it independently before you pin it: the workflow trusts the binary \
+         only as far as this checksum."
+    )
+}
+
 /// A runner label for `runs-on`: letters, digits and `.`, `_`, `-`, `:`,
 /// so that it goes into a single-quoted YAML string as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]

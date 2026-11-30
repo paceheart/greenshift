@@ -573,7 +573,13 @@ one step. Commit what it writes as is:
   than v0.1.0, which predates `run nextest`) and refuses it, failing the
   job, unless it matches `--sha256`. Neither has a default: take the
   checksum from the release's `.sha256` file (see **Install a release**)
-  and check it independently.
+  and check it independently. Without `--sha256`, `init` refuses (exit
+  2) and prints the command that fetches that file's checksum for the
+  `--release` given:
+
+  ```
+  curl -fsSL https://github.com/paceheart/greenshift/releases/download/TAG/greenshift-TAG-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1
+  ```
 - **`.gitignore`.** It adds `.greenshift/`, greenshift's own directory
   (the history store `run` keeps by default, and the workflow's history
   cache and artifact), as a line at the end of the repository's
@@ -647,6 +653,8 @@ and commit what it changes:
   pushes and by hand, not on pull requests. `--release` and `--sha256`
   pin the greenshift release as for `init nextest`, and are required with
   `--ci`; the release must be one with `run lein`, later than v0.2.0.
+  Without `--sha256`, `init` prints the command that fetches it, as
+  `init nextest` does.
   `--runs-on` names the runner label (default `ubuntu-latest` on GitHub,
   `docker` on Forgejo). On Forgejo the workflow is **not isolated**, as
   for `init nextest` (see **Set up a repo**): the file says so at the

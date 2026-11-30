@@ -1599,3 +1599,28 @@ fn a_lein_download_matching_the_pin_is_installed_on_the_path_and_run() {
         );
     }
 }
+
+#[test]
+fn ci_without_a_checksum_says_how_to_fetch_it() {
+    let dir = project(VAELII);
+    let fetch = "curl -fsSL https://github.com/paceheart/greenshift/releases/download/v0.6.3/\
+                 greenshift-v0.6.3-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1";
+    for forge in ["github", "forgejo"] {
+        let out = init(dir.path(), &["--ci", forge, "--release", "v0.6.3"])
+            .assert()
+            .code(2);
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        assert!(stderr.contains("--sha256"), "{stderr}");
+        assert!(stderr.contains(fetch), "{forge}: {stderr}");
+    }
+    // With no release, the command is shown for the TAG to be given.
+    let out = init(dir.path(), &["--ci"]).assert().code(2);
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("--release and --sha256"), "{stderr}");
+    assert!(
+        stderr.contains("releases/download/TAG/greenshift-TAG-x86_64-unknown-linux-musl.sha256"),
+        "{stderr}"
+    );
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+    assert_eq!(snapshot(dir.path()).len(), 1, "nothing written");
+}

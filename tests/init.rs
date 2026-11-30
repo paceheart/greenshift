@@ -771,3 +771,24 @@ fn a_symlinked_gitignore_is_refused_and_nothing_is_written() {
         );
     }
 }
+
+/// The command that fetches the checksum `release` publishes.
+fn fetch_sha256(release: &str) -> String {
+    format!(
+        "curl -fsSL https://github.com/paceheart/greenshift/releases/download/{release}/\
+         greenshift-{release}-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1"
+    )
+}
+
+#[test]
+fn a_missing_checksum_is_refused_with_the_command_that_fetches_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = greenshift(dir.path())
+        .args(["init", "nextest", "--ci", "github", "--release", "v0.6.3"])
+        .assert()
+        .code(2);
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("--sha256"), "{stderr}");
+    assert!(stderr.contains(&fetch_sha256("v0.6.3")), "{stderr}");
+    assert!(snapshot(dir.path()).is_empty());
+}
