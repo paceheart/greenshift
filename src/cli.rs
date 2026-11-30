@@ -706,7 +706,11 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             return Ok(ExitCode::from(2));
         }
         (Some(forge), Some(release), Some(sha256)) => Some((forge, release, sha256)),
-        (Some(_), release, _) => {
+        (Some(_), None, Some(_)) => {
+            eprintln!("greenshift: usage error: --ci needs --release too");
+            return Ok(ExitCode::from(2));
+        }
+        (Some(_), release, None) => {
             let needs = if release.is_some() {
                 "--sha256 too"
             } else {

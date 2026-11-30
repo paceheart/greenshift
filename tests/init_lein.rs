@@ -1653,6 +1653,18 @@ fn ci_without_a_checksum_says_how_to_fetch_it() {
 }
 
 #[test]
+fn ci_with_a_checksum_but_no_release_asks_for_the_release_alone() {
+    let dir = project(VAELII);
+    let out = init(dir.path(), &["--ci", "--sha256", SHA256])
+        .assert()
+        .code(2);
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(stderr.contains("--ci needs --release too"), "{stderr}");
+    assert!(!stderr.contains("curl"), "{stderr}");
+    assert_eq!(snapshot(dir.path()).len(), 1, "nothing written");
+}
+
+#[test]
 fn the_github_workflow_pins_the_current_releases() {
     for extra in [&[][..], &["--test-args-file", "ci/args", "--setup", "make"]] {
         let dir = project(VAELII);
