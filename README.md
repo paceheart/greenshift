@@ -622,8 +622,9 @@ alone, and then nothing at all is written, unless `--force` is given.
 To pin a new release, run it again with the new `--release`, `--sha256`
 and `--force`.
 
-Exit status: 0 when the repository is set up, 1 for a file left alone,
-one reached through a symlink (never followed or replaced), or one that
+Exit status: 0 when the repository is set up (with a symlinked
+`.gitignore` left alone, as above), 1 for a file left alone, one
+reached through a symlink (never followed or replaced), or one that
 cannot be read or written, with nothing written, and 2 for a usage
 error, such as a missing or malformed `--release` or `--sha256`.
 
