@@ -60,8 +60,22 @@ left as it was. In GitHub
 Actions (or a forge that sets its variables), only a push to a branch may
 save, whichever branch it is; `pull_request` (fork or not) and
 `pull_request_target` runs are refused, as are tag pushes and other events,
-with exit status 2. Plain publish stays default-branch-only. Nothing yet
-folds pending runs into canonical history.
+with exit status 2. Plain publish stays default-branch-only.
+
+A plain publish that names its default branch (`--default-branch`, required
+in CI) folds pending runs in. After merging its artifact it lists the
+pending refs, then fetches and validates each one's snapshot as it does
+canonical history. A ref whose snapshot holds exactly the one run its name
+says is merged into the candidate; a run history already has adds nothing
+again. The push that compare-and-swaps the history ref also deletes exactly
+the pending refs folded in, each leased at the object that was read, as
+one `git push --atomic`: if any lease fails nothing is updated or deleted,
+and the usual one retry lists and folds again. Any other pending ref (one
+that cannot be fetched or read, holds another run or several, or would
+exclude its run for a partial report overlap) is skipped with a warning
+naming it and left in place, and never fails the publish; so is a run
+claiming the default branch, as the trust boundary below explains. A
+publish naming no default branch folds nothing in.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
 with an existing local store, preserving its destination runs and admitting
@@ -116,7 +130,8 @@ Pending saves (`publish --pending`) extend that audience to runs of every
 pushed branch, unmerged ones included: everything a snapshot holds for those
 runs, among it their branch names, commits, source labels, test names and
 outcomes (which tests fail on an unmerged branch), paths, timestamps and
-durations. Nothing yet removes a pending ref,
+durations. Folding a pending run in deletes its ref and keeps the run in
+canonical history; nothing removes a ref that never folds in,
 even once its branch is deleted. To remove one by hand, list them with
 `git ls-remote "$REMOTE" 'refs/greenshift/pending/*'` and delete one with
 `git push "$REMOTE" --delete "refs/greenshift/pending/$HISTORY_ID"`, with
@@ -144,8 +159,8 @@ with the release and SHA-256 given on its command line and a stricter install
 step (the download is moved into place only once `sha256sum --check --strict`
 passes), and a Forgejo variant that states the capability gate below instead
 of claiming isolation.
-Folding per-branch saves in, multi-invocation keys and cache-only mode are
-separate work.
+Saving branch runs as pending from the workflow, multi-invocation keys and
+cache-only mode are separate work.
 
 Reusable workflows cannot elevate their caller's permissions. A caller must
 grant `contents:write` to the calling job; the called **test** job explicitly
@@ -183,8 +198,11 @@ every branch push, not only the default branch's (no stock workflow runs it
 yet); pull requests stay refused. That event check guards against
 misconfiguration, not against the pusher: whoever can push a branch controls
 the workflow it runs, so a pending run's branch, commit and results are that
-pusher's claims, recorded without trusted provenance. Keeping them out of
-canonical history is up to whatever later folds pending runs in.
+pusher's claims, recorded without trusted provenance. Folding keeps them
+claims: a pending run whose branch is the publish's default branch is
+skipped with a warning and left in place, since only the default branch's
+own publish adds its runs, and runs of other branches fold in with their
+branch, commit and results as recorded, unverified.
 
 The parser accepts only known supported schema versions/application id, disallows extra
 views/triggers/tables/indexes, verifies integrity and foreign keys, checks types,
@@ -248,7 +266,8 @@ do not merge independent run identities.
 
 Each publish fetches and validates current history, checks shared durable
 identities and then merges by report membership as described below,
-and uses an exact `--force-with-lease` compare-and-swap. Rejection refetches,
+and uses an exact `--force-with-lease` compare-and-swap, atomic with the
+deletion of any pending refs folded in. Rejection refetches,
 remerges and retries once. A second rejection warns. Workflow concurrency reduces
 collisions but is not the correctness lock, and pending workflow cancellation is
 not a promise that every pushed commit receives a run. Newly produced results
