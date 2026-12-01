@@ -1,0 +1,272 @@
+//! `history publish --pending`: a branch push run saves its delta artifact
+//! as `refs/greenshift/pending/<run-id>`, create-only.
+
+use std::path::Path;
+use std::process::Command;
+
+use greenshift::store::{NewRun, Store};
+use rusqlite::Connection;
+
+fn repository(path: &Path) {
+    assert!(Command::new("git")
+        .args(["init", "--bare"])
+        .arg(path)
+        .output()
+        .unwrap()
+        .status
+        .success());
+}
+
+fn record(path: &Path, name: &str) {
+    let mut store = Store::open(path).unwrap();
+    store
+        .record_run(
+            &NewRun {
+                commit: None,
+                source: name,
+                files: &[],
+                partial: false,
+                branch: Some("feature"),
+                tag: None,
+            },
+            std::iter::empty(),
+        )
+        .unwrap();
+}
+
+fn history_ids(path: &Path) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT history_id FROM runs ORDER BY history_id")
+        .unwrap();
+    let ids = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    ids
+}
+
+fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?} failed");
+    output.stdout
+}
+
+/// Every greenshift ref in `repo`, as `(name, object)` pairs.
+fn greenshift_refs(repo: &Path) -> Vec<(String, String)> {
+    let listed = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/greenshift/",
+        ],
+    );
+    String::from_utf8(listed)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (name.to_owned(), oid.to_owned())
+        })
+        .collect()
+}
+
+/// The history ids of the runs the snapshot at `reference` holds.
+fn runs_at(repo: &Path, reference: &str, scratch: &Path) -> Vec<String> {
+    use std::io::Read;
+    let compressed = git(
+        repo,
+        &[
+            "cat-file",
+            "blob",
+            &format!("{reference}:history.sqlite.gz"),
+        ],
+    );
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let path = scratch.join(format!("read-{}.sqlite", reference.replace('/', "-")));
+    std::fs::write(&path, bytes).unwrap();
+    history_ids(&path)
+}
+
+/// `history publish --pending` of `db` to `repo`, as a CI job on `event`
+/// for `git_ref` would run it.
+fn pending(repo: &Path, db: &Path, event: &str, git_ref: &str) -> assert_cmd::assert::Assert {
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_REF", git_ref)
+        .args(["history", "publish", "--pending", "--remote"])
+        .arg(repo)
+        .arg("--db")
+        .arg(db)
+        .assert()
+}
+
+#[test]
+fn branch_push_saves_exactly_its_pending_ref_holding_its_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let output = pending(&repo, &delta, "push", "refs/heads/feature")
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let reference = format!("refs/greenshift/pending/{id}");
+    let refs = greenshift_refs(&repo);
+    assert_eq!(
+        refs.iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec![reference.as_str()]
+    );
+    assert_eq!(String::from_utf8(output).unwrap().trim(), refs[0].1);
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![id]);
+}
+
+#[test]
+fn repushing_the_same_run_is_a_no_op_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let before = greenshift_refs(&repo);
+    let output = pending(&repo, &delta, "push", "refs/heads/feature")
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(greenshift_refs(&repo), before);
+    assert_eq!(String::from_utf8(output).unwrap().trim(), before[0].1);
+}
+
+#[test]
+fn a_different_object_at_the_pending_ref_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let other = dir.path().join("other.sqlite");
+    record(&other, "other");
+    pending(&repo, &other, "push", "refs/heads/feature").success();
+    let [(other_ref, other_oid)] = <[_; 1]>::try_from(greenshift_refs(&repo)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
+    git(&repo, &["update-ref", &reference, &other_oid]);
+    git(&repo, &["update-ref", "-d", &other_ref]);
+    let before = greenshift_refs(&repo);
+    pending(&repo, &delta, "push", "refs/heads/feature")
+        .code(1)
+        .stderr(predicates::str::contains("already holds a different"));
+    assert_eq!(greenshift_refs(&repo), before);
+}
+
+#[test]
+fn pull_requests_and_fork_pull_requests_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    for (event, git_ref, head_repository) in [
+        ("pull_request", "refs/pull/1/merge", None),
+        ("pull_request", "refs/pull/2/merge", Some("someone/fork")),
+        (
+            "pull_request_target",
+            "refs/heads/main",
+            Some("someone/fork"),
+        ),
+    ] {
+        let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
+        command
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_EVENT_NAME", event)
+            .env("GITHUB_REF", git_ref)
+            .args(["history", "publish", "--pending", "--remote"])
+            .arg(&repo)
+            .arg("--db")
+            .arg(&delta);
+        if let Some(fork) = head_repository {
+            command.env("GITHUB_HEAD_REF", "feature");
+            command.env("GITHUB_HEAD_REPOSITORY", fork);
+        }
+        command
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains("refused"));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn only_branch_pushes_may_save_a_pending_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    for (event, git_ref) in [
+        ("push", "refs/tags/v1.0.0"),
+        ("workflow_dispatch", "refs/heads/feature"),
+        ("schedule", "refs/heads/main"),
+    ] {
+        pending(&repo, &delta, event, git_ref)
+            .code(2)
+            .stderr(predicates::str::contains("only branch pushes"));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn plain_publish_from_a_non_default_branch_is_still_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF", "refs/heads/feature")
+        .args(["history", "publish", "--remote"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&delta)
+        .args(["--default-branch", "main"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("only default-branch pushes"));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn an_artifact_holding_more_than_one_run_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let full = dir.path().join("full.sqlite");
+    record(&full, "first");
+    record(&full, "second");
+    pending(&repo, &full, "push", "refs/heads/feature")
+        .code(2)
+        .stderr(predicates::str::contains("exactly one run"));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}

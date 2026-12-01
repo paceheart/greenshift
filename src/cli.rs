@@ -276,6 +276,14 @@ pub struct HistoryPublishOptions {
     /// Required for CI publishing: the forge's configured default branch.
     #[arg(long)]
     pub default_branch: Option<String>,
+    /// Save a delta artifact (`run --history-artifact-mode delta`), which
+    /// must hold exactly one run, as pending history at
+    /// refs/greenshift/pending/<run history id>, without touching canonical
+    /// history. Create-only: the same run saved again changes nothing, and
+    /// a ref holding anything else is an error. In CI, allowed for pushes
+    /// to any branch; pull requests are refused.
+    #[arg(long)]
+    pub pending: bool,
 }
 
 #[derive(Debug, Args)]
@@ -815,7 +823,21 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
             eprintln!("greenshift: usage error: publishing history from pull requests is refused");
             return Ok(ExitCode::from(2));
         }
-        if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {
+        if options.pending {
+            if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true")
+                && (std::env::var("GITHUB_EVENT_NAME").ok().as_deref() != Some("push")
+                    || !std::env::var("GITHUB_REF")
+                        .is_ok_and(|reference| reference.starts_with("refs/heads/")))
+            {
+                eprintln!("greenshift: usage error: only branch pushes may save pending history");
+                return Ok(ExitCode::from(2));
+            }
+            if options.data.cache_dir.is_some() {
+                eprintln!(
+                    "greenshift: ⚠ --cache-dir caches canonical history only; ignored with --pending"
+                );
+            }
+        } else if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {
             let Some(branch) = options
                 .default_branch
                 .as_deref()
@@ -862,6 +884,16 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                     }
                 }
             }
+            HistoryCommand::Publish(options) if options.pending => {
+                let saved = remote.publish_pending(&options.data.db)?;
+                println!("{}", saved.oid());
+                if !saved.created() {
+                    eprintln!(
+                        "greenshift: {} already holds this run; nothing to save",
+                        saved.reference()
+                    );
+                }
+            }
             HistoryCommand::Publish(options) => {
                 let published =
                     remote.publish(&options.data.db, options.data.cache_dir.as_deref())?;
@@ -881,11 +913,17 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
         return Ok(ExitCode::from(130));
     }
     if let Err(err) = result {
-        if err
-            .downcast_ref::<crate::history::HistoryError>()
-            .is_some_and(|error| error.is_cancelled())
-        {
+        let history_error = err.downcast_ref::<crate::history::HistoryError>();
+        if history_error.is_some_and(|error| error.is_cancelled()) {
             return Ok(ExitCode::from(130));
+        }
+        if history_error.is_some_and(|error| error.is_usage()) {
+            eprintln!("greenshift: usage error: {err:#}");
+            return Ok(ExitCode::from(2));
+        }
+        if history_error.is_some_and(|error| error.is_conflict()) {
+            show_error(&err);
+            return Ok(ExitCode::FAILURE);
         }
         eprintln!("greenshift: ⚠ {err:#}");
     }

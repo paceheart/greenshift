@@ -18,10 +18,12 @@ use tempfile::TempDir;
 
 mod outcome;
 pub mod snapshot;
-pub use outcome::{GroupOverlap, MergeReport, PublishOutcome, RestoreOutcome};
+pub use outcome::{GroupOverlap, MergeReport, PendingOutcome, PublishOutcome, RestoreOutcome};
 
 /// The portable history protocol's sole reference.
 pub const HISTORY_REF: &str = "refs/greenshift/history";
+/// Where a branch run is saved as pending history, under its run's history id.
+pub const PENDING_REF_PREFIX: &str = "refs/greenshift/pending/";
 const BLOB: &str = "history.sqlite.gz";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -77,6 +79,8 @@ pub enum HistoryError {
     Snapshot(#[from] snapshot::SnapshotError),
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
+    #[error("history: {0}")]
+    Conflict(&'static str),
     #[error("history: git operation failed ({status})")]
     Git {
         status: ExitStatus,
@@ -94,6 +98,11 @@ impl HistoryError {
     /// Configuration mistakes are usage errors, unlike unavailable storage.
     pub fn is_usage(&self) -> bool {
         matches!(self, Self::Usage(_))
+    }
+    /// A create-only ref already holds something else: neither unavailable
+    /// storage nor a usage mistake, and never overwritten.
+    pub fn is_conflict(&self) -> bool {
+        matches!(self, Self::Conflict(_))
     }
 }
 
@@ -525,14 +534,19 @@ impl Remote {
 
     /// Exact current ref identity, used as the stock cache action's key.
     pub fn head(&self) -> Result<Option<String>, HistoryError> {
-        let bytes = self.git(["ls-remote", "--refs", &self.url, HISTORY_REF], None)?;
+        self.ref_oid(HISTORY_REF)
+    }
+
+    /// The commit at exactly `wanted` on the remote, if it is there.
+    fn ref_oid(&self, wanted: &str) -> Result<Option<String>, HistoryError> {
+        let bytes = self.git(["ls-remote", "--refs", &self.url, wanted], None)?;
         let text = std::str::from_utf8(&bytes).map_err(error)?;
         let mut found = None;
         for line in text.lines() {
             let Some((oid, reference)) = line.split_once('\t') else {
                 continue;
             };
-            if reference != HISTORY_REF {
+            if reference != wanted {
                 continue;
             }
             if oid.len() == 64 {
@@ -699,18 +713,7 @@ impl Remote {
                 MergeReport::default()
             };
             let compressed = compress(&candidate)?;
-            let blob = self.git(["hash-object", "-w", "--stdin"], Some(&compressed))?;
-            let blob = std::str::from_utf8(&blob).map_err(error)?.trim();
-            let tree = self.git(
-                ["mktree"],
-                Some(format!("100644 blob {blob}\t{BLOB}\n").as_bytes()),
-            )?;
-            let tree = std::str::from_utf8(&tree).map_err(error)?.trim();
-            let commit = self.git(["commit-tree", tree], Some(b"greenshift history\n"))?;
-            let oid = std::str::from_utf8(&commit)
-                .map_err(error)?
-                .trim()
-                .to_owned();
+            let (_, oid) = self.commit_snapshot(&compressed)?;
             let lease = format!(
                 "--force-with-lease={HISTORY_REF}:{}",
                 old.as_deref().unwrap_or("")
@@ -750,6 +753,71 @@ impl Remote {
                 }
                 Err(err) => return Err(err),
             }
+        }
+    }
+
+    /// Write `compressed` as a parentless commit holding only [`BLOB`],
+    /// returning its tree and commit identities.
+    fn commit_snapshot(&self, compressed: &[u8]) -> Result<(String, String), HistoryError> {
+        let blob = self.git(["hash-object", "-w", "--stdin"], Some(compressed))?;
+        let blob = std::str::from_utf8(&blob).map_err(error)?.trim();
+        let tree = self.git(
+            ["mktree"],
+            Some(format!("100644 blob {blob}\t{BLOB}\n").as_bytes()),
+        )?;
+        let tree = std::str::from_utf8(&tree).map_err(error)?.trim().to_owned();
+        let commit = self.git(["commit-tree", &tree], Some(b"greenshift history\n"))?;
+        let oid = std::str::from_utf8(&commit)
+            .map_err(error)?
+            .trim()
+            .to_owned();
+        Ok((tree, oid))
+    }
+
+    /// Save a delta artifact, which must hold exactly one run, as pending
+    /// history at `refs/greenshift/pending/<the run's history id>`. The ref
+    /// is create-only: the push expects it absent, so it never replaces
+    /// anything. When it is already there holding the same snapshot, that
+    /// is success and nothing changes; holding anything else, it is a
+    /// [`HistoryError::Conflict`] and is left alone. Canonical history is
+    /// neither read nor changed.
+    pub fn publish_pending(&self, artifact: &Path) -> Result<PendingOutcome, HistoryError> {
+        let ids = snapshot::history_ids(artifact).map_err(error)?;
+        let [id] = ids.as_slice() else {
+            return Err(HistoryError::Usage(
+                "a pending history artifact must hold exactly one run; \
+                 write it with `run --history-artifact-mode delta`",
+            ));
+        };
+        let reference = format!("{PENDING_REF_PREFIX}{id}");
+        let candidate = self.scratch.path().join("pending.sqlite");
+        snapshot::snapshot(artifact, &candidate).map_err(error)?;
+        let (tree, oid) = self.commit_snapshot(&compress(&candidate)?)?;
+        let lease = format!("--force-with-lease={reference}:");
+        let refspec = format!("{oid}:{reference}");
+        match self.git(["push", "--porcelain", &lease, &self.url, &refspec], None) {
+            Ok(_) => Ok(PendingOutcome::new(reference, oid, true)),
+            Err(
+                err @ HistoryError::Git {
+                    lease_rejected: true,
+                    ..
+                },
+            ) => {
+                let Some(existing) = self.ref_oid(&reference)? else {
+                    return Err(err);
+                };
+                self.fetch(&existing)?;
+                let held = self.git(["rev-parse", &format!("{existing}^{{tree}}")], None)?;
+                if std::str::from_utf8(&held).map_err(error)?.trim() == tree {
+                    Ok(PendingOutcome::new(reference, existing, false))
+                } else {
+                    Err(HistoryError::Conflict(
+                        "the pending history ref for this run already holds a different snapshot; \
+                         it was left as it was",
+                    ))
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 }

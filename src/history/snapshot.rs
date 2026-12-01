@@ -425,6 +425,17 @@ pub fn validate(path: &Path) -> Result<(), SnapshotError> {
     load(path).map(|_| ())
 }
 
+/// The history ids of the runs a valid snapshot holds, in row order. Like
+/// [`validate`], it rejects any snapshot that is not canonical greenshift data.
+pub fn history_ids(path: &Path) -> Result<Vec<String>, SnapshotError> {
+    let data = load(path)?;
+    Ok(data
+        .runs
+        .iter()
+        .map(|run| run.metadata().history_id().as_str().to_owned())
+        .collect())
+}
+
 /// Whether [`write()`] may replace a file already at its output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Destination {
