@@ -717,7 +717,7 @@ impl Remote {
                 MergeReport::default()
             };
             let compressed = compress(&candidate)?;
-            let (_, oid) = self.commit_snapshot(&compressed)?;
+            let SnapshotCommit { commit: oid, .. } = self.commit_snapshot(&compressed)?;
             let lease = format!(
                 "--force-with-lease={HISTORY_REF}:{}",
                 old.as_deref().unwrap_or("")
@@ -760,9 +760,8 @@ impl Remote {
         }
     }
 
-    /// Write `compressed` as a parentless commit holding only [`BLOB`],
-    /// returning its tree and commit identities.
-    fn commit_snapshot(&self, compressed: &[u8]) -> Result<(String, String), HistoryError> {
+    /// Write `compressed` as a parentless commit holding only [`BLOB`].
+    fn commit_snapshot(&self, compressed: &[u8]) -> Result<SnapshotCommit, HistoryError> {
         let blob = self.git(["hash-object", "-w", "--stdin"], Some(compressed))?;
         let blob = std::str::from_utf8(&blob).map_err(error)?.trim();
         let tree = self.git(
@@ -775,7 +774,7 @@ impl Remote {
             .map_err(error)?
             .trim()
             .to_owned();
-        Ok((tree, oid))
+        Ok(SnapshotCommit { tree, commit: oid })
     }
 
     /// Save a delta artifact, which must hold exactly one run, as pending
@@ -798,7 +797,7 @@ impl Remote {
             ));
         };
         let reference = format!("{PENDING_REF_PREFIX}{id}");
-        let (tree, oid) = self.commit_snapshot(&compress(&candidate)?)?;
+        let SnapshotCommit { tree, commit: oid } = self.commit_snapshot(&compress(&candidate)?)?;
         let lease = format!("--force-with-lease={reference}:");
         let refspec = format!("{oid}:{reference}");
         match self.git(["push", "--porcelain", &lease, &self.url, &refspec], None) {
@@ -841,6 +840,12 @@ impl Remote {
             Err(err) => Err(err),
         }
     }
+}
+
+/// A snapshot written as a commit: the commit and the tree it holds.
+struct SnapshotCommit {
+    tree: String,
+    commit: String,
 }
 
 fn create_restore(
