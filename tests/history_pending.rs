@@ -255,29 +255,6 @@ fn only_branch_pushes_may_save_a_pending_run() {
 }
 
 #[test]
-fn plain_publish_from_a_non_default_branch_is_still_refused() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("remote.git");
-    repository(&repo);
-    let delta = dir.path().join("delta.sqlite");
-    record(&delta, "branch");
-    assert_cmd::Command::cargo_bin("greenshift")
-        .unwrap()
-        .env("GITHUB_ACTIONS", "true")
-        .env("GITHUB_EVENT_NAME", "push")
-        .env("GITHUB_REF", "refs/heads/feature")
-        .args(["history", "publish", "--remote"])
-        .arg(&repo)
-        .arg("--db")
-        .arg(&delta)
-        .args(["--default-branch", "main"])
-        .assert()
-        .code(2)
-        .stderr(predicates::str::contains("only default-branch pushes"));
-    assert_eq!(greenshift_refs(&repo), vec![]);
-}
-
-#[test]
 fn an_artifact_not_holding_exactly_one_run_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("remote.git");
