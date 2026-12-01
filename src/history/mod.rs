@@ -813,7 +813,9 @@ impl Remote {
         )?;
         let merged = self.scratch.path().join("folded.sqlite");
         let mut folded = Vec::new();
-        for line in std::str::from_utf8(&listed).map_err(error)?.lines() {
+        // Lossy, so a ref name that is not UTF-8 is skipped like any other
+        // ref that is not a run's: no run id holds U+FFFD.
+        for line in String::from_utf8_lossy(&listed).lines() {
             let Some((oid, reference)) = line.split_once('\t') else {
                 continue;
             };

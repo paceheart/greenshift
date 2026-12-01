@@ -1225,3 +1225,38 @@ fn a_skipped_pending_ref_name_is_shown_escaped() {
             r"⚠ pending history refs/greenshift/pending/\u{202e}evil was skipped",
         ));
 }
+
+/// Git allows a ref name that is not UTF-8; such a pending ref is skipped
+/// like any other unreadable entry, not a failure of the whole publish.
+#[cfg(unix)]
+#[test]
+fn a_pending_ref_name_that_is_not_utf8_is_skipped() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let commit = object_at(&repo, &format!("refs/greenshift/pending/{good}"));
+    let planted = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo)
+        .arg("update-ref")
+        .arg(std::ffi::OsStr::from_bytes(
+            b"refs/greenshift/pending/\xffbad",
+        ))
+        .arg(&commit)
+        .status()
+        .unwrap();
+    assert!(planted.success());
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(
+            "⚠ pending history refs/greenshift/pending/\u{fffd}bad was skipped",
+        ));
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![good]].concat())
+    );
+}
