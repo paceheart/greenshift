@@ -1214,9 +1214,8 @@ fn run_lein_with_control(
 
 /// The history `plan` reads. A missing store is created, and its history
 /// read through the same connection: none, unless another process wrote
-/// runs to it after the check found it missing. A store with runs but
-/// none from the chosen sources is a [`NoRunFromSource`] error, not no
-/// history, so a mistyped `--source` is not taken for a fresh store.
+/// runs to it after the check found it missing. Otherwise as
+/// [`source_history`] reads it.
 fn plan_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     // Only a store known to be missing is created; any other trouble
     // finding it is left to the read below to name.
@@ -1225,9 +1224,16 @@ fn plan_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     } else {
         Store::open_read_only(&args.db)?
     };
-    let Some(store) = store else {
-        return Ok(Default::default());
-    };
+    match store {
+        Some(store) => source_history(&store, args),
+        None => Ok(Default::default()),
+    }
+}
+
+/// The history of the chosen sources in `store`. A store with runs but
+/// none from the chosen sources is a [`NoRunFromSource`] error, not no
+/// history, so a mistyped `--source` is not taken for a fresh store.
+fn source_history(store: &Store, args: &SelectArgs) -> anyhow::Result<store::History> {
     let history = store.history(&args.source)?;
     if !args.source.is_empty() && history.runs().is_empty() {
         let stored = store.run_sources()?;
