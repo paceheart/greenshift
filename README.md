@@ -767,6 +767,17 @@ Exit status: 0 when the project is set up, 1 for a conflict, a computed
 `:test-selectors`, no project.clj, or a file that cannot be read or
 written, with nothing written, and 2 for a usage error.
 
+## Run from Leiningen
+
+The [lein-greenshift](lein-plugin/README.md) plugin runs greenshift as a
+lein task, `lein greenshift <args>`, with no separate install: it
+downloads the pinned release and checks it against a SHA-256 pinned in
+the plugin. It is not yet published to Clojars.
+
+```clojure
+:plugins [[org.clojars.paceheart/lein-greenshift "0.7.0"]]
+```
+
 ## Durable CI history
 
 Opt-in git-ref snapshots, stock cache integration and a separate trusted publisher
