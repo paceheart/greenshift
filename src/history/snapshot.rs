@@ -32,6 +32,8 @@ pub enum SnapshotError {
     Sqlite(Tainted),
     #[error("invalid history snapshot: {0}")]
     Invalid(&'static str),
+    #[error("the history store has no run with that history id")]
+    MissingRun,
     #[error("could not create canonical history snapshot: {0}")]
     Store(#[from] crate::store::StoreError),
 }
@@ -501,7 +503,7 @@ pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), Sn
     let mut run = runs
         .into_values()
         .find(|run| run.metadata.history_id.as_str() == history_id)
-        .ok_or_else(|| invalid("no run with that id to export"))?;
+        .ok_or(SnapshotError::MissingRun)?;
     // `load_runs` sorts `run.results` by test key, so the run's own
     // dictionary is built in key order.
     let mut builder = DictionaryBuilder::default();
@@ -1296,7 +1298,7 @@ mod import_tests {
         record(&db, &[A]);
         assert!(matches!(
             snapshot_run(&db, &"0".repeat(32), &delta),
-            Err(SnapshotError::Invalid("no run with that id to export"))
+            Err(SnapshotError::MissingRun)
         ));
         assert!(!delta.exists());
     }
