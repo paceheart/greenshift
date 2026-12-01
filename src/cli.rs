@@ -841,7 +841,8 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
             if in_actions
                 && !pushed
                     .as_deref()
-                    .is_some_and(|reference| reference.starts_with("refs/heads/"))
+                    .and_then(|reference| reference.strip_prefix("refs/heads/"))
+                    .is_some_and(|branch| !branch.is_empty())
             {
                 eprintln!("greenshift: usage error: only branch pushes may save pending history");
                 return Ok(ExitCode::from(2));

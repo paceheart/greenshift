@@ -223,6 +223,7 @@ fn only_branch_pushes_may_save_a_pending_run() {
     record(&delta, "branch");
     for (event, git_ref) in [
         ("push", "refs/tags/v1.0.0"),
+        ("push", "refs/heads/"),
         ("workflow_dispatch", "refs/heads/feature"),
         ("schedule", "refs/heads/main"),
     ] {
