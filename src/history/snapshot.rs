@@ -32,8 +32,8 @@ pub enum SnapshotError {
     Sqlite(Tainted),
     #[error("invalid history snapshot: {0}")]
     Invalid(&'static str),
-    #[error("the history store has no run with that history id")]
-    MissingRun,
+    #[error("the history store has no run with history id {0}")]
+    MissingRun(String),
     #[error("could not create canonical history snapshot: {0}")]
     Store(#[from] crate::store::StoreError),
 }
@@ -508,7 +508,7 @@ pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), Sn
     let mut run = runs
         .into_values()
         .find(|run| run.metadata.history_id.as_str() == history_id)
-        .ok_or(SnapshotError::MissingRun)?;
+        .ok_or_else(|| SnapshotError::MissingRun(history_id.to_owned()))?;
     // `load_runs` sorts `run.results` by test key, so the run's own
     // dictionary is built in key order.
     let mut builder = DictionaryBuilder::default();
@@ -1166,6 +1166,33 @@ mod import_tests {
         assert_eq!(count(&delta, "SELECT count(*) FROM report_memberships"), 1);
     }
 
+    /// The contract names "branch or tag"; the other test only exercises
+    /// `branch`, so this covers the run's `tag` making it through the delta
+    /// untouched too.
+    #[test]
+    fn test_snapshot_run_carries_the_runs_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE runs SET tag='v1.2.0' WHERE id=1", [])
+            .unwrap();
+        let id: String = conn
+            .query_row("SELECT history_id FROM runs WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        snapshot_run(&db, &id, &delta).unwrap();
+        validate(&delta).unwrap();
+        let conn = Connection::open(&delta).unwrap();
+        let (branch, tag): (Option<String>, Option<String>) = conn
+            .query_row("SELECT branch,tag FROM runs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((branch, tag.as_deref()), (None, Some("v1.2.0")));
+    }
+
     #[test]
     fn test_snapshot_run_merges_into_history_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1301,9 +1328,10 @@ mod import_tests {
         let db = dir.path().join("db");
         let delta = dir.path().join("delta");
         record(&db, &[A]);
+        let unknown = "0".repeat(32);
         assert!(matches!(
-            snapshot_run(&db, &"0".repeat(32), &delta),
-            Err(SnapshotError::MissingRun)
+            snapshot_run(&db, &unknown, &delta),
+            Err(SnapshotError::MissingRun(id)) if id == unknown
         ));
         assert!(!delta.exists());
     }
@@ -1319,11 +1347,21 @@ mod import_tests {
         let live = dir.path().join("live");
         std::fs::write(&live, "live database").unwrap();
         std::fs::write(dir.path().join("live-wal"), "").unwrap();
-        assert!(matches!(discard(&live), Err(SnapshotError::Invalid(_))));
+        assert!(matches!(
+            discard(&live),
+            Err(SnapshotError::Invalid(
+                "snapshot must be standalone: SQLite sidecar exists"
+            ))
+        ));
         assert!(live.exists());
         let folder = dir.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
-        assert!(matches!(discard(&folder), Err(SnapshotError::Invalid(_))));
+        assert!(matches!(
+            discard(&folder),
+            Err(SnapshotError::Invalid(
+                "snapshot destination must be a regular non-symlink file"
+            ))
+        ));
         assert!(folder.exists());
     }
 }
