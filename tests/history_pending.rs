@@ -5,34 +5,15 @@ use std::path::Path;
 use std::process::Command;
 
 use greenshift::history::Remote;
-use greenshift::store::{NewRun, Store};
+use greenshift::store::Store;
 use rusqlite::Connection;
 
-fn repository(path: &Path) {
-    assert!(Command::new("git")
-        .args(["init", "--bare"])
-        .arg(path)
-        .output()
-        .unwrap()
-        .status
-        .success());
-}
+#[path = "common/history_fixtures.rs"]
+mod history_fixtures;
+use history_fixtures::repository;
 
 fn record(path: &Path, name: &str) {
-    let mut store = Store::open(path).unwrap();
-    store
-        .record_run(
-            &NewRun {
-                commit: None,
-                source: name,
-                files: &[],
-                partial: false,
-                branch: Some("feature"),
-                tag: None,
-            },
-            std::iter::empty(),
-        )
-        .unwrap();
+    history_fixtures::record_on(path, name, "feature");
 }
 
 fn history_ids(path: &Path) -> Vec<String> {
