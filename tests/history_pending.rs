@@ -946,3 +946,50 @@ fn a_retried_compare_and_swap_still_folds_pending_runs() {
         sorted([history_ids(&baseline), history_ids(&main), vec![branch_run]].concat())
     );
 }
+
+/// A pending snapshot in write-ahead-log mode leaves SQLite sidecars where
+/// it was read; the pending refs listed after it must still fold.
+#[test]
+fn a_write_ahead_log_pending_snapshot_does_not_block_later_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let wal = dir.path().join("wal.sqlite");
+    history_fixtures::record_on(&wal, "wal", "feature");
+    let mode: String = Connection::open(&wal)
+        .unwrap()
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &std::fs::read(&wal).unwrap()).unwrap();
+    let gz = dir.path().join("wal.sqlite.gz");
+    std::fs::write(&gz, encoder.finish().unwrap()).unwrap();
+    let blob =
+        String::from_utf8(git(&repo, &["hash-object", "-w", &gz.to_string_lossy()])).unwrap();
+    let index = dir.path().join("index");
+    let tree = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "git --git-dir=\"$0\" update-index --add --cacheinfo 100644,{},history.sqlite.gz && git --git-dir=\"$0\" write-tree",
+            blob.trim()
+        ))
+        .arg(&repo)
+        .env("GIT_INDEX_FILE", &index)
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let commit = String::from_utf8(git(&repo, &["commit-tree", tree.trim(), "-m", "wal"])).unwrap();
+    // Listed before any run id.
+    let planted = format!("refs/greenshift/pending/{}", "0".repeat(32));
+    git(&repo, &["update-ref", &planted, commit.trim()]);
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main).success();
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![good]].concat())
+    );
+}

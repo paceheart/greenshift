@@ -810,7 +810,6 @@ impl Remote {
             ],
             None,
         )?;
-        let pending = self.scratch.path().join("folding.sqlite");
         let merged = self.scratch.path().join("folded.sqlite");
         let mut folded = Vec::new();
         for line in std::str::from_utf8(&listed).map_err(error)?.lines() {
@@ -824,6 +823,10 @@ impl Remote {
                 if !valid_oid(oid) {
                     return Err(error("invalid pending history identity"));
                 }
+                // A directory of its own per ref: reading an untrusted
+                // snapshot can leave SQLite sidecars beside it.
+                let folding = tempfile::tempdir_in(self.scratch.path()).map_err(error)?;
+                let pending = folding.path().join("pending.sqlite");
                 self.read(oid, &pending)?;
                 match snapshot::run_branches(&pending).map_err(error)?.as_slice() {
                     [(id, _)] if id != name => {
