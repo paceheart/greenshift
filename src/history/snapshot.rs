@@ -488,18 +488,20 @@ pub fn snapshot(db: &Path, output: &Path) -> Result<(), SnapshotError> {
     write(&load(db)?, output)
 }
 
-/// Export only the run with row id `run_id` in `db`: its metadata (branch and
-/// tag included), files, results, report memberships, and just the tests its
-/// results name. Merging the export adds that one run; merging it again adds
-/// nothing, since the run keeps its history id.
-pub fn snapshot_run(db: &Path, run_id: i64, output: &Path) -> Result<(), SnapshotError> {
+/// Export only the run with history id `history_id` in `db`: its metadata
+/// (branch and tag included), files, results, report memberships, and just
+/// the tests its results name. Merging the export adds that one run; merging
+/// it again adds nothing, since the run keeps its history id. The run is found
+/// by its history id, not its row id, as a restore into `db` by another
+/// process renumbers the rows.
+pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), SnapshotError> {
     let (conn, version) = open_checked(db)?;
-    let (tests, mut runs) = load_runs(&conn, version)?;
+    let (tests, runs) = load_runs(&conn, version)?;
     drop(conn);
     let mut run = runs
-        .remove(&run_id)
+        .into_values()
+        .find(|run| run.metadata.history_id.as_str() == history_id)
         .ok_or_else(|| invalid("no run with that id to export"))?;
-    drop(runs);
     // `run.results` is already in ascending test-key order (`load_runs` sorts
     // every run that way), and each test appears in it at most once (the
     // store keys `results` by run and test), so inserting each result's key
@@ -1146,7 +1148,7 @@ mod import_tests {
             .query_row("SELECT history_id FROM runs WHERE id=2", [], |r| r.get(0))
             .unwrap();
         drop(conn);
-        snapshot_run(&db, 2, &delta).unwrap();
+        snapshot_run(&db, &id, &delta).unwrap();
         validate(&delta).unwrap();
         assert_eq!(identities(&delta), vec![id]);
         let conn = Connection::open(&delta).unwrap();
@@ -1175,7 +1177,7 @@ mod import_tests {
         record(&db, &[A]);
         snapshot(&db, &canonical).unwrap();
         record(&db, &[B]);
-        snapshot_run(&db, 2, &delta).unwrap();
+        snapshot_run(&db, &history_id(&db, 2), &delta).unwrap();
         merge(&canonical, &delta, &once).unwrap();
         assert_eq!(identities(&once), identities(&db));
         assert_eq!(count(&once, "SELECT count(*) FROM results"), 2);
@@ -1186,6 +1188,42 @@ mod import_tests {
         assert_eq!(count(&twice, "SELECT count(*) FROM report_memberships"), 2);
     }
 
+    fn history_id(path: &Path, row: i64) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT history_id FROM runs WHERE id=?1", [row], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn test_snapshot_run_after_a_restore_renumbers_the_rows_still_exports_that_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let elsewhere = dir.path().join("elsewhere");
+        let incoming = dir.path().join("incoming");
+        let delta = dir.path().join("delta");
+        record(&elsewhere, &[A]);
+        Connection::open(&elsewhere)
+            .unwrap()
+            .execute("UPDATE runs SET ingested_at='2000-01-01 00:00:00'", [])
+            .unwrap();
+        snapshot(&elsewhere, &incoming).unwrap();
+        record(&db, &[B]);
+        let mine = history_id(&db, 1);
+        // Another process restores an earlier run into the same store: it
+        // takes row 1, and this run moves to row 2.
+        restore_existing(&db, &incoming, || false).unwrap();
+        assert_ne!(history_id(&db, 1), mine);
+        snapshot_run(&db, &mine, &delta).unwrap();
+        assert_eq!(identities(&delta), vec![mine]);
+        assert_eq!(
+            dictionary_rows(&delta),
+            vec![("gears".to_owned(), "holds".to_owned())]
+        );
+    }
+
     #[test]
     fn test_snapshot_run_unknown_run_is_refused_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -1193,7 +1231,7 @@ mod import_tests {
         let delta = dir.path().join("delta");
         record(&db, &[A]);
         assert!(matches!(
-            snapshot_run(&db, 2, &delta),
+            snapshot_run(&db, &"0".repeat(32), &delta),
             Err(SnapshotError::Invalid("no run with that id to export"))
         ));
         assert!(!delta.exists());

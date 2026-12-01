@@ -939,17 +939,17 @@ pub fn ingest(args: &IngestArgs) -> anyhow::Result<()> {
 }
 
 /// A real execution is a new observation even when its reports are identical.
-/// Returns the recorded run's row id in the store. Unkeyed recording never
+/// Returns the recorded run's history id. Unkeyed recording never
 /// deduplicates against an existing run, so `record_reports` cannot return
 /// `None` here; the error exists only to keep this total if that changes.
-pub(crate) fn record_execution(args: &IngestArgs) -> anyhow::Result<i64> {
+pub(crate) fn record_execution(args: &IngestArgs) -> anyhow::Result<String> {
     record_reports(args, false)?
         .ok_or_else(|| anyhow::anyhow!("an execution was not recorded as a new run"))
 }
 
-/// Record the reports, returning the new run's row id, or `None` when a keyed
-/// import was already recorded.
-fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<i64>> {
+/// Record the reports, returning the new run's history id, or `None` when a
+/// keyed import was already recorded.
+fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<String>> {
     let mut cases = Vec::new();
     let mut files = Vec::new();
     let mut keys = HashSet::new();
@@ -1031,7 +1031,7 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<i64>>
             None => String::new(),
         }
     );
-    Ok(Some(recorded.run_id))
+    Ok(Some(recorded.history_id))
 }
 
 /// On a pull request, GitHub Actions sets this to the PR's branch.

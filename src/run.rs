@@ -294,7 +294,7 @@ fn keep_junit(dir: &Path, junit: &[PathBuf]) {
 /// or tag is `--branch` or `--tag`, or as `ingest` finds it in the CI
 /// environment. Any error is named on stderr and does not change the
 /// exit status: the tests have run.
-fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<i64> {
+fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<String> {
     let mut files = Vec::new();
     for file in junit {
         if file.exists() {
@@ -325,7 +325,7 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<i64>
         tag: options.tag.clone(),
     };
     match cli::record_execution(&args) {
-        Ok(run_id) => Some(run_id),
+        Ok(history_id) => Some(history_id),
         Err(err) => {
             cli::show_error(&err);
             None
@@ -368,7 +368,7 @@ pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) {
 /// store, or only the run `recorded` names. A failure is a warning; the run's
 /// exit status stands. A delta is never written over the history store
 /// itself; [`clear_stale_delta_artifact`] has already cleared its path.
-fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<i64>) {
+fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<String>) {
     use crate::history::snapshot;
     let db = &options.select.db;
     let mode = options.history_artifact_mode;
@@ -381,7 +381,9 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<i
     }
     let exported = match (mode, recorded) {
         (HistoryArtifactMode::Full, _) => snapshot::snapshot(db, path),
-        (HistoryArtifactMode::Delta, Some(run_id)) => snapshot::snapshot_run(db, run_id, path),
+        (HistoryArtifactMode::Delta, Some(history_id)) => {
+            snapshot::snapshot_run(db, &history_id, path)
+        }
         (HistoryArtifactMode::Delta, None) => {
             eprintln!("greenshift: ⚠ no run was recorded, so no delta history artifact");
             Ok(())

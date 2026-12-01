@@ -307,9 +307,12 @@ pub struct NewRun<'a> {
 }
 
 /// What [`Store::record_run`] wrote.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recorded {
     pub run_id: i64,
+    /// The run's history id: unlike `run_id`, it names the run in every
+    /// store and snapshot, also after a restore renumbers the rows.
+    pub history_id: String,
     /// Rows written to `results`: distinct tests in the run.
     pub results: usize,
 }
@@ -325,7 +328,7 @@ pub enum ReplayGrouping {
 }
 
 /// An import records a new aggregate or acknowledges existing memberships.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportAcknowledgement {
     Recorded(Recorded),
     AlreadyPresent {
@@ -756,6 +759,11 @@ fn insert_run(
         ],
     )?;
     let run_id = tx.last_insert_rowid();
+    let history_id: String = tx.query_row(
+        "SELECT history_id FROM runs WHERE id = ?1",
+        [run_id],
+        |row| row.get(0),
+    )?;
     {
         let mut add_file =
             tx.prepare("INSERT INTO run_files (run_id, position, path) VALUES (?1, ?2, ?3)")?;
@@ -789,6 +797,7 @@ fn insert_run(
     }
     Ok(Recorded {
         run_id,
+        history_id,
         results: merged.len(),
     })
 }
