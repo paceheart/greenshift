@@ -190,7 +190,7 @@ fn a_different_object_at_the_pending_ref_is_refused_and_left_alone() {
     pending(&repo, &delta, "push", "refs/heads/feature")
         .code(1)
         .stderr(predicates::str::contains(format!(
-            "{reference} already holds a different"
+            "{reference} already holds something other than this run's snapshot"
         )));
     assert_eq!(greenshift_refs(&repo), before);
 }
@@ -310,7 +310,9 @@ fn a_non_commit_at_the_pending_ref_is_refused_and_left_alone() {
         let before = greenshift_refs(&repo);
         pending(&repo, &delta, "push", "refs/heads/feature")
             .code(1)
-            .stderr(predicates::str::contains("already holds a different"));
+            .stderr(predicates::str::contains(
+                "already holds something other than this run's snapshot",
+            ));
         assert_eq!(greenshift_refs(&repo), before);
     }
 }

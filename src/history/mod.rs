@@ -82,7 +82,7 @@ pub enum HistoryError {
     Snapshot(#[from] snapshot::SnapshotError),
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
-    #[error("history: {reference} already holds a different snapshot; it was left as it was")]
+    #[error("history: {reference} already holds something other than this run's snapshot; it was left as it was")]
     Conflict { reference: Box<str> },
     #[error("history: git operation failed ({status})")]
     Git {
