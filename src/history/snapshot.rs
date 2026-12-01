@@ -425,7 +425,17 @@ pub fn validate(path: &Path) -> Result<(), SnapshotError> {
     load(path).map(|_| ())
 }
 
-fn write(data: &Data, output: &Path) -> Result<(), SnapshotError> {
+/// Whether [`write`] may replace a file already at its output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// Replace an existing regular file atomically.
+    Replace,
+    /// Write only if nothing is at the output, checked atomically as the
+    /// file is put there: an existing file is an error and is left alone.
+    Free,
+}
+
+fn write(data: &Data, output: &Path, destination: Destination) -> Result<(), SnapshotError> {
     check_output(output)?;
     let parent = output
         .parent()
@@ -443,9 +453,11 @@ fn write(data: &Data, output: &Path) -> Result<(), SnapshotError> {
     validate(temporary.path())?;
     temporary.as_file().sync_all()?;
     check_output(output)?;
-    temporary
-        .persist(output)
-        .map_err(|error| SnapshotError::Io(error.error))?;
+    match destination {
+        Destination::Replace => temporary.persist(output),
+        Destination::Free => temporary.persist_noclobber(output),
+    }
+    .map_err(|error| SnapshotError::Io(error.error))?;
     Ok(())
 }
 
@@ -492,7 +504,7 @@ fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
 /// Export one consistent read transaction into a standalone canonical database.
 /// Existing output is replaced atomically only after complete validation.
 pub fn snapshot(db: &Path, output: &Path) -> Result<(), SnapshotError> {
-    write(&load(db)?, output)
+    write(&load(db)?, output, Destination::Replace)
 }
 
 /// Export only the run with history id `history_id` in `db`: its metadata
@@ -500,7 +512,9 @@ pub fn snapshot(db: &Path, output: &Path) -> Result<(), SnapshotError> {
 /// the tests its results name. Merging the export adds that one run; merging
 /// it again adds nothing, since the run keeps its history id. The run is found
 /// by its history id, not its row id, as a restore into `db` by another
-/// process renumbers the rows.
+/// process renumbers the rows. Unlike [`snapshot`], it never replaces
+/// anything: an `output` that is already occupied, `db` itself included, is
+/// an error and is left as it was.
 pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), SnapshotError> {
     let (conn, version) = open_checked(db)?;
     let (tests, runs) = load_runs(&conn, version)?;
@@ -525,7 +539,7 @@ pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), Sn
         tests: builder.freeze(),
         runs: freeze_runs(std::iter::once(run)),
     };
-    write(&data, output)
+    write(&data, output, Destination::Free)
 }
 
 /// Remove a file an earlier export left at `output`, under the destination
@@ -575,7 +589,7 @@ pub fn merge(current: &Path, incoming: &Path, output: &Path) -> Result<MergeRepo
     let data = load(current)?;
     let other = load(incoming)?;
     let (data, report) = union(data, other)?;
-    write(&data, output)?;
+    write(&data, output, Destination::Replace)?;
     Ok(report)
 }
 
@@ -1320,6 +1334,25 @@ mod import_tests {
             dictionary_rows(&delta),
             vec![("gears".to_owned(), "holds".to_owned())]
         );
+    }
+
+    #[test]
+    fn test_snapshot_run_never_replaces_an_occupied_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        let id = history_id(&db, 1);
+        std::fs::write(&delta, b"an earlier export").unwrap();
+        assert!(matches!(
+            snapshot_run(&db, &id, &delta),
+            Err(SnapshotError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&delta).unwrap(), b"an earlier export");
+        let before = std::fs::read(&db).unwrap();
+        assert!(snapshot_run(&db, &id, &db).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert_eq!(identities(&db), vec![id]);
     }
 
     #[test]
