@@ -69,6 +69,9 @@ pub enum HistoryError {
     Cancelled,
     #[error("history configuration: {0}")]
     Usage(&'static str),
+    /// The artifact given is not one the operation accepts.
+    #[error("history artifact: {0}")]
+    Artifact(&'static str),
     #[error("history: {0}")]
     Invalid(&'static str),
     #[error("history I/O: {0}")]
@@ -95,9 +98,10 @@ impl HistoryError {
             Self::Cancelled | Self::Snapshot(snapshot::SnapshotError::Cancelled)
         )
     }
-    /// Configuration mistakes are usage errors, unlike unavailable storage.
+    /// Configuration mistakes and unacceptable artifacts are usage errors,
+    /// unlike unavailable storage.
     pub fn is_usage(&self) -> bool {
-        matches!(self, Self::Usage(_))
+        matches!(self, Self::Usage(_) | Self::Artifact(_))
     }
     /// A create-only ref already holds something else: neither unavailable
     /// storage nor a usage mistake, and never overwritten.
@@ -788,8 +792,8 @@ impl Remote {
         snapshot::snapshot(artifact, &candidate).map_err(error)?;
         let ids = snapshot::history_ids(&candidate).map_err(error)?;
         let [id] = ids.as_slice() else {
-            return Err(HistoryError::Usage(
-                "a pending history artifact must hold exactly one run; \
+            return Err(HistoryError::Artifact(
+                "a pending save needs exactly one run; \
                  write it with `run --history-artifact-mode delta`",
             ));
         };

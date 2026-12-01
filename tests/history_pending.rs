@@ -282,7 +282,9 @@ fn an_artifact_not_holding_exactly_one_run_is_refused() {
     for artifact in [&full, &empty] {
         pending(&repo, artifact, "push", "refs/heads/feature")
             .code(2)
-            .stderr(predicates::str::contains("exactly one run"));
+            .stderr(predicates::str::contains(
+                "usage error: history artifact: a pending save needs exactly one run",
+            ));
     }
     assert_eq!(greenshift_refs(&repo), vec![]);
 }
