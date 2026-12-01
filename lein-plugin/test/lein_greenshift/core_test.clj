@@ -1,6 +1,7 @@
 (ns lein-greenshift.core-test
   "No test touches the network: releases are served from a local
-  directory through file: URLs, and the binary is a shell script."
+  directory through file: URLs, or over HTTP on 127.0.0.1, and the
+  binary is a shell script."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing use-fixtures]]
@@ -148,6 +149,47 @@
         msg (error-message #(core/resolve-binary {:version "1.2.3"} o))]
     (is (re-find #"could not download greenshift 1\.2\.3" msg))
     (is (empty? (.list (io/file *dir* "cache" "1.2.3" target))))))
+
+(defn- serve
+  "Serves dir over HTTP on localhost while running f with the server's base
+  URL. /redirect/<path> answers 302 to /<path>; a missing file is a 404."
+  [^File dir f]
+  (let [server (com.sun.net.httpserver.HttpServer/create
+                (java.net.InetSocketAddress. "127.0.0.1" 0) 0)]
+    (.createContext server "/"
+                    (reify com.sun.net.httpserver.HttpHandler
+                      (handle [_ ex]
+                        (let [path (.getPath (.getRequestURI ex))
+                              file (io/file dir (subs path 1))]
+                          (cond
+                            (str/starts-with? path "/redirect/")
+                            (do (.add (.getResponseHeaders ex) "Location"
+                                      (subs path (count "/redirect")))
+                                (.sendResponseHeaders ex 302 -1))
+                            (.isFile file)
+                            (do (.sendResponseHeaders ex 200 (.length file))
+                                (with-open [out (.getResponseBody ex)]
+                                  (io/copy file out)))
+                            :else (.sendResponseHeaders ex 404 -1))
+                          (.close ex)))))
+    (.start server)
+    (try
+      (f (str "http://127.0.0.1:" (.getPort (.getAddress server))))
+      (finally (.stop server 0)))))
+
+(deftest http-download
+  (let [{:keys [sha256]} (release-dir "1.2.3")
+        releases (io/file *dir* "releases")]
+    (serve releases
+           (fn [base]
+             (testing "200, after a redirect: installed"
+               (let [o (opts (str base "/redirect") {"1.2.3" {target sha256}})]
+                 (is (= sha256 (core/sha256-hex (core/resolve-binary {:version "1.2.3"} o))))))
+             (testing "404: a download error, nothing installed"
+               (let [o (opts base {"1.2.5" {target sha256}})]
+                 (is (re-find #"could not download greenshift 1\.2\.5 .*HTTP 404"
+                              (error-message #(core/resolve-binary {:version "1.2.5"} o))))
+                 (is (empty? (.list (io/file *dir* "cache" "1.2.5" target))))))))))
 
 (deftest unpinned-version-and-sha256-override
   (let [{:keys [base sha256]} (release-dir "1.2.4")
