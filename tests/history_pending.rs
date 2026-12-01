@@ -504,8 +504,10 @@ fn simultaneous_saves_of_one_run_create_its_ref_once() {
     repository(&repo);
     // Hold both receive-pack processes after advertisement, so both pushes
     // expect the ref absent and the server's create-only check decides.
+    // The wait gives up after about 30 s, under the 60 s Git timeout, so a
+    // slow second save on a loaded host still meets the first.
     let hook = repo.join("hooks/pre-receive");
-    std::fs::write(&hook,"#!/bin/sh\nmkdir -p \"$GIT_DIR/race-barrier\"\ntouch \"$GIT_DIR/race-barrier/$$\"\ni=0\nwhile [ \"$(ls \"$GIT_DIR/race-barrier\" | wc -l)\" -lt 2 ]; do\n i=$((i+1)); [ \"$i\" -lt 500 ] || exit 1\n sleep .01\ndone\n").unwrap();
+    std::fs::write(&hook,"#!/bin/sh\nmkdir -p \"$GIT_DIR/race-barrier\"\ntouch \"$GIT_DIR/race-barrier/$$\"\ni=0\nwhile [ \"$(ls \"$GIT_DIR/race-barrier\" | wc -l)\" -lt 2 ]; do\n i=$((i+1)); [ \"$i\" -lt 3000 ] || exit 1\n sleep .01\ndone\n").unwrap();
     std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
     let delta = dir.path().join("delta.sqlite");
     record(&delta, "branch");
