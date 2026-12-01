@@ -945,7 +945,8 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
             _ => eprintln!("greenshift: ⚠ {err:#}"),
         }
     }
-    // History storage must never turn a successful test job into a failed one.
+    // Unavailable history storage must never turn a successful test job into
+    // a failed one; only a pending ref occupied by something else exits 1.
     Ok(ExitCode::SUCCESS)
 }
 
