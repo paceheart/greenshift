@@ -323,6 +323,12 @@ pub struct RunOptions {
     #[arg(long)]
     pub history_artifact: Option<PathBuf>,
 
+    /// What the history artifact holds: `full`, the whole history store,
+    /// or `delta`, only the run this invocation recorded.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = HistoryArtifactMode::Full,
+          requires = "history_artifact")]
+    pub history_artifact_mode: HistoryArtifactMode,
+
     /// Optional directory restored by stock actions/cache.
     #[arg(long)]
     pub history_cache_dir: Option<PathBuf>,
@@ -504,6 +510,16 @@ impl NextestFilterArgs {
             Class::Rich
         }
     }
+}
+
+/// What `run --history-artifact` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HistoryArtifactMode {
+    /// The whole history store: the restored history plus the run recorded.
+    Full,
+    /// Only the run this invocation recorded, with its results, tests,
+    /// report memberships and branch or tag.
+    Delta,
 }
 
 /// The confidence estimators `select` offers.
@@ -919,15 +935,19 @@ pub fn show_error(err: &anyhow::Error) {
 /// Parse every file first, so a bad file leaves the store untouched, then
 /// record them all in one transaction.
 pub fn ingest(args: &IngestArgs) -> anyhow::Result<()> {
-    record_reports(args, true)
+    record_reports(args, true).map(|_| ())
 }
 
 /// A real execution is a new observation even when its reports are identical.
-pub(crate) fn record_execution(args: &IngestArgs) -> anyhow::Result<()> {
-    record_reports(args, false)
+/// Returns the recorded run's row id in the store.
+pub(crate) fn record_execution(args: &IngestArgs) -> anyhow::Result<i64> {
+    record_reports(args, false)?
+        .ok_or_else(|| anyhow::anyhow!("an execution was not recorded as a new run"))
 }
 
-fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<()> {
+/// Record the reports, returning the new run's row id, or `None` when a keyed
+/// import was already recorded.
+fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<i64>> {
     let mut cases = Vec::new();
     let mut files = Vec::new();
     let mut keys = HashSet::new();
@@ -987,7 +1007,7 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<()> {
                 if grouping == ReplayGrouping::MembershipOnly {
                     eprintln!("greenshift: warning: existing grouping retained; report membership is already present, subset aggregate equivalence is not independently verified");
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
     } else {
@@ -1009,7 +1029,7 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<()> {
             None => String::new(),
         }
     );
-    Ok(())
+    Ok(Some(recorded.run_id))
 }
 
 /// On a pull request, GitHub Actions sets this to the PR's branch.

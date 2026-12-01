@@ -21,7 +21,7 @@ use std::process::{ExitCode, ExitStatus};
 
 use anyhow::Context;
 
-use crate::cli::{self, IngestArgs, RunOptions};
+use crate::cli::{self, HistoryArtifactMode, IngestArgs, RunOptions};
 use crate::plan::{Inventory, InventoryTest};
 use crate::select::Class;
 use crate::tainted::Tainted;
@@ -167,15 +167,14 @@ pub(crate) fn run_with_control(
     if let Some(keep) = &options.junit_dir {
         keep_junit(keep, &junit);
     }
-    if tests.is_empty() {
+    let recorded = if tests.is_empty() {
         eprintln!("greenshift: no tests to run, so nothing to record");
+        None
     } else {
-        record(options, backend.name(), &junit);
-    }
+        record(options, backend.name(), &junit)
+    };
     if let Some(path) = &options.history_artifact {
-        if let Err(err) = crate::history::snapshot::snapshot(&options.select.db, path) {
-            eprintln!("greenshift: ⚠ could not export history artifact: {err}");
-        }
+        export_history_artifact(options, path, recorded);
     }
     Ok(ExitCode::from(combined(codes)))
 }
@@ -294,7 +293,7 @@ fn keep_junit(dir: &Path, junit: &[PathBuf]) {
 /// or tag is `--branch` or `--tag`, or as `ingest` finds it in the CI
 /// environment. Any error is named on stderr and does not change the
 /// exit status: the tests have run.
-fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) {
+fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<i64> {
     let mut files = Vec::new();
     for file in junit {
         if file.exists() {
@@ -305,7 +304,7 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) {
     }
     if files.is_empty() {
         eprintln!("greenshift: no JUnit to record");
-        return;
+        return None;
     }
     let partial = files.len() < junit.len();
     if partial {
@@ -324,8 +323,32 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) {
         branch: options.branch.clone(),
         tag: options.tag.clone(),
     };
-    if let Err(err) = cli::record_execution(&args) {
-        cli::show_error(&err);
+    match cli::record_execution(&args) {
+        Ok(run_id) => Some(run_id),
+        Err(err) => {
+            cli::show_error(&err);
+            None
+        }
+    }
+}
+
+/// Write the history artifact `--history-artifact-mode` asks for: the whole
+/// store, or only the run `recorded` names. A delta with no recorded run is
+/// not written. A failure is a warning; the run's exit status stands.
+fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<i64>) {
+    let db = &options.select.db;
+    let exported = match options.history_artifact_mode {
+        HistoryArtifactMode::Full => crate::history::snapshot::snapshot(db, path),
+        HistoryArtifactMode::Delta => match recorded {
+            Some(run_id) => crate::history::snapshot::snapshot_run(db, run_id, path),
+            None => {
+                eprintln!("greenshift: ⚠ no run was recorded, so no delta history artifact");
+                return;
+            }
+        },
+    };
+    if let Err(err) = exported {
+        eprintln!("greenshift: ⚠ could not export history artifact: {err}");
     }
 }
 

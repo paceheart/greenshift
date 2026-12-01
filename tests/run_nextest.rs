@@ -256,6 +256,72 @@ fn durable_restore_failure_still_runs_all_tests_and_exports_failed_results() {
 }
 
 #[test]
+fn delta_history_artifact_holds_only_the_recorded_run_and_publishes_once() {
+    let p = Project::new();
+    assert!(p.run(&[], &[]).status.success());
+    let repo = p.dir.path().join("remote.git");
+    assert!(std::process::Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&repo)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let remote = greenshift::history::Remote::new(repo.to_str().unwrap()).unwrap();
+    remote.publish(&p.db, None).unwrap();
+    let artifact = p.dir.path().join("delta.sqlite");
+    let out = p.run(
+        &[
+            "--branch",
+            "feat",
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+            "--",
+            "--no-fail-fast",
+        ],
+        &["gamma"],
+    );
+    assert_eq!(out.status.code(), Some(100), "{}", stderr(&out));
+    assert_eq!(p.runs().len(), 2);
+    greenshift::history::snapshot::validate(&artifact).unwrap();
+    let recorded: String = Connection::open(&p.db)
+        .unwrap()
+        .query_row("SELECT history_id FROM runs WHERE id=2", [], |r| r.get(0))
+        .unwrap();
+    let conn = Connection::open(&artifact).unwrap();
+    let (runs, id, branch): (i64, String, Option<String>) = conn
+        .query_row("SELECT count(*),history_id,branch FROM runs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((runs, id, branch.as_deref()), (1, recorded, Some("feat")));
+    let (total, failed): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*),sum(outcome='failed') FROM results",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((total, failed), (5, 1));
+    drop(conn);
+    remote.publish(&artifact, None).unwrap();
+    remote.publish(&artifact, None).unwrap();
+    let restored = p.dir.path().join("restored.sqlite");
+    remote.restore(&restored, None).unwrap();
+    let conn = Connection::open(&restored).unwrap();
+    let (runs, branched, results): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT count(*),sum(branch='feat'),(SELECT count(*) FROM results) FROM runs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((runs, branched, results), (2, 1, 10));
+}
+
+#[test]
 fn durable_ref_restored_before_plan_in_real_run() {
     let p = Project::new();
     assert!(p.run(&[], &[]).status.success());

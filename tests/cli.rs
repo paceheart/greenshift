@@ -57,6 +57,25 @@ fn history_commands_reject_flags_they_do_not_apply() {
 }
 
 #[test]
+fn history_artifact_mode_needs_a_history_artifact() {
+    greenshift()
+        .args([
+            "run",
+            "nextest",
+            "--db",
+            "unused.sqlite",
+            "--history-artifact-mode",
+            "delta",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "required arguments were not provided",
+        ))
+        .stderr(predicate::str::contains("--history-artifact <"));
+}
+
+#[test]
 fn help_describes_the_tool() {
     greenshift()
         .arg("--help")

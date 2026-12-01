@@ -16,8 +16,17 @@ greenshift history restore --remote URL [--db PATH] [--cache-dir DIRECTORY]
 greenshift history publish --remote URL [--db PATH] [--cache-dir DIRECTORY]
                            [--default-branch NAME]
 greenshift run nextest --history-remote URL --history-artifact PATH
+                      [--history-artifact-mode full|delta]
                       [--history-cache-dir DIRECTORY] [other run options]
 ```
+
+`--history-artifact-mode` says what the artifact holds. `full`, the default,
+is the whole local store: the restored history plus the run just recorded.
+`delta` is only the run this invocation recorded, found by its row id, with
+its results, the tests they name, its report memberships and its `branch` and
+`tag`, in the same validated snapshot format publish reads. Merging a delta
+into a history that lacks its run adds that run; merging it again adds nothing,
+as the run keeps its history id. When no run was recorded, no delta is written.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
 with an existing local store, preserving its destination runs and admitting
