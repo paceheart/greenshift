@@ -354,18 +354,18 @@ fn a_file_that_is_not_a_store_is_an_error() {
 }
 
 /// A store with runs, but none from the `--source` chosen: most likely a
-/// mistyped source. That is an error, as a store `select` cannot use is,
-/// not the "no history" of a fresh store.
+/// mistyped source. stderr names it as a warning, not the "no history" of
+/// a fresh store, and `select` then exits 2, as with no history.
 #[test]
-fn a_store_with_runs_but_none_from_the_source_is_an_error() {
+fn a_store_with_runs_but_none_from_the_source_is_a_warning() {
     let mut h = History::new();
     h.ingest(&fixture("nextest.xml"), "nextest");
-    let out = h.select(&["--source", "nxtest"]).code(1);
+    let out = h.select(&["--source", "nxtest"]).code(2);
     assert_eq!(stdout(&out), "");
     assert_eq!(
         stderr(&out),
         format!(
-            "greenshift: error: history store {} has 1 run but none from source \"nxtest\"; \
+            "greenshift: warning: history store {} has 1 run but none from source \"nxtest\"; \
              it has runs from \"nextest\"\n",
             h.db.display()
         )
@@ -386,12 +386,12 @@ fn a_store_with_runs_but_none_from_the_source_is_an_error() {
 #[test]
 fn a_store_with_runs_from_other_sources_names_every_source() {
     let h = history();
-    let out = h.select(&["--source", "lein", "--source", "jnuit"]).code(1);
+    let out = h.select(&["--source", "lein", "--source", "jnuit"]).code(2);
     assert_eq!(stdout(&out), "");
     assert_eq!(
         stderr(&out),
         format!(
-            "greenshift: error: history store {} has 5 runs but none from sources \"lein\", \
+            "greenshift: warning: history store {} has 5 runs but none from sources \"lein\", \
              \"jnuit\"; it has runs from \"nextest\", \"vaelii\"\n",
             h.db.display()
         )

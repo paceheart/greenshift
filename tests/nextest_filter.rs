@@ -688,10 +688,11 @@ fn a_fresh_project_runs_everything() {
 }
 
 /// A store with runs, but none from the `--source` chosen: most likely a
-/// mistyped source. That is an error, exit 1 and nothing printed, as a
-/// store `nextest-filter` cannot use is, not the `all()` of a fresh store.
+/// mistyped source. stderr names it as a warning, not the "no history" of
+/// a fresh store, and every test is rich, as with no history, so the
+/// tests still run.
 #[test]
-fn a_store_with_runs_but_none_from_the_source_is_an_error() {
+fn a_store_with_runs_but_none_from_the_source_is_a_warning() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.sqlite");
     let report = dir.path().join("report.xml");
@@ -721,12 +722,12 @@ fn a_store_with_runs_but_none_from_the_source_is_an_error() {
             .args(args)
             .assert()
     };
-    for class in ["--rich", "--poor"] {
+    for (class, expr) in [("--rich", "all()\n"), ("--poor", "none()\n")] {
         filter(&["--source", "nxtest", class])
-            .code(1)
-            .stdout("")
+            .code(0)
+            .stdout(expr)
             .stderr(format!(
-                "greenshift: error: history store {} has 2 runs but none from source \"nxtest\"; \
+                "greenshift: warning: history store {} has 2 runs but none from source \"nxtest\"; \
                  it has runs from \"junit\", \"nextest\"\n",
                 db.display()
             ));
