@@ -446,6 +446,29 @@ fn delta_history_artifact_at_the_store_is_refused() {
     assert_eq!(p.runs().len(), 1, "{err}");
 }
 
+/// The store does not exist when the run starts, so the path is free then;
+/// the run creates the store there. The delta must not replace it.
+#[test]
+fn delta_history_artifact_at_a_store_the_run_creates_is_not_written_over_it() {
+    let p = Project::new();
+    assert!(!p.db.exists());
+    let out = p.run(
+        &[
+            "--history-artifact",
+            p.db.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("could not export history artifact"), "{err}");
+    let runs = p.runs();
+    assert_eq!(runs.len(), 1, "{err}");
+    assert_eq!(runs[0].results, every_test(&[]), "{err}");
+}
+
 /// A CI workspace that is reused keeps the last run's delta; the next run
 /// refuses rather than lose it.
 #[test]

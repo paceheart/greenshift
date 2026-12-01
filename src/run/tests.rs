@@ -179,64 +179,6 @@ fn run_takes_options_and_arguments_after_a_separator() {
     assert_eq!(options(&["--tag", "v1.2.0"]).tag.as_deref(), Some("v1.2.0"));
 }
 
-/// `names_store_file` must catch the store's own SQLite sidecars, not just
-/// its main file, and must not false-positive on an unrelated path.
-#[test]
-fn names_store_file_covers_the_stores_sqlite_sidecars_only() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("history.sqlite");
-    std::fs::write(&db, "the store's own main file").unwrap();
-    assert!(names_store_file(&db, &db));
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = db.clone().into_os_string();
-        sidecar.push(suffix);
-        let sidecar = PathBuf::from(sidecar);
-        std::fs::write(&sidecar, "a live SQLite file").unwrap();
-        assert!(names_store_file(&sidecar, &db), "{suffix}");
-    }
-    let unrelated = dir.path().join("delta.sqlite");
-    std::fs::write(&unrelated, "an unrelated file").unwrap();
-    assert!(!names_store_file(&unrelated, &db));
-}
-
-/// SQLite puts the sidecars of a symlinked store beside the file the link
-/// resolves to, so a delta named as one of those is the store's too.
-#[cfg(unix)]
-#[test]
-fn names_store_file_covers_the_sidecars_of_a_symlinked_stores_target() {
-    let dir = tempfile::tempdir().unwrap();
-    let real = dir.path().join("real");
-    let link = dir.path().join("link");
-    std::fs::create_dir(&real).unwrap();
-    std::fs::create_dir(&link).unwrap();
-    let target = real.join("history.sqlite");
-    std::fs::write(&target, "the store's own main file").unwrap();
-    let db = link.join("history.sqlite");
-    std::os::unix::fs::symlink(&target, &db).unwrap();
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = target.clone().into_os_string();
-        sidecar.push(suffix);
-        assert!(names_store_file(Path::new(&sidecar), &db), "{suffix}");
-    }
-    assert!(!names_store_file(&real.join("delta.sqlite"), &db));
-}
-
-/// A bare `--db`/`--history-artifact` pair (no directory component, both
-/// resolved against the current directory) must still be matched by the
-/// sidecar-by-name guard: `Path::parent` is `Some("")`, not `None`, for a
-/// single-component relative path, so the directory comparison must fall
-/// back to `.` on both sides rather than silently stop matching.
-#[test]
-fn names_store_file_matches_sidecar_names_with_no_directory_component() {
-    let db = PathBuf::from("history.sqlite");
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = PathBuf::from(format!("history.sqlite{suffix}"));
-        assert!(names_store_file(&sidecar, &db), "{suffix}");
-    }
-    let unrelated = PathBuf::from("delta.sqlite-wal");
-    assert!(!names_store_file(&unrelated, &db));
-}
-
 /// A backend that fails the test if the run gets as far as listing or
 /// planning anything.
 struct Untouchable;
@@ -311,4 +253,88 @@ fn an_occupied_artifact_path_is_refused_only_in_delta_mode() {
         "delta",
     ]);
     assert_eq!(refuse_occupied_delta_artifact(&free), None);
+}
+
+fn sidecar(db: &Path, suffix: &str) -> PathBuf {
+    let mut sidecar = db.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    PathBuf::from(sidecar)
+}
+
+/// The store's sidecars normally do not exist between runs, so the
+/// occupied-path refusal does not see them; this check does, however the
+/// directory is spelled, and matches nothing else.
+#[test]
+fn names_a_store_sidecar_matches_the_stores_absent_sidecars_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    std::fs::write(&db, "the store's own main file").unwrap();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = sidecar(&db, suffix);
+        assert!(!sidecar.exists(), "{suffix}");
+        assert!(names_a_store_sidecar(&sidecar, &db), "{suffix}");
+        let respelled = dir.path().join(".").join(sidecar.file_name().unwrap());
+        assert!(names_a_store_sidecar(&respelled, &db), "{suffix}");
+    }
+    assert!(!names_a_store_sidecar(&db, &db));
+    assert!(!names_a_store_sidecar(
+        &dir.path().join("delta.sqlite"),
+        &db
+    ));
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = elsewhere.path().join("history.sqlite-wal");
+    assert!(!names_a_store_sidecar(&other, &db));
+}
+
+/// SQLite puts the sidecars of a symlinked store beside the file the link
+/// resolves to, so a delta named as one of those is the store's too.
+#[cfg(unix)]
+#[test]
+fn names_a_store_sidecar_follows_a_symlinked_store_to_its_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::create_dir(&link).unwrap();
+    let target = real.join("history.sqlite");
+    std::fs::write(&target, "the store's own main file").unwrap();
+    let db = link.join("history.sqlite");
+    std::os::unix::fs::symlink(&target, &db).unwrap();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        assert!(
+            names_a_store_sidecar(&sidecar(&target, suffix), &db),
+            "{suffix}"
+        );
+    }
+    assert!(!names_a_store_sidecar(&real.join("delta.sqlite"), &db));
+}
+
+/// A delta written at a store sidecar path would later be read as the
+/// store's own journal, so none is written there.
+#[test]
+fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let file = dir.path().join("execution.xml");
+    std::fs::write(
+        &file,
+        r#"<testsuite name="gears"><testcase name="holds"/></testsuite>"#,
+    )
+    .unwrap();
+    let opts = options(&["--db", db.to_str().unwrap(), "--branch", "fixture"]);
+    let history_id = record(&opts, "nextest", std::slice::from_ref(&file)).unwrap();
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let sidecar = sidecar(&db, suffix);
+        let opts = options(&[
+            "--db",
+            db.to_str().unwrap(),
+            "--history-artifact",
+            sidecar.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ]);
+        assert_eq!(refuse_occupied_delta_artifact(&opts), None, "{suffix}");
+        export_history_artifact(&opts, &sidecar, Some(history_id.clone()));
+        assert!(!sidecar.exists(), "a delta was written at {suffix}");
+    }
 }

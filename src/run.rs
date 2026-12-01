@@ -370,21 +370,20 @@ pub(crate) fn refuse_occupied_delta_artifact(options: &RunOptions) -> Option<Exi
 
 /// Write the history artifact `--history-artifact-mode` asks for: the whole
 /// store, or only the run `recorded` names. A failure is a warning; the run's
-/// exit status stands. A delta is never written over the history store
-/// itself.
+/// exit status stands. A delta is written only to a path that is still free,
+/// so never over the store, and never at the path of one of its sidecars.
 fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<String>) {
     use crate::history::snapshot;
     let db = &options.select.db;
-    let mode = options.history_artifact_mode;
-    if mode == HistoryArtifactMode::Delta && names_store_file(path, db) {
-        eprintln!(
-            "greenshift: ⚠ the history artifact {} is the history store, so no delta history artifact",
-            Tainted::from(path)
-        );
-        return;
-    }
-    let exported = match (mode, recorded) {
+    let exported = match (options.history_artifact_mode, recorded) {
         (HistoryArtifactMode::Full, _) => snapshot::snapshot(db, path),
+        (HistoryArtifactMode::Delta, _) if names_a_store_sidecar(path, db) => {
+            eprintln!(
+                "greenshift: ⚠ the history artifact {} is a sidecar path of the history store, so no delta history artifact",
+                Tainted::from(path)
+            );
+            Ok(())
+        }
         (HistoryArtifactMode::Delta, Some(history_id)) => {
             snapshot::snapshot_run(db, &history_id, path)
         }
@@ -398,57 +397,31 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<S
     }
 }
 
-/// Whether `path` names the history store at `db` itself, or one of the
-/// SQLite files that holds part of its live state (`-wal`, `-shm`, a
-/// rollback `-journal`): a delta must write over none of them,
-/// not only `db`'s own main file. A sidecar usually does not exist between
-/// runs, so it is matched by its name in `db`'s directory as well as by
-/// inode: a delta written there would become one. SQLite keeps the
-/// sidecars of a symlinked `db` beside the file it resolves to, so those
-/// are matched too.
-fn names_store_file(path: &Path, db: &Path) -> bool {
-    if same_file(path, db) {
-        return true;
-    }
-    let directory = |p: &Path| {
-        p.parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .to_path_buf()
+/// Whether `path` is where SQLite keeps one of the store's sidecar files
+/// (`-journal`, `-wal`, `-shm`), beside the file `db` resolves to. These
+/// rarely exist between runs, so the occupied-path refusal does not see
+/// them, yet a delta written there would later be opened as part of the
+/// store's live state.
+fn names_a_store_sidecar(path: &Path, db: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
     };
-    let resolved = std::fs::canonicalize(db).ok();
-    std::iter::once(db).chain(resolved.as_deref()).any(|db| {
-        crate::history::snapshot::SIDECAR_SUFFIXES
-            .iter()
-            .any(|suffix| {
-                let mut sidecar = db.as_os_str().to_os_string();
-                sidecar.push(suffix);
-                let sidecar = PathBuf::from(sidecar);
-                same_file(path, &sidecar)
-                    || (path.file_name() == sidecar.file_name()
-                        && same_file(&directory(path), &directory(&sidecar)))
-            })
-    })
-}
-
-/// Whether `a` and `b` both exist and name the same file: on Unix the same
-/// inode, so also through a hard link or a second mount of its directory.
-#[cfg(unix)]
-fn same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    matches!(
-        (std::fs::metadata(a), std::fs::metadata(b)),
-        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
-    )
-}
-
-/// Whether `a` and `b` both exist and name the same file.
-#[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path) -> bool {
-    matches!(
-        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
-        (Ok(a), Ok(b)) if a == b
-    )
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (Ok(db), Ok(directory)) = (std::fs::canonicalize(db), std::fs::canonicalize(directory))
+    else {
+        return false;
+    };
+    let path = directory.join(name);
+    crate::history::snapshot::SIDECAR_SUFFIXES
+        .iter()
+        .any(|suffix| {
+            let mut sidecar = db.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            path == Path::new(&sidecar)
+        })
 }
 
 /// The source the run is recorded as from: the one `--source` names,
