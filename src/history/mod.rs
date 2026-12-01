@@ -841,6 +841,11 @@ impl Remote {
                         if !report.excluded_groups().is_empty() {
                             return Err(error("pending run partly overlaps a published report group"));
                         }
+                        if report.metadata_replays() + report.nonexact_replays() != 0 {
+                            eprintln!(
+                                "greenshift: ⚠ pending history {reference} replays reports history already holds; history keeps its own run and grouping for them"
+                            );
+                        }
                         fs::rename(&merged, candidate).map_err(error)
                     }
                     _ => Err(error("pending snapshot does not hold exactly one run")),

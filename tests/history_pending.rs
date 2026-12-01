@@ -1150,3 +1150,52 @@ fn a_write_ahead_log_pending_snapshot_does_not_block_later_ones() {
         sorted([history_ids(&main), vec![good]].concat())
     );
 }
+
+/// A pending run whose reports history already holds folds in as a replay:
+/// history keeps its own run, so the publish says so rather than dropping
+/// the pending run and its ref without a word.
+#[test]
+fn a_pending_run_replaying_reports_already_in_history_is_warned_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let report = dir.path().join("a.xml");
+    std::fs::write(
+        &report,
+        r#"<testsuite name="gears"><testcase name="a" time="0.025"/></testsuite>"#,
+    )
+    .unwrap();
+    let ingest = |db: &Path, source: &str| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", source, "--branch", "feature",
+            ])
+            .arg(&report)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, "baseline");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let delta = dir.path().join("replay.sqlite");
+    ingest(&delta, "replay");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(format!(
+            "⚠ pending history refs/greenshift/pending/{id} replays reports history already holds"
+        )));
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main)].concat())
+    );
+}
