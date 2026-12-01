@@ -348,7 +348,7 @@ pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) -> StaleDeltaClea
         return StaleDeltaCleared(());
     };
     if options.history_artifact_mode != HistoryArtifactMode::Delta
-        || same_file(path, &options.select.db)
+        || names_store_file(path, &options.select.db)
     {
         return StaleDeltaCleared(());
     }
@@ -378,7 +378,7 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<S
     use crate::history::snapshot;
     let db = &options.select.db;
     let mode = options.history_artifact_mode;
-    if mode == HistoryArtifactMode::Delta && same_file(path, db) {
+    if mode == HistoryArtifactMode::Delta && names_store_file(path, db) {
         eprintln!(
             "greenshift: ⚠ the history artifact {} is the history store, so no delta history artifact",
             Tainted::from(path)
@@ -398,6 +398,21 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<S
     if let Err(err) = exported {
         eprintln!("greenshift: ⚠ could not export history artifact: {err}");
     }
+}
+
+/// Whether `path` names the history store at `db` itself, or one of the
+/// SQLite files that holds part of its live state (`-wal`, `-shm`, a
+/// rollback `-journal`): a delta must clear or write over none of them,
+/// not only `db`'s own main file.
+fn names_store_file(path: &Path, db: &Path) -> bool {
+    if same_file(path, db) {
+        return true;
+    }
+    ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+        let mut sidecar = db.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        same_file(path, Path::new(&sidecar))
+    })
 }
 
 /// Whether `a` and `b` both exist and name the same file: on Unix the same

@@ -178,3 +178,71 @@ fn run_takes_options_and_arguments_after_a_separator() {
     );
     assert_eq!(options(&["--tag", "v1.2.0"]).tag.as_deref(), Some("v1.2.0"));
 }
+
+/// `names_store_file` must catch the store's own SQLite sidecars, not just
+/// its main file, and must not false-positive on an unrelated path.
+#[test]
+fn names_store_file_covers_the_stores_sqlite_sidecars_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    std::fs::write(&db, "the store's own main file").unwrap();
+    assert!(names_store_file(&db, &db));
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = db.clone().into_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        std::fs::write(&sidecar, "a live SQLite file").unwrap();
+        assert!(names_store_file(&sidecar, &db), "{suffix}");
+    }
+    let unrelated = dir.path().join("delta.sqlite");
+    std::fs::write(&unrelated, "an unrelated file").unwrap();
+    assert!(!names_store_file(&unrelated, &db));
+}
+
+/// A delta artifact pointed at one of the store's own SQLite sidecars (not
+/// just its main file) is neither cleared nor written over: deleting a hot
+/// `-journal` before the store ever opens would leave it unrecoverable, and
+/// the sidecars are as much "the history store itself" as the main file.
+#[test]
+fn a_delta_artifact_at_a_store_sidecar_path_is_neither_cleared_nor_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let file = dir.path().join("execution.xml");
+    std::fs::write(
+        &file,
+        r#"<testsuite name="gears"><testcase name="holds"/></testsuite>"#,
+    )
+    .unwrap();
+    let opts = options(&["--db", db.to_str().unwrap(), "--branch", "fixture"]);
+    record(&opts, "nextest", std::slice::from_ref(&file));
+    let history_id: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row("SELECT history_id FROM runs", [], |r| r.get(0))
+        .unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = db.clone().into_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        std::fs::write(&sidecar, "a live SQLite file").unwrap();
+        let opts = options(&[
+            "--db",
+            db.to_str().unwrap(),
+            "--history-artifact",
+            sidecar.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ]);
+        let _cleared = clear_stale_delta_artifact(&opts);
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"a live SQLite file",
+            "clearing must not touch {suffix}"
+        );
+        export_history_artifact(&opts, &sidecar, Some(history_id.clone()));
+        assert_eq!(
+            std::fs::read(&sidecar).unwrap(),
+            b"a live SQLite file",
+            "exporting must not write over {suffix}"
+        );
+    }
+}
