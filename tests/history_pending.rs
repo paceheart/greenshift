@@ -719,7 +719,9 @@ fn a_pending_run_already_in_history_is_deleted_without_a_second_copy() {
     pending(&repo, &delta, "push", "refs/heads/feature").success();
     let main = dir.path().join("main.sqlite");
     history_fixtures::record_on(&main, "main", "main");
-    publish(&repo, &main).success();
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains("replays reports").not());
     assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
     assert_eq!(
         runs_at(&repo, "refs/greenshift/history", dir.path()),
@@ -1195,6 +1197,7 @@ fn a_pending_run_replaying_reports_already_in_history_is_warned_of() {
         .stderr(predicates::str::contains(format!(
             "⚠ pending history refs/greenshift/pending/{id} replays reports history already holds"
         )));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
     assert_eq!(
         runs_at(&repo, "refs/greenshift/history", dir.path()),
         sorted([history_ids(&baseline), history_ids(&main)].concat())
