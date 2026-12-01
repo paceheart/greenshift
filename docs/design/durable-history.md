@@ -113,8 +113,10 @@ from the durable ref. Audit the destination audience before publishing. Ingest
 relative JUnit paths when absolute paths should not be shared. The snapshot does
 not redact paths or silently change durable run identities.
 Pending saves (`publish --pending`) extend that audience to runs of every
-pushed branch, unmerged ones included: their branch names, commits, test
-names, paths, timestamps and durations. Nothing yet removes a pending ref,
+pushed branch, unmerged ones included: everything a snapshot holds for those
+runs, among it their branch names, commits, source labels, test names and
+outcomes (which tests fail on an unmerged branch), paths, timestamps and
+durations. Nothing yet removes a pending ref,
 even once its branch is deleted. To remove one by hand, list them with
 `git ls-remote "$REMOTE" 'refs/greenshift/pending/*'` and delete one with
 `git push "$REMOTE" --delete "refs/greenshift/pending/$HISTORY_ID"`, with
