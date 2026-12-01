@@ -118,7 +118,17 @@ pub struct PendingOutcome {
 }
 
 impl PendingOutcome {
-    pub(super) fn new(reference: String, oid: String, created: bool) -> Self {
+    /// This publish created `reference`, at `oid`.
+    pub(super) fn saved(reference: String, oid: String) -> Self {
+        Self::new(reference, oid, true)
+    }
+
+    /// `reference` already held this run, at `oid`; nothing changed.
+    pub(super) fn already_saved(reference: String, oid: String) -> Self {
+        Self::new(reference, oid, false)
+    }
+
+    fn new(reference: String, oid: String, created: bool) -> Self {
         Self {
             reference: reference.into_boxed_str(),
             oid: oid.into_boxed_str(),

@@ -541,7 +541,8 @@ impl Remote {
         self.ref_oid(HISTORY_REF)
     }
 
-    /// The commit at exactly `wanted` on the remote, if it is there.
+    /// The object at exactly `wanted` on the remote, of whatever type, if
+    /// the ref is there.
     fn ref_oid(&self, wanted: &str) -> Result<Option<String>, HistoryError> {
         let bytes = self.git(["ls-remote", "--refs", &self.url, wanted], None)?;
         let text = std::str::from_utf8(&bytes).map_err(error)?;
@@ -805,10 +806,14 @@ impl Remote {
             // run is that very commit, which Git reports as up to date
             // (`=`) instead of rejecting the lease: already saved, not created.
             Ok(output) => {
-                let created = !output
+                let up_to_date = output
                     .split(|&byte| byte == b'\n')
                     .any(|line| line.starts_with(b"=\t"));
-                Ok(PendingOutcome::new(reference, oid, created))
+                Ok(if up_to_date {
+                    PendingOutcome::already_saved(reference, oid)
+                } else {
+                    PendingOutcome::saved(reference, oid)
+                })
             }
             Err(
                 err @ HistoryError::Git {
@@ -822,15 +827,14 @@ impl Remote {
                 // Only a commit of this very tree is this run saved; any
                 // other object, a bare tree or blob included, is not.
                 self.fetch(&existing)?;
-                let kind = self.git(["cat-file", "-t", &existing], None)?;
-                let held = match kind.trim_ascii() {
-                    b"commit" => {
-                        Some(self.git(["rev-parse", &format!("{existing}^{{tree}}")], None)?)
-                    }
-                    _ => None,
-                };
-                if held.is_some_and(|held| held.trim_ascii() == tree.as_bytes()) {
-                    Ok(PendingOutcome::new(reference, existing, false))
+                let same_run = self.git(["cat-file", "-t", &existing], None)?.trim_ascii()
+                    == b"commit"
+                    && self
+                        .git(["rev-parse", &format!("{existing}^{{tree}}")], None)?
+                        .trim_ascii()
+                        == tree.as_bytes();
+                if same_run {
+                    Ok(PendingOutcome::already_saved(reference, existing))
                 } else {
                     Err(HistoryError::Conflict {
                         reference: reference.into_boxed_str(),
