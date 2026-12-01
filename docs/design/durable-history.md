@@ -28,12 +28,16 @@ and the rest of its metadata (`branch` and `tag` included), in the same
 validated snapshot format publish reads, so what this document says of
 published snapshots and their audience holds for it too. Merging a delta
 into a history that lacks its run adds that run; merging it again adds nothing,
-as the run keeps its history id. Once the command line is parsed, and before
-anything else runs, a file an earlier export left at the path is removed, so
-however the run ends the path holds this invocation's run or nothing; a file
-that cannot be removed is named in a warning instead. A command line greenshift
-cannot parse stops it before that, leaving the path as it was. A delta is never
-written over, nor removes, the history store itself.
+as the run keeps its history id. Delta mode refuses an occupied artifact path:
+if anything is already there (a file, a directory, a symlink, even a dangling
+one), `run` stops with a usage error, exit status 2, before it restores,
+lists or runs anything, and leaves what is there as it was. Greenshift never
+deletes or replaces it, so a fresh CI workspace runs and a reused one fails
+loudly instead of losing a file. The delta is written only to a path that is
+still free when it is written, so never over the history store, even one the
+run itself created at that path, and never at the path of one of the store's
+SQLite sidecars (`-journal`, `-wal`, `-shm`), which would later be read as part
+of its live state; either is a warning, and the run's exit status stands.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
 with an existing local store, preserving its destination runs and admitting

@@ -324,7 +324,8 @@ pub struct RunOptions {
     pub history_artifact: Option<PathBuf>,
 
     /// What the history artifact holds: `full`, the whole history store,
-    /// or `delta`, only the run this invocation recorded.
+    /// or `delta`, only the run this invocation recorded. Delta mode refuses
+    /// an occupied artifact path: remove it or choose another path.
     #[arg(long, value_enum, value_name = "MODE", default_value_t = HistoryArtifactMode::Full,
           requires = "history_artifact")]
     pub history_artifact_mode: HistoryArtifactMode,
@@ -518,7 +519,8 @@ pub enum HistoryArtifactMode {
     /// The whole history store: the restored history plus the run recorded.
     Full,
     /// Only the run this invocation recorded, with its results, tests,
-    /// report memberships and branch or tag.
+    /// report memberships and branch or tag. Refuses an occupied artifact
+    /// path rather than replace what is there.
     Delta,
 }
 
