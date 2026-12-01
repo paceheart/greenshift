@@ -15,6 +15,7 @@ greenshift history cache-key --remote URL
 greenshift history restore --remote URL [--db PATH] [--cache-dir DIRECTORY]
 greenshift history publish --remote URL [--db PATH] [--cache-dir DIRECTORY]
                            [--default-branch NAME]
+greenshift history publish --pending --remote URL [--db PATH]
 greenshift run nextest --history-remote URL --history-artifact PATH
                       [--history-artifact-mode full|delta]
                       [--history-cache-dir DIRECTORY] [other run options]
@@ -38,6 +39,21 @@ still free when it is written, so never over the history store, even one the
 run itself created at that path, and never at the path of one of the store's
 SQLite sidecars (`-journal`, `-wal`, `-shm`), which would later be read as part
 of its live state; either is a warning, and the run's exit status stands.
+
+`publish --pending` saves a delta artifact as pending history instead of
+publishing it: the artifact must hold exactly one run (anything else is a
+usage error, exit status 2), and it goes, as its own parentless snapshot
+commit, to `refs/greenshift/pending/<history id>`, named by that run's
+history id. Canonical history is neither read nor changed, and `--cache-dir`
+is ignored with a warning. The ref is create-only: the push expects it
+absent, so it never replaces anything. Saving the same run again finds the
+same snapshot there, prints its commit and changes nothing; a ref that holds
+anything else is an error, exit status 1, and is left as it was. In GitHub
+Actions (or a forge that sets its variables), only a push to a branch may
+save, whichever branch it is; `pull_request` (fork or not) and
+`pull_request_target` runs are refused, as are tag pushes and other events,
+with exit status 2. Plain publish stays default-branch-only. Nothing yet
+folds pending runs into canonical history.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
 with an existing local store, preserving its destination runs and admitting
@@ -108,7 +124,7 @@ with the release and SHA-256 given on its command line and a stricter install
 step (the download is moved into place only once `sha256sum --check --strict`
 passes), and a Forgejo variant that states the capability gate below instead
 of claiming isolation.
-Per-branch saves/fold-in, multi-invocation keys and cache-only mode are
+Folding per-branch saves in, multi-invocation keys and cache-only mode are
 separate work.
 
 Reusable workflows cannot elevate their caller's permissions. A caller must

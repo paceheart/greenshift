@@ -829,6 +829,9 @@ canonical and local history rather than discarding unpublished local runs.
 `run --history-artifact PATH` writes the whole store for the publisher;
 with `--history-artifact-mode delta` it writes only the run just recorded, and
 refuses an occupied artifact path rather than replace what is there.
+`history publish --pending` saves such a one-run delta from a branch push
+to its own create-only ref, `refs/greenshift/pending/<run id>`, rather than
+canonical history; pull requests are refused.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone
