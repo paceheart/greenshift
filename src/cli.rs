@@ -939,7 +939,9 @@ pub fn ingest(args: &IngestArgs) -> anyhow::Result<()> {
 }
 
 /// A real execution is a new observation even when its reports are identical.
-/// Returns the recorded run's row id in the store.
+/// Returns the recorded run's row id in the store. Unkeyed recording never
+/// deduplicates against an existing run, so `record_reports` cannot return
+/// `None` here; the error exists only to keep this total if that changes.
 pub(crate) fn record_execution(args: &IngestArgs) -> anyhow::Result<i64> {
     record_reports(args, false)?
         .ok_or_else(|| anyhow::anyhow!("an execution was not recorded as a new run"))
@@ -1219,6 +1221,13 @@ fn run_lein_with_control(
     args: &LeinRunArgs,
     control: &TransportControl,
 ) -> anyhow::Result<ExitCode> {
+    // Neither `Selector::for_project` nor `Lein::new` below can fail today,
+    // so `run_with_control`'s own call already clears a stale delta artifact
+    // before anything in this run can go wrong. Clearing here too keeps that
+    // true by construction rather than by that fact, matching the nextest
+    // path, so project-selection setup gaining a usage error later does not
+    // quietly reopen the gap `run_nextest_with_control` guards against above.
+    run::clear_stale_delta_artifact(&args.options);
     let (selector, note) = run::lein::Selector::for_project(std::path::Path::new("project.clj"));
     if let Some(note) = note {
         eprintln!("greenshift: {note}");

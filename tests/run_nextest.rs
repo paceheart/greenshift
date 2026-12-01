@@ -418,6 +418,65 @@ fn delta_history_artifact_is_never_written_over_the_store() {
 }
 
 #[test]
+fn delta_history_artifact_that_cannot_be_removed_warns_but_the_run_still_succeeds() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let mut sidecar = artifact.clone().into_os_string();
+    sidecar.push("-wal");
+    std::fs::write(std::path::Path::new(&sidecar), "").unwrap();
+    let out = p.run(
+        &[
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains("could not remove the earlier history artifact"),
+        "{err}"
+    );
+    assert_eq!(p.runs().len(), 1, "{err}");
+    assert_eq!(
+        std::fs::read(&artifact).unwrap(),
+        b"an earlier run's artifact",
+        "a file discard could not remove must be left exactly as it was"
+    );
+}
+
+#[test]
+fn successive_delta_history_artifacts_each_hold_only_their_own_run() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("delta.sqlite");
+    let args = [
+        "--history-artifact",
+        artifact.to_str().unwrap(),
+        "--history-artifact-mode",
+        "delta",
+    ];
+    assert!(p.run(&args, &[]).status.success());
+    let first: String = Connection::open(&artifact)
+        .unwrap()
+        .query_row("SELECT history_id FROM runs", [], |r| r.get(0))
+        .unwrap();
+    assert!(p.run(&args, &[]).status.success());
+    let conn = Connection::open(&artifact).unwrap();
+    let count: i64 = conn
+        .query_row("SELECT count(*) FROM runs", [], |r| r.get(0))
+        .unwrap();
+    let second: String = conn
+        .query_row("SELECT history_id FROM runs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1, "a later delta must not accumulate an earlier run");
+    assert_ne!(first, second);
+    assert_eq!(p.runs().len(), 2);
+}
+
+#[test]
 fn durable_ref_restored_before_plan_in_real_run() {
     let p = Project::new();
     assert!(p.run(&[], &[]).status.success());
