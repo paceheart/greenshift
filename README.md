@@ -839,10 +839,13 @@ with access to the destination repository can read that metadata. Use relative
 JUnit paths at `greenshift ingest` when absolute paths should not be published;
 `run nextest` records the absolute paths of its own JUnit files, in a
 fresh directory under `$TMPDIR` (or `/tmp`), so they carry a user name only
-if `$TMPDIR` does.
+if `$TMPDIR` does. With `--pending`, this reaches the history remote from every
+branch push, not just the default branch, and nothing yet removes a pending ref
+when its branch is deleted.
 
 Ordinary history storage errors warn without failing tests; malformed history arguments
-or publish-policy refusals exit 2. A second CAS rejection does not automatically
+or publish-policy refusals exit 2, and a pending ref that already holds something
+other than the run being saved exits 1. A second CAS rejection does not automatically
 recover that run's new results; durable delivery remains separate work. Ctrl-C
 during history transport terminates its Git helpers and returns 130.
 

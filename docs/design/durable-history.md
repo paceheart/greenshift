@@ -104,6 +104,10 @@ host-specific information; anyone with repository access can read that metadata
 from the durable ref. Audit the destination audience before publishing. Ingest
 relative JUnit paths when absolute paths should not be shared. The snapshot does
 not redact paths or silently change durable run identities.
+Pending saves (`publish --pending`) extend that audience to runs of every
+pushed branch, unmerged ones included: their branch names, commits, test
+names and paths. Nothing yet removes a pending ref, even once its branch is
+deleted.
 
 ## Stock cache contract
 
