@@ -1304,3 +1304,53 @@ fn a_publish_folding_nothing_needs_no_atomic_push() {
         history_ids(&main)
     );
 }
+
+/// A pending run replaying part of a report group history holds warns even
+/// when every label matches history's.
+#[test]
+fn a_pending_run_replaying_part_of_a_report_group_is_warned_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let a = dir.path().join("a.xml");
+    let b = dir.path().join("b.xml");
+    std::fs::write(
+        &a,
+        r#"<testsuite name="g"><testcase name="a"/></testsuite>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        r#"<testsuite name="g"><testcase name="b"/></testsuite>"#,
+    )
+    .unwrap();
+    let ingest = |db: &Path, reports: &[&Path]| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", "ci", "--branch", "feature",
+            ])
+            .args(reports)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, &[&a, &b]);
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let delta = dir.path().join("replay.sqlite");
+    ingest(&delta, &[&a]);
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(
+            "replays reports history already holds",
+        ));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+}
