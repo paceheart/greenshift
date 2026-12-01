@@ -704,6 +704,25 @@ impl Remote {
         artifact: &Path,
         cache: Option<&Path>,
     ) -> Result<PublishOutcome, HistoryError> {
+        self.publish_folding(artifact, cache, None)
+    }
+
+    /// [`Self::publish`], also folding in the runs saved as pending history
+    /// when the repository's `default_branch` is given. Each pending ref is
+    /// fetched and validated; it folds in only if it holds exactly the one
+    /// run its name says, and that run does not claim `default_branch`: a
+    /// pending run's branch is the pusher's unverified claim, and only the
+    /// default branch's own publish adds its runs. The same atomic push that
+    /// compare-and-swaps the history ref deletes exactly the pending refs
+    /// folded in, each still where it was read, so a lost compare-and-swap
+    /// deletes none. Any other pending ref is skipped with a warning and
+    /// left in place.
+    pub fn publish_folding(
+        &self,
+        artifact: &Path,
+        cache: Option<&Path>,
+        default_branch: Option<&str>,
+    ) -> Result<PublishOutcome, HistoryError> {
         snapshot::validate(artifact).map_err(error)?;
         let current = self.scratch.path().join("current.sqlite");
         let candidate = self.scratch.path().join("candidate.sqlite");
@@ -717,14 +736,27 @@ impl Remote {
                 snapshot::snapshot(artifact, &candidate).map_err(error)?;
                 MergeReport::default()
             };
+            let folded = match default_branch {
+                Some(branch) => self.fold_pending(&candidate, branch)?,
+                None => Vec::new(),
+            };
             let compressed = compress(&candidate)?;
             let SnapshotCommit { commit: oid, .. } = self.commit_snapshot(&compressed)?;
-            let lease = format!(
+            let mut push = vec!["push".to_owned(), "--porcelain".to_owned()];
+            if !folded.is_empty() {
+                push.push("--atomic".to_owned());
+            }
+            push.push(format!(
                 "--force-with-lease={HISTORY_REF}:{}",
                 old.as_deref().unwrap_or("")
-            );
-            let refspec = format!("{oid}:{HISTORY_REF}");
-            match self.git(["push", "--porcelain", &lease, &self.url, &refspec], None) {
+            ));
+            for (reference, pending) in &folded {
+                push.push(format!("--force-with-lease={reference}:{pending}"));
+            }
+            push.push(self.url.clone());
+            push.push(format!("{oid}:{HISTORY_REF}"));
+            push.extend(folded.iter().map(|(reference, _)| format!(":{reference}")));
+            match self.git(&push, None) {
                 Ok(_) => {
                     if let Some(dir) = cache {
                         let cached = (|| -> Result<(), HistoryError> {
@@ -759,6 +791,66 @@ impl Remote {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Merge into `candidate` each pending run that may fold in under
+    /// `default_branch`, warning of and skipping every other pending ref.
+    /// Returns the refs folded in, each with the object it was read at.
+    fn fold_pending(
+        &self,
+        candidate: &Path,
+        default_branch: &str,
+    ) -> Result<Vec<(String, String)>, HistoryError> {
+        let listed = self.git(
+            [
+                "ls-remote",
+                "--refs",
+                &self.url,
+                &format!("{PENDING_REF_PREFIX}*"),
+            ],
+            None,
+        )?;
+        let pending = self.scratch.path().join("folding.sqlite");
+        let merged = self.scratch.path().join("folded.sqlite");
+        let mut folded = Vec::new();
+        for line in std::str::from_utf8(&listed).map_err(error)?.lines() {
+            let Some((oid, reference)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some(name) = reference.strip_prefix(PENDING_REF_PREFIX) else {
+                continue;
+            };
+            let fold = || -> Result<(), HistoryError> {
+                if !valid_oid(oid) {
+                    return Err(error("invalid pending history identity"));
+                }
+                self.read(oid, &pending)?;
+                match snapshot::run_branches(&pending).map_err(error)?.as_slice() {
+                    [(id, _)] if id != name => {
+                        Err(error("pending ref holds a run other than the one it names"))
+                    }
+                    [(_, Some(branch))] if branch == default_branch => Err(error(
+                        "pending run claims the default branch, whose runs only its own publish adds",
+                    )),
+                    [_] => {
+                        let report = snapshot::merge(candidate, &pending, &merged).map_err(error)?;
+                        if !report.excluded_groups().is_empty() {
+                            return Err(error("pending run partly overlaps a published report group"));
+                        }
+                        fs::rename(&merged, candidate).map_err(error)
+                    }
+                    _ => Err(error("pending snapshot does not hold exactly one run")),
+                }
+            };
+            match fold() {
+                Ok(()) => folded.push((reference.to_owned(), oid.to_owned())),
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(err) => eprintln!(
+                    "greenshift: ⚠ pending history {reference} was skipped and left in place: {err}"
+                ),
+            }
+        }
+        Ok(folded)
     }
 
     /// Write `compressed` as a parentless commit holding only [`BLOB`].

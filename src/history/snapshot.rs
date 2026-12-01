@@ -437,6 +437,23 @@ pub fn history_ids(path: &Path) -> Result<Vec<String>, SnapshotError> {
         .collect())
 }
 
+/// The history id and branch of each run a valid snapshot holds, in row
+/// order, validated as by [`history_ids`].
+pub fn run_branches(path: &Path) -> Result<Vec<(String, Option<String>)>, SnapshotError> {
+    let data = load(path)?;
+    Ok(data
+        .runs
+        .iter()
+        .map(|run| {
+            let metadata = run.metadata();
+            (
+                metadata.history_id().as_str().to_owned(),
+                metadata.branch().map(|branch| branch.as_str().to_owned()),
+            )
+        })
+        .collect())
+}
+
 /// Whether [`write()`] may replace a file already at its output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Destination {

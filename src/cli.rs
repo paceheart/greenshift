@@ -914,8 +914,14 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                 }
             }
             HistoryCommand::Publish(options) => {
-                let published =
-                    remote.publish(&options.data.db, options.data.cache_dir.as_deref())?;
+                let published = remote.publish_folding(
+                    &options.data.db,
+                    options.data.cache_dir.as_deref(),
+                    options
+                        .default_branch
+                        .as_deref()
+                        .filter(|branch| !branch.is_empty()),
+                )?;
                 println!("{}", published.oid());
                 show_publish_report(published.report());
             }
