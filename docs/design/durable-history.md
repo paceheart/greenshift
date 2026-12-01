@@ -23,8 +23,10 @@ greenshift run nextest --history-remote URL --history-artifact PATH
 `--history-artifact-mode` says what the artifact holds. `full`, the default,
 is the whole local store: the restored history plus the run just recorded.
 `delta` is only the run this invocation recorded, found by its history id, with
-its results, the tests they name, its report memberships and its `branch` and
-`tag`, in the same validated snapshot format publish reads. Merging a delta
+its results, the tests they name, its report memberships, its JUnit file paths
+and the rest of its metadata (`branch` and `tag` included), in the same
+validated snapshot format publish reads, so what this document says of
+published snapshots and their audience holds for it too. Merging a delta
 into a history that lacks its run adds that run; merging it again adds nothing,
 as the run keeps its history id. Once the command line is parsed, and before
 anything else runs, a file an earlier export left at the path is removed, so
