@@ -1264,3 +1264,26 @@ fn a_pending_ref_name_that_is_not_utf8_is_skipped() {
         sorted([history_ids(&main), vec![good]].concat())
     );
 }
+
+/// Listing `refs/greenshift/pending/*` also matches a branch whose name
+/// ends that way; such a branch is neither folded nor deleted.
+#[test]
+fn a_branch_named_like_a_pending_ref_is_not_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let id = save_pending(&repo, dir.path(), "branch", "feature");
+    let pending = format!("refs/greenshift/pending/{id}");
+    let branch = format!("refs/heads/{pending}");
+    let commit = object_at(&repo, &pending);
+    git(&repo, &["update-ref", &branch, &commit]);
+    git(&repo, &["update-ref", "-d", &pending]);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main).success();
+    assert_eq!(object_at(&repo, &branch), commit);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&main)
+    );
+}
