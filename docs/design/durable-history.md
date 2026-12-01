@@ -26,9 +26,9 @@ is the whole local store: the restored history plus the run just recorded.
 its results, the tests they name, its report memberships and its `branch` and
 `tag`, in the same validated snapshot format publish reads. Merging a delta
 into a history that lacks its run adds that run; merging it again adds nothing,
-as the run keeps its history id. When no run was recorded, or the delta could
-not be written, a file an earlier export left at the path is removed, so the
-path holds this invocation's run or nothing. A delta is never written over the
+as the run keeps its history id. Before anything else runs, a file an earlier
+export left at the path is removed, so however the run ends the path holds this
+invocation's run or nothing. A delta is never written over, nor removes, the
 history store itself.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
