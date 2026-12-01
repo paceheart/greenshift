@@ -179,36 +179,18 @@ fn a_different_object_at_the_pending_ref_is_refused_and_left_alone() {
 }
 
 #[test]
-fn pull_requests_and_fork_pull_requests_are_refused() {
+fn pull_requests_are_refused() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("remote.git");
     repository(&repo);
     let delta = dir.path().join("delta.sqlite");
     record(&delta, "branch");
-    for (event, git_ref, head_repository) in [
-        ("pull_request", "refs/pull/1/merge", None),
-        ("pull_request", "refs/pull/2/merge", Some("someone/fork")),
-        (
-            "pull_request_target",
-            "refs/heads/main",
-            Some("someone/fork"),
-        ),
+    // Refused by event alone, so a fork's pull request is refused too.
+    for (event, git_ref) in [
+        ("pull_request", "refs/pull/1/merge"),
+        ("pull_request_target", "refs/heads/main"),
     ] {
-        let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
-        command
-            .env("GITHUB_ACTIONS", "true")
-            .env("GITHUB_EVENT_NAME", event)
-            .env("GITHUB_REF", git_ref)
-            .args(["history", "publish", "--pending", "--remote"])
-            .arg(&repo)
-            .arg("--db")
-            .arg(&delta);
-        if let Some(fork) = head_repository {
-            command.env("GITHUB_HEAD_REF", "feature");
-            command.env("GITHUB_HEAD_REPOSITORY", fork);
-        }
-        command
-            .assert()
+        pending(&repo, &delta, event, git_ref)
             .code(2)
             .stderr(predicates::str::contains("refused"));
     }
@@ -258,17 +240,42 @@ fn plain_publish_from_a_non_default_branch_is_still_refused() {
 }
 
 #[test]
-fn an_artifact_holding_more_than_one_run_is_refused() {
+fn an_artifact_not_holding_exactly_one_run_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("remote.git");
     repository(&repo);
     let full = dir.path().join("full.sqlite");
     record(&full, "first");
     record(&full, "second");
-    pending(&repo, &full, "push", "refs/heads/feature")
-        .code(2)
-        .stderr(predicates::str::contains("exactly one run"));
+    let empty = dir.path().join("empty.sqlite");
+    Store::open(&empty).unwrap();
+    for artifact in [&full, &empty] {
+        pending(&repo, artifact, "push", "refs/heads/feature")
+            .code(2)
+            .stderr(predicates::str::contains("exactly one run"));
+    }
     assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn outside_ci_a_pending_save_is_not_policed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("GITHUB_REF")
+        .args(["history", "publish", "--pending", "--remote"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&delta)
+        .assert()
+        .success();
+    assert_eq!(greenshift_refs(&repo).len(), 1);
 }
 
 #[test]
