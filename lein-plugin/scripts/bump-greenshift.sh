@@ -69,10 +69,19 @@ grep -q "^  \"$version\")$" "$tmp" || { echo "error: could not set default-versi
 mv "$tmp" "$pins"
 trap - EXIT
 
-sed -i -E "s|^\(defproject org.clojars.paceheart/lein-greenshift \"[^\"]*\"|(defproject org.clojars.paceheart/lein-greenshift \"$version\"|" \
-    "$dir/project.clj"
-sed -i -E "s|lein-greenshift \"[0-9]+\.[0-9]+\.[0-9]+\"|lein-greenshift \"$version\"|g; s|:version \"[0-9]+\.[0-9]+\.[0-9]+\"|:version \"$version\"|g" \
-    "$dir/README.md"
-sed -i -E "s|lein-greenshift \"[0-9]+\.[0-9]+\.[0-9]+\"|lein-greenshift \"$version\"|g" "$dir/../README.md"
+# Not sed -i, which BSD sed (macOS) reads differently.
+edit() {
+    local file="$1" script="$2" out
+    out="$(mktemp "$file.XXXXXX")"
+    sed -E "$script" "$file" > "$out"
+    cat "$out" > "$file"
+    rm -f "$out"
+}
+
+edit "$dir/project.clj" \
+    "s|^\(defproject org.clojars.paceheart/lein-greenshift \"[^\"]*\"|(defproject org.clojars.paceheart/lein-greenshift \"$version\"|"
+edit "$dir/README.md" \
+    "s|lein-greenshift \"[0-9]+\.[0-9]+\.[0-9]+\"|lein-greenshift \"$version\"|g; s|:version \"[0-9]+\.[0-9]+\.[0-9]+\"|:version \"$version\"|g"
+edit "$dir/../README.md" "s|lein-greenshift \"[0-9]+\.[0-9]+\.[0-9]+\"|lein-greenshift \"$version\"|g"
 
 echo "pinned greenshift $version; review with: git diff -- $dir"
