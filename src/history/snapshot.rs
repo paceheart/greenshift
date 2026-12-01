@@ -237,6 +237,18 @@ fn load(path: &Path) -> Result<Data, SnapshotError> {
 }
 
 fn load_connection(conn: &Connection, version: i64) -> Result<Data, SnapshotError> {
+    let (tests, runs) = load_runs(conn, version)?;
+    Ok(Data {
+        tests,
+        runs: freeze_runs(runs.into_values()),
+    })
+}
+
+/// Every run keyed by its row id in this database, which names it only here.
+fn load_runs(
+    conn: &Connection,
+    version: i64,
+) -> Result<(TestDictionary, BTreeMap<i64, RunBuilder>), SnapshotError> {
     // Normalize repeated test keys rather than expanding their text per result.
     // There is intentionally no arbitrary history size/allocation limit. Inputs
     // remain capable of exhausting memory, disk or CPU; see the design notes.
@@ -398,10 +410,7 @@ fn load_connection(conn: &Connection, version: i64) -> Result<Data, SnapshotErro
         run.results
             .sort_by(|a, b| tests.get(a.test()).cmp(&tests.get(b.test())));
     }
-    Ok(Data {
-        tests,
-        runs: freeze_runs(runs.into_values()),
-    })
+    Ok((tests, runs))
 }
 
 /// Reject any snapshot that is not canonical greenshift data.
@@ -477,6 +486,46 @@ fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
 /// Existing output is replaced atomically only after complete validation.
 pub fn snapshot(db: &Path, output: &Path) -> Result<(), SnapshotError> {
     write(&load(db)?, output)
+}
+
+/// Export only the run with row id `run_id` in `db`: its metadata (branch and
+/// tag included), files, results, report memberships, and just the tests its
+/// results name. Merging the export adds that one run; merging it again adds
+/// nothing, since the run keeps its history id.
+pub fn snapshot_run(db: &Path, run_id: i64, output: &Path) -> Result<(), SnapshotError> {
+    let (conn, version) = open_checked(db)?;
+    let (tests, mut runs) = load_runs(&conn, version)?;
+    drop(conn);
+    let mut run = runs
+        .remove(&run_id)
+        .ok_or_else(|| invalid("no run with that id to export"))?;
+    drop(runs);
+    let mut keys = BTreeSet::new();
+    for result in &run.results {
+        keys.insert(
+            tests
+                .get(result.test())
+                .ok_or_else(|| invalid("result test missing from snapshot"))?,
+        );
+    }
+    let mut builder = DictionaryBuilder::default();
+    for key in keys {
+        builder.insert(key.clone());
+    }
+    for result in &mut run.results {
+        let key = tests
+            .get(result.test())
+            .ok_or_else(|| invalid("result test missing from snapshot"))?;
+        let test = builder
+            .id_for(key)
+            .ok_or_else(|| invalid("test missing from run dictionary"))?;
+        *result = ResultRow::new(test, result.outcome(), result.duration());
+    }
+    let data = Data {
+        tests: builder.freeze(),
+        runs: freeze_runs(std::iter::once(run)),
+    };
+    write(&data, output)
 }
 
 fn remap_runs(
@@ -1064,6 +1113,80 @@ mod import_tests {
                 ))
             ));
         }
+    }
+
+    fn count(path: &Path, sql: &str) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_snapshot_run_exports_only_that_run_with_its_tests_and_memberships() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        record(&db, &[B]);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE runs SET branch='feat' WHERE id=2", [])
+            .unwrap();
+        let id: String = conn
+            .query_row("SELECT history_id FROM runs WHERE id=2", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        snapshot_run(&db, 2, &delta).unwrap();
+        validate(&delta).unwrap();
+        assert_eq!(identities(&delta), vec![id]);
+        let conn = Connection::open(&delta).unwrap();
+        let (branch, tag): (Option<String>, Option<String>) = conn
+            .query_row("SELECT branch,tag FROM runs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((branch.as_deref(), tag), (Some("feat"), None));
+        assert_eq!(
+            dictionary_rows(&delta),
+            vec![("gears".to_owned(), "holds".to_owned())]
+        );
+        assert_eq!(count(&delta, "SELECT count(*) FROM results"), 1);
+        assert_eq!(count(&delta, "SELECT count(*) FROM report_memberships"), 1);
+    }
+
+    #[test]
+    fn test_snapshot_run_merges_into_history_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let canonical = dir.path().join("canonical");
+        let delta = dir.path().join("delta");
+        let once = dir.path().join("once");
+        let twice = dir.path().join("twice");
+        record(&db, &[A]);
+        snapshot(&db, &canonical).unwrap();
+        record(&db, &[B]);
+        snapshot_run(&db, 2, &delta).unwrap();
+        merge(&canonical, &delta, &once).unwrap();
+        assert_eq!(identities(&once), identities(&db));
+        assert_eq!(count(&once, "SELECT count(*) FROM results"), 2);
+        assert_eq!(count(&once, "SELECT count(*) FROM report_memberships"), 2);
+        merge(&once, &delta, &twice).unwrap();
+        assert_eq!(identities(&twice), identities(&db));
+        assert_eq!(count(&twice, "SELECT count(*) FROM results"), 2);
+        assert_eq!(count(&twice, "SELECT count(*) FROM report_memberships"), 2);
+    }
+
+    #[test]
+    fn test_snapshot_run_unknown_run_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        assert!(matches!(
+            snapshot_run(&db, 2, &delta),
+            Err(SnapshotError::Invalid("no run with that id to export"))
+        ));
+        assert!(!delta.exists());
     }
 }
 
