@@ -98,11 +98,7 @@ pub(crate) fn run_with_control(
     options: &RunOptions,
     control: &cli::TransportControl,
 ) -> anyhow::Result<ExitCode> {
-    if let Some(path) = &options.history_artifact {
-        if options.history_artifact_mode == HistoryArtifactMode::Delta {
-            discard_earlier_delta(options, path);
-        }
-    }
+    clear_stale_delta_artifact(options);
     let mut history_unavailable = false;
     if let Some(url) = &options.history_remote {
         let phase = control.phase();
@@ -337,11 +333,21 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<i64>
     }
 }
 
-/// Remove a file an earlier export left at the delta artifact `path`, before
+/// Remove a file an earlier export left at the delta artifact path, before
 /// anything else runs, so that however this run ends the path holds its run
 /// or nothing, and a stale run cannot be mistaken for this one's. The history
-/// store itself is never removed.
-fn discard_earlier_delta(options: &RunOptions, path: &Path) {
+/// store itself is never removed. A no-op outside delta mode, with no
+/// artifact path, or when called again once the path is already clear, so
+/// callers that run before backend-specific setup (which can itself fail
+/// with a usage error) may call this ahead of [`run_with_control`], which
+/// still calls it too.
+pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) {
+    let Some(path) = options.history_artifact.as_deref() else {
+        return;
+    };
+    if options.history_artifact_mode != HistoryArtifactMode::Delta {
+        return;
+    }
     if same_file(path, &options.select.db) {
         return;
     }
@@ -361,7 +367,7 @@ fn discard_earlier_delta(options: &RunOptions, path: &Path) {
 /// Write the history artifact `--history-artifact-mode` asks for: the whole
 /// store, or only the run `recorded` names. A failure is a warning; the run's
 /// exit status stands. A delta is never written over the history store
-/// itself; [`discard_earlier_delta`] has already cleared its path.
+/// itself; [`clear_stale_delta_artifact`] has already cleared its path.
 fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<i64>) {
     use crate::history::snapshot;
     let db = &options.select.db;

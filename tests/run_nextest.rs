@@ -373,6 +373,32 @@ fn delta_history_artifact_from_a_run_that_stops_early_removes_an_earlier_one() {
 }
 
 #[test]
+fn delta_history_artifact_from_a_backend_setup_failure_removes_an_earlier_one() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let out = p.run(
+        &[
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+            "--",
+            "--profile=",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("profile"), "{err}");
+    assert!(
+        err.contains("removed the earlier history artifact"),
+        "{err}"
+    );
+    assert!(!artifact.exists(), "{err}");
+}
+
+#[test]
 fn delta_history_artifact_is_never_written_over_the_store() {
     let p = Project::new();
     assert!(p.run(&[], &[]).status.success());

@@ -1197,6 +1197,11 @@ fn run_nextest_with_control(
     args: &NextestRunArgs,
     control: &TransportControl,
 ) -> anyhow::Result<ExitCode> {
+    // Building the backend can itself fail with a usage error (a bad
+    // `--profile` among the passed-on arguments), before `run_with_control`
+    // gets a chance to clear a stale delta artifact; clear it here too, so
+    // that failure does not leave an earlier export in place.
+    run::clear_stale_delta_artifact(&args.options);
     let backend = run::nextest::Nextest::new(
         &args.args,
         std::env::var_os("NEXTEST_PROFILE").as_deref(),
