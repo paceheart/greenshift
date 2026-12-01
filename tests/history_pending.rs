@@ -270,3 +270,71 @@ fn an_artifact_holding_more_than_one_run_is_refused() {
         .stderr(predicates::str::contains("exactly one run"));
     assert_eq!(greenshift_refs(&repo), vec![]);
 }
+
+#[test]
+fn a_non_commit_at_the_pending_ref_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let tree = String::from_utf8(git(&repo, &["rev-parse", &format!("{reference}^{{tree}}")]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let blob = String::from_utf8(git(
+        &repo,
+        &["rev-parse", &format!("{reference}:history.sqlite.gz")],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    // The very snapshot this run would save, but as a bare tree; and its
+    // blob alone. Neither is a saved run.
+    for object in [tree, blob] {
+        git(&repo, &["update-ref", &reference, &object]);
+        let before = greenshift_refs(&repo);
+        pending(&repo, &delta, "push", "refs/heads/feature")
+            .code(1)
+            .stderr(predicates::str::contains("already holds a different"));
+        assert_eq!(greenshift_refs(&repo), before);
+    }
+}
+
+#[test]
+fn the_same_snapshot_committed_differently_is_found_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    // Another commit of the same tree, so it differs from any commit this
+    // publish could build itself, whatever the clock says.
+    let planted = String::from_utf8(git(
+        &repo,
+        &[
+            "commit-tree",
+            &format!("{reference}^{{tree}}"),
+            "-m",
+            "saved earlier",
+        ],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    git(&repo, &["update-ref", &reference, &planted]);
+    let output = pending(&repo, &delta, "push", "refs/heads/feature")
+        .success()
+        .stderr(predicates::str::contains("already holds this run"))
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(String::from_utf8(output).unwrap().trim(), planted);
+    assert_eq!(greenshift_refs(&repo), vec![(reference, planted)]);
+}

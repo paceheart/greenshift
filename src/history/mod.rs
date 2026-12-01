@@ -806,9 +806,17 @@ impl Remote {
                 let Some(existing) = self.ref_oid(&reference)? else {
                     return Err(err);
                 };
+                // Only a commit of this very tree is this run saved; any
+                // other object, a bare tree or blob included, is not.
                 self.fetch(&existing)?;
-                let held = self.git(["rev-parse", &format!("{existing}^{{tree}}")], None)?;
-                if std::str::from_utf8(&held).map_err(error)?.trim() == tree {
+                let kind = self.git(["cat-file", "-t", &existing], None)?;
+                let held = match kind.trim_ascii() {
+                    b"commit" => {
+                        Some(self.git(["rev-parse", &format!("{existing}^{{tree}}")], None)?)
+                    }
+                    _ => None,
+                };
+                if held.is_some_and(|held| held.trim_ascii() == tree.as_bytes()) {
                     Ok(PendingOutcome::new(reference, existing, false))
                 } else {
                     Err(HistoryError::Conflict(
