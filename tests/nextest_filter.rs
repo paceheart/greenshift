@@ -673,9 +673,39 @@ fn no_history_matches_every_test_as_rich() {
     assert!(!Path::new(&db).exists());
 }
 
+/// A store that cannot be used is an error, not a fallback: nothing is
+/// printed, so no filterset runs the tests unselected.
+#[test]
+fn a_file_that_is_not_a_store_is_an_error() {
+    use predicates::prelude::*;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("notes.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE notes (body TEXT);")
+        .unwrap();
+    drop(conn);
+    for class in ["--rich", "--poor"] {
+        greenshift()
+            .arg("nextest-filter")
+            .arg("--db")
+            .arg(&db)
+            .arg("--inventory")
+            .arg(empty_inventory(dir.path()))
+            .args(["--source", "nextest", class])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(
+                predicates::str::starts_with("greenshift: error: ")
+                    .and(predicates::str::contains("not a greenshift history store"))
+                    .and(predicates::str::contains("warning").not()),
+            );
+    }
+}
+
 #[test]
 fn a_fresh_project_runs_everything() {
-    let mut p = Project::new();
+    let p = Project::new();
     // No store yet.
     let everything = set(&[
         tests("odd", ODD),
@@ -685,10 +715,70 @@ fn a_fresh_project_runs_everything() {
     assert_eq!(p.filter(&["--rich"]), "all()");
     assert_eq!(p.list(&p.filter(&[])), everything);
     assert_eq!(p.filter(&["--poor"]), "none()");
-    // A store with runs only from another source is no history either.
-    p.run(&[]);
-    assert_eq!(p.filter(&["--source", "elsewhere", "--rich"]), "all()");
-    assert_eq!(p.filter(&["--source", "elsewhere", "--poor"]), "none()");
+}
+
+/// A store with runs, but none from the `--source` chosen: most likely a
+/// mistyped source. stderr names it as a warning, not the "no history" of
+/// a fresh store, and every test is rich, as with no history, so the
+/// tests still run.
+#[test]
+fn a_store_with_runs_but_none_from_the_source_is_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let report = dir.path().join("report.xml");
+    std::fs::write(
+        &report,
+        r#"<testsuite name="gears"><testcase name="turns"/></testsuite>"#,
+    )
+    .unwrap();
+    // Distinct commits, so the same report counts as two runs.
+    for (commit, source) in [("aaaaaaa", "nextest"), ("bbbbbbb", "junit")] {
+        greenshift()
+            .arg("ingest")
+            .arg("--db")
+            .arg(&db)
+            .args(["--commit", commit, "--source", source])
+            .arg(&report)
+            .assert()
+            .success();
+    }
+    let filter = |args: &[&str]| {
+        greenshift()
+            .arg("nextest-filter")
+            .arg("--db")
+            .arg(&db)
+            .arg("--inventory")
+            .arg(empty_inventory(dir.path()))
+            .args(args)
+            .assert()
+    };
+    for (class, expr) in [("--rich", "all()\n"), ("--poor", "none()\n")] {
+        filter(&["--source", "nxtest", class])
+            .code(0)
+            .stdout(expr)
+            .stderr(format!(
+                "greenshift: warning: history store {} has 2 runs but none from source \"nxtest\"; \
+                 it has runs from \"junit\", \"nextest\"\n",
+                db.display()
+            ));
+    }
+    // One chosen source in the store is enough.
+    filter(&["--source", "nxtest", "--source", "nextest", "--rich"])
+        .success()
+        .stdout("all()\n");
+    // Runs from the source, none of them full, are no history yet.
+    greenshift()
+        .arg("ingest")
+        .arg("--db")
+        .arg(&db)
+        .args(["--commit", "ccccccc", "--source", "half", "--partial"])
+        .arg(&report)
+        .assert()
+        .success();
+    filter(&["--source", "half", "--rich"])
+        .success()
+        .stdout("all()\n")
+        .stderr("no history: run the full suite\n");
 }
 
 #[test]
