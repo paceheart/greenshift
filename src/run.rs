@@ -395,7 +395,19 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<S
     }
 }
 
+/// Whether `a` and `b` both exist and name the same file: on Unix the same
+/// inode, so also through a hard link or a second mount of its directory.
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    matches!(
+        (std::fs::metadata(a), std::fs::metadata(b)),
+        (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino())
+    )
+}
+
 /// Whether `a` and `b` both exist and name the same file.
+#[cfg(not(unix))]
 fn same_file(a: &Path, b: &Path) -> bool {
     matches!(
         (std::fs::canonicalize(a), std::fs::canonicalize(b)),

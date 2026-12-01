@@ -417,6 +417,38 @@ fn delta_history_artifact_is_never_written_over_the_store() {
     assert_eq!(p.runs().len(), 2, "{err}");
 }
 
+#[cfg(unix)]
+#[test]
+fn delta_history_artifact_is_never_written_over_the_store_through_a_hard_link() {
+    let p = Project::new();
+    assert!(p.run(&[], &[]).status.success());
+    let link = p.dir.path().join("delta.sqlite");
+    std::fs::hard_link(&p.db, &link).unwrap();
+    let out = p.run(
+        &[
+            "--history-artifact",
+            link.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        !err.contains("removed the earlier history artifact"),
+        "{err}"
+    );
+    assert!(err.contains("is the history store"), "{err}");
+    use std::os::unix::fs::MetadataExt;
+    let (store, artifact) = (
+        std::fs::metadata(&p.db).unwrap(),
+        std::fs::metadata(&link).unwrap(),
+    );
+    assert_eq!((store.dev(), store.ino()), (artifact.dev(), artifact.ino()));
+    assert_eq!(p.runs().len(), 2, "{err}");
+}
+
 #[test]
 fn delta_history_artifact_that_cannot_be_removed_warns_but_the_run_still_succeeds() {
     let p = Project::new();
