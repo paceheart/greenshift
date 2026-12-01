@@ -1287,3 +1287,20 @@ fn a_branch_named_like_a_pending_ref_is_not_folded() {
         history_ids(&main)
     );
 }
+
+/// With nothing to fold, a default-branch publish does not need a remote
+/// that accepts atomic pushes.
+#[test]
+fn a_publish_folding_nothing_needs_no_atomic_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    git(&repo, &["config", "receive.advertiseAtomic", "false"]);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main).success();
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&main)
+    );
+}
