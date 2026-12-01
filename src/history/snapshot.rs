@@ -425,7 +425,7 @@ pub fn validate(path: &Path) -> Result<(), SnapshotError> {
     load(path).map(|_| ())
 }
 
-/// Whether [`write`] may replace a file already at its output.
+/// Whether [`write()`] may replace a file already at its output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Destination {
     /// Replace an existing regular file atomically.
