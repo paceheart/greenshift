@@ -90,17 +90,18 @@ pub trait Backend {
 
 /// Run the whole cycle with `backend`; see the module docs.
 pub fn run(backend: &dyn Backend, options: &RunOptions) -> anyhow::Result<ExitCode> {
-    let cleared = clear_stale_delta_artifact(options);
-    run_with_control(backend, options, &cli::TransportControl::default(), cleared)
+    if let Some(refused) = refuse_occupied_delta_artifact(options) {
+        return Ok(refused);
+    }
+    run_with_control(backend, options, &cli::TransportControl::default())
 }
 
-/// Run the whole cycle. `_cleared` shows the caller has already called
-/// [`clear_stale_delta_artifact`], as it must before anything that can fail.
+/// Run the whole cycle. The caller has already called
+/// [`refuse_occupied_delta_artifact`], before setting up `backend`.
 pub(crate) fn run_with_control(
     backend: &dyn Backend,
     options: &RunOptions,
     control: &cli::TransportControl,
-    _cleared: StaleDeltaCleared,
 ) -> anyhow::Result<ExitCode> {
     let mut history_unavailable = false;
     if let Some(url) = &options.history_remote {
@@ -336,44 +337,41 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<Stri
     }
 }
 
-/// Remove a file an earlier export left at the delta artifact path, before
-/// anything else runs, so that however this run ends the path holds its run
-/// or nothing, and a stale run cannot be mistaken for this one's. A file that
-/// cannot be removed is named in a warning instead. The history store itself
-/// is never removed. A no-op outside delta mode or with no artifact path.
-/// Each run calls it once, first, since building its backend can itself fail
-/// with a usage error; [`run_with_control`] takes what it returns.
-pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) -> StaleDeltaCleared {
-    let Some(path) = options.history_artifact.as_deref() else {
-        return StaleDeltaCleared(());
-    };
-    if options.history_artifact_mode != HistoryArtifactMode::Delta
-        || names_store_file(path, &options.select.db)
-    {
-        return StaleDeltaCleared(());
+/// In delta mode, refuse to start when anything is already at the artifact
+/// path (a file, a directory, a symlink, even a dangling one), with a usage
+/// error naming it. Greenshift never removes or replaces what is there, so
+/// a fresh workspace runs and a reused one fails loudly instead of losing a
+/// file. Returns the exit code to stop with, or `None` to go on. Each run
+/// calls it first, before anything that can fail, backend setup included.
+pub(crate) fn refuse_occupied_delta_artifact(options: &RunOptions) -> Option<ExitCode> {
+    let path = options.history_artifact.as_deref()?;
+    if options.history_artifact_mode != HistoryArtifactMode::Delta {
+        return None;
     }
-    match crate::history::snapshot::discard(path) {
-        Ok(true) => eprintln!(
-            "greenshift: removed the earlier history artifact at {}",
-            Tainted::from(path)
-        ),
-        Ok(false) => (),
-        Err(err) => eprintln!(
-            "greenshift: ⚠ could not remove the earlier history artifact at {}: {err}",
-            Tainted::from(path)
-        ),
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!(
+                "greenshift: usage error: could not check the delta history artifact path {}: {error}",
+                Tainted::from(path)
+            );
+            Some(ExitCode::from(2))
+        }
+        Ok(_) => {
+            eprintln!(
+                "greenshift: usage error: the delta history artifact path {} is already occupied; \
+                 remove it or choose another path",
+                Tainted::from(path)
+            );
+            Some(ExitCode::from(2))
+        }
     }
-    StaleDeltaCleared(())
 }
-
-/// Proof that [`clear_stale_delta_artifact`] has run for this run; only it
-/// makes one.
-pub(crate) struct StaleDeltaCleared(());
 
 /// Write the history artifact `--history-artifact-mode` asks for: the whole
 /// store, or only the run `recorded` names. A failure is a warning; the run's
 /// exit status stands. A delta is never written over the history store
-/// itself; [`clear_stale_delta_artifact`] has already cleared its path.
+/// itself.
 fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<String>) {
     use crate::history::snapshot;
     let db = &options.select.db;
@@ -402,7 +400,7 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<S
 
 /// Whether `path` names the history store at `db` itself, or one of the
 /// SQLite files that holds part of its live state (`-wal`, `-shm`, a
-/// rollback `-journal`): a delta must clear or write over none of them,
+/// rollback `-journal`): a delta must write over none of them,
 /// not only `db`'s own main file. A sidecar usually does not exist between
 /// runs, so it is matched by its name in `db`'s directory as well as by
 /// inode: a delta written there would become one. SQLite keeps the

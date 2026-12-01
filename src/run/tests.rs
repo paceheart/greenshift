@@ -199,94 +199,6 @@ fn names_store_file_covers_the_stores_sqlite_sidecars_only() {
     assert!(!names_store_file(&unrelated, &db));
 }
 
-/// A delta artifact pointed at one of the store's own SQLite sidecars (not
-/// just its main file) is neither cleared nor written over: deleting a hot
-/// `-journal` before the store ever opens would leave it unrecoverable, and
-/// the sidecars are as much "the history store itself" as the main file.
-#[test]
-fn a_delta_artifact_at_a_store_sidecar_path_is_neither_cleared_nor_written_over() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("history.sqlite");
-    let file = dir.path().join("execution.xml");
-    std::fs::write(
-        &file,
-        r#"<testsuite name="gears"><testcase name="holds"/></testsuite>"#,
-    )
-    .unwrap();
-    let opts = options(&["--db", db.to_str().unwrap(), "--branch", "fixture"]);
-    record(&opts, "nextest", std::slice::from_ref(&file));
-    let history_id: String = rusqlite::Connection::open(&db)
-        .unwrap()
-        .query_row("SELECT history_id FROM runs", [], |r| r.get(0))
-        .unwrap();
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = db.clone().into_os_string();
-        sidecar.push(suffix);
-        let sidecar = PathBuf::from(sidecar);
-        std::fs::write(&sidecar, "a live SQLite file").unwrap();
-        let opts = options(&[
-            "--db",
-            db.to_str().unwrap(),
-            "--history-artifact",
-            sidecar.to_str().unwrap(),
-            "--history-artifact-mode",
-            "delta",
-        ]);
-        let _cleared = clear_stale_delta_artifact(&opts);
-        assert_eq!(
-            std::fs::read(&sidecar).unwrap(),
-            b"a live SQLite file",
-            "clearing must not touch {suffix}"
-        );
-        export_history_artifact(&opts, &sidecar, Some(history_id.clone()));
-        assert_eq!(
-            std::fs::read(&sidecar).unwrap(),
-            b"a live SQLite file",
-            "exporting must not write over {suffix}"
-        );
-    }
-}
-
-/// The store's sidecars normally do not exist between runs (it keeps a
-/// rollback journal only during a transaction), so a delta artifact named
-/// as one must be refused by its name and directory, not only when the
-/// file is already there: otherwise the delta is written into the store's
-/// sidecar slot, and every later run keeps that stale delta.
-#[test]
-fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("history.sqlite");
-    let file = dir.path().join("execution.xml");
-    std::fs::write(
-        &file,
-        r#"<testsuite name="gears"><testcase name="holds"/></testsuite>"#,
-    )
-    .unwrap();
-    let opts = options(&["--db", db.to_str().unwrap(), "--branch", "fixture"]);
-    let history_id = record(&opts, "nextest", std::slice::from_ref(&file)).unwrap();
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = db.clone().into_os_string();
-        sidecar.push(suffix);
-        let sidecar = PathBuf::from(sidecar);
-        assert!(!sidecar.exists(), "{suffix}");
-        assert!(names_store_file(&sidecar, &db), "{suffix}");
-        let opts = options(&[
-            "--db",
-            db.to_str().unwrap(),
-            "--history-artifact",
-            sidecar.to_str().unwrap(),
-            "--history-artifact-mode",
-            "delta",
-        ]);
-        let _cleared = clear_stale_delta_artifact(&opts);
-        export_history_artifact(&opts, &sidecar, Some(history_id.clone()));
-        assert!(!sidecar.exists(), "a delta was written at {suffix}");
-    }
-    let elsewhere = tempfile::tempdir().unwrap();
-    let other = elsewhere.path().join("history.sqlite-wal");
-    assert!(!names_store_file(&other, &db));
-}
-
 /// SQLite puts the sidecars of a symlinked store beside the file the link
 /// resolves to, so a delta named as one of those is the store's too.
 #[cfg(unix)]
@@ -323,4 +235,80 @@ fn names_store_file_matches_sidecar_names_with_no_directory_component() {
     }
     let unrelated = PathBuf::from("delta.sqlite-wal");
     assert!(!names_store_file(&unrelated, &db));
+}
+
+/// A backend that fails the test if the run gets as far as listing or
+/// planning anything.
+struct Untouchable;
+
+impl Backend for Untouchable {
+    fn name(&self) -> &'static str {
+        "untouchable"
+    }
+    fn list(&self, _dir: &Path) -> anyhow::Result<Listed> {
+        panic!("the run listed tests")
+    }
+    fn invocations(
+        &self,
+        _class: Class,
+        _tests: &[&InventoryTest],
+        _dir: &Path,
+    ) -> anyhow::Result<Vec<Invocation>> {
+        panic!("the run planned invocations")
+    }
+}
+
+/// `run` itself refuses an occupied delta artifact path, before it restores,
+/// lists or records anything, and leaves what is there as it was.
+#[test]
+fn run_refuses_an_occupied_delta_artifact_path_before_any_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let artifact = dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let opts = options(&[
+        "--db",
+        db.to_str().unwrap(),
+        "--history-remote",
+        "ssh://history.invalid/history.git",
+        "--history-artifact",
+        artifact.to_str().unwrap(),
+        "--history-artifact-mode",
+        "delta",
+    ]);
+    assert_eq!(run(&Untouchable, &opts).unwrap(), ExitCode::from(2));
+    assert!(!db.exists());
+    assert_eq!(
+        std::fs::read(&artifact).unwrap(),
+        b"an earlier run's artifact"
+    );
+}
+
+/// Only delta mode refuses: full mode still replaces an earlier artifact.
+#[test]
+fn an_occupied_artifact_path_is_refused_only_in_delta_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let artifact = dir.path().join("artifact.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let path = artifact.to_str().unwrap();
+    let delta = options(&[
+        "--history-artifact",
+        path,
+        "--history-artifact-mode",
+        "delta",
+    ]);
+    assert_eq!(
+        refuse_occupied_delta_artifact(&delta),
+        Some(ExitCode::from(2))
+    );
+    let full = options(&["--history-artifact", path]);
+    assert_eq!(refuse_occupied_delta_artifact(&full), None);
+    let free = dir.path().join("free.sqlite");
+    let free = options(&[
+        "--history-artifact",
+        free.to_str().unwrap(),
+        "--history-artifact-mode",
+        "delta",
+    ]);
+    assert_eq!(refuse_occupied_delta_artifact(&free), None);
 }

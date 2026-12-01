@@ -255,10 +255,7 @@ fn custom_backend_keeps_list_invocation_and_empty_execution_contract() {
     for empty in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("history.sqlite");
-        // Delta mode's stale-clear contract applies on every exit, including
-        // the no-tests-recorded one, so an earlier export always starts stale.
         let artifact = directory.path().join("delta.sqlite");
-        std::fs::write(&artifact, "an earlier run's artifact").unwrap();
         let CliCommand::Run(args) = cli::parse([
             "greenshift",
             "run",
@@ -328,8 +325,7 @@ fn custom_backend_keeps_list_invocation_and_empty_execution_contract() {
                 .unwrap();
             assert_eq!(exported, recorded);
         } else {
-            // No test ran, so no run was recorded: the earlier artifact is
-            // removed and nothing takes its place.
+            // No test ran, so no run was recorded, and no delta is written.
             assert!(!artifact.exists());
         }
     }

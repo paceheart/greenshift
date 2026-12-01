@@ -542,18 +542,6 @@ pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), Sn
     write(&data, output, Destination::Free)
 }
 
-/// Remove a file an earlier export left at `output`, under the destination
-/// rules a write follows: only a regular non-symlink file without SQLite
-/// sidecars. Returns whether a file was removed.
-pub fn discard(output: &Path) -> Result<bool, SnapshotError> {
-    check_output(output)?;
-    match std::fs::remove_file(output) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
-
 fn remap_runs(
     runs: &FrozenRuns,
     mapping: &[TestId],
@@ -1367,35 +1355,6 @@ mod import_tests {
             Err(SnapshotError::MissingRun(id)) if id == unknown
         ));
         assert!(!delta.exists());
-    }
-
-    #[test]
-    fn test_discard_removes_only_a_plain_file_without_sidecars() {
-        let dir = tempfile::tempdir().unwrap();
-        let stale = dir.path().join("stale");
-        std::fs::write(&stale, "earlier export").unwrap();
-        assert!(discard(&stale).unwrap());
-        assert!(!stale.exists());
-        assert!(!discard(&stale).unwrap());
-        let live = dir.path().join("live");
-        std::fs::write(&live, "live database").unwrap();
-        std::fs::write(dir.path().join("live-wal"), "").unwrap();
-        assert!(matches!(
-            discard(&live),
-            Err(SnapshotError::Invalid(
-                "snapshot must be standalone: SQLite sidecar exists"
-            ))
-        ));
-        assert!(live.exists());
-        let folder = dir.path().join("folder");
-        std::fs::create_dir(&folder).unwrap();
-        assert!(matches!(
-            discard(&folder),
-            Err(SnapshotError::Invalid(
-                "snapshot destination must be a regular non-symlink file"
-            ))
-        ));
-        assert!(folder.exists());
     }
 }
 
