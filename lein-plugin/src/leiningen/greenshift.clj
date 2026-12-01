@@ -18,12 +18,16 @@
   greenshift's exit code is lein's."
   [project & args]
   (let [root (or (:root project) (System/getProperty "user.dir"))
-        bin (try
-              (core/resolve-binary (:greenshift project) {:root root})
-              (catch clojure.lang.ExceptionInfo e
-                (if (:lein-greenshift/error (ex-data e))
-                  (main/abort (.getMessage e))
-                  (throw e))))
-        code (core/run-binary bin args root)]
+        code (try
+               (-> (core/resolve-binary (:greenshift project) {:root root})
+                   (core/run-binary args root))
+               (catch clojure.lang.ExceptionInfo e
+                 (if (:lein-greenshift/error (ex-data e))
+                   (main/abort (.getMessage e))
+                   (throw e)))
+               ;; The cache cannot be written, the binary cannot be
+               ;; started, and so on: a message, not a stack trace.
+               (catch java.io.IOException e
+                 (main/abort (str "lein-greenshift: " (or (.getMessage e) e)))))]
     (when-not (zero? code)
       (main/exit code))))

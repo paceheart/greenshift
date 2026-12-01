@@ -221,3 +221,16 @@
                  (catch clojure.lang.ExceptionInfo e e)))]
     (is (= 1 (:exit-code (ex-data e))))
     (is (re-find #"lein-greenshift: .*is not a file" (str err)))))
+
+(deftest task-io-errors-exit-with-a-message
+  (testing "a cache that cannot be written: a message, not a stack trace"
+    (let [blocker (io/file *dir* "not-a-dir")
+          err (java.io.StringWriter.)]
+      (spit blocker "")
+      (let [e (with-redefs [core/default-cache-root (constantly (io/file blocker "greenshift"))
+                            core/current-target (constantly target)]
+                (binding [main/*exit-process?* false *err* err]
+                  (try (task/greenshift {:root (str *dir*)}) nil
+                       (catch clojure.lang.ExceptionInfo e e))))]
+        (is (= 1 (:exit-code (ex-data e))))
+        (is (re-find #"^lein-greenshift: " (str err)))))))
