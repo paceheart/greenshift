@@ -436,8 +436,10 @@ fn delta_history_artifact_that_cannot_be_removed_warns_but_the_run_still_succeed
     );
     let err = stderr(&out);
     assert!(out.status.success(), "{err}");
-    assert!(
-        err.contains("could not remove the earlier history artifact"),
+    assert_eq!(
+        err.matches("could not remove the earlier history artifact")
+            .count(),
+        1,
         "{err}"
     );
     assert_eq!(p.runs().len(), 1, "{err}");

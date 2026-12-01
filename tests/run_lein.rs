@@ -1004,3 +1004,30 @@ fn junit_dir_keeps_a_copy_of_each_groups_junit() {
     }
     assert_eq!(cases, expected_results(&[]).len());
 }
+
+/// Stops at its history remote, before any lein runs, so it needs no
+/// lein, no JDK and no turn.
+#[test]
+fn a_delta_history_artifact_an_earlier_run_left_is_removed_before_the_run() {
+    let project = Project::new();
+    let artifact = project.dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let out = project.run(
+        &[
+            "--history-remote",
+            "ssh://history.invalid/history.git",
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains("removed the earlier history artifact"),
+        "{err}"
+    );
+    assert!(!artifact.exists(), "{err}");
+}

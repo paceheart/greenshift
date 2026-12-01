@@ -90,15 +90,17 @@ pub trait Backend {
 
 /// Run the whole cycle with `backend`; see the module docs.
 pub fn run(backend: &dyn Backend, options: &RunOptions) -> anyhow::Result<ExitCode> {
+    clear_stale_delta_artifact(options);
     run_with_control(backend, options, &cli::TransportControl::default())
 }
 
+/// Run the whole cycle once the caller has called
+/// [`clear_stale_delta_artifact`], before building `backend`.
 pub(crate) fn run_with_control(
     backend: &dyn Backend,
     options: &RunOptions,
     control: &cli::TransportControl,
 ) -> anyhow::Result<ExitCode> {
-    clear_stale_delta_artifact(options);
     let mut history_unavailable = false;
     if let Some(url) = &options.history_remote {
         let phase = control.phase();
@@ -337,10 +339,9 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<Stri
 /// anything else runs, so that however this run ends the path holds its run
 /// or nothing, and a stale run cannot be mistaken for this one's. A file that
 /// cannot be removed is named in a warning instead. The history store itself
-/// is never removed. A no-op outside delta mode, with no artifact path, or
-/// when called again once the path is already clear, so callers that run
-/// before backend-specific setup (which can itself fail with a usage error)
-/// may call this ahead of [`run_with_control`], which still calls it too.
+/// is never removed. A no-op outside delta mode or with no artifact path.
+/// Each run calls it once, before building its backend, since that can
+/// itself fail with a usage error.
 pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) {
     let Some(path) = options.history_artifact.as_deref() else {
         return;

@@ -1199,10 +1199,8 @@ fn run_nextest_with_control(
     args: &NextestRunArgs,
     control: &TransportControl,
 ) -> anyhow::Result<ExitCode> {
-    // Building the backend can itself fail with a usage error (a bad
-    // `--profile` among the passed-on arguments), before `run_with_control`
-    // gets a chance to clear a stale delta artifact; clear it here too, so
-    // that failure does not leave an earlier export in place.
+    // Before the backend, whose setup can fail with a usage error (a bad
+    // `--profile` among the passed-on arguments).
     run::clear_stale_delta_artifact(&args.options);
     let backend = run::nextest::Nextest::new(
         &args.args,
@@ -1221,12 +1219,7 @@ fn run_lein_with_control(
     args: &LeinRunArgs,
     control: &TransportControl,
 ) -> anyhow::Result<ExitCode> {
-    // Neither `Selector::for_project` nor `Lein::new` below can fail today,
-    // so `run_with_control`'s own call already clears a stale delta artifact
-    // before anything in this run can go wrong. Clearing here too keeps that
-    // true by construction rather than by that fact, matching the nextest
-    // path, so project-selection setup gaining a usage error later does not
-    // quietly reopen the gap `run_nextest_with_control` guards against above.
+    // Before the backend, as for nextest.
     run::clear_stale_delta_artifact(&args.options);
     let (selector, note) = run::lein::Selector::for_project(std::path::Path::new("project.clj"));
     if let Some(note) = note {
