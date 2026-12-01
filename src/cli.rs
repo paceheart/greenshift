@@ -930,19 +930,18 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
         return Ok(ExitCode::from(130));
     }
     if let Err(err) = result {
-        let history_error = err.downcast_ref::<crate::history::HistoryError>();
-        if history_error.is_some_and(|error| error.is_cancelled()) {
-            return Ok(ExitCode::from(130));
+        match err.downcast_ref::<crate::history::HistoryError>() {
+            Some(error) if error.is_cancelled() => return Ok(ExitCode::from(130)),
+            Some(error) if error.is_usage() => {
+                eprintln!("greenshift: usage error: {err:#}");
+                return Ok(ExitCode::from(2));
+            }
+            Some(error) if error.is_conflict() => {
+                show_error(&err);
+                return Ok(ExitCode::FAILURE);
+            }
+            _ => eprintln!("greenshift: ⚠ {err:#}"),
         }
-        if history_error.is_some_and(|error| error.is_usage()) {
-            eprintln!("greenshift: usage error: {err:#}");
-            return Ok(ExitCode::from(2));
-        }
-        if history_error.is_some_and(|error| error.is_conflict()) {
-            show_error(&err);
-            return Ok(ExitCode::FAILURE);
-        }
-        eprintln!("greenshift: ⚠ {err:#}");
     }
     // History storage must never turn a successful test job into a failed one.
     Ok(ExitCode::SUCCESS)
