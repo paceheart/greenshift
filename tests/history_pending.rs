@@ -527,3 +527,81 @@ fn simultaneous_saves_of_one_run_create_its_ref_once() {
     }
     assert_eq!(runs_at(&repo, &reference, dir.path()), vec![id]);
 }
+
+/// The object at `reference` in `repo`.
+fn object_at(repo: &Path, reference: &str) -> String {
+    String::from_utf8(git(repo, &["rev-parse", reference]))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn canonical_history_is_neither_read_nor_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let canonical = dir.path().join("canonical.sqlite");
+    record(&canonical, "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&canonical, None)
+        .unwrap();
+    let published = object_at(&repo, "refs/greenshift/history");
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    assert_eq!(object_at(&repo, "refs/greenshift/history"), published);
+    // Only this run, not merged with canonical history as plain publish would.
+    let reference = format!("refs/greenshift/pending/{id}");
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![id]);
+
+    // Canonical history that could not even be read does not stop a save.
+    let blob = String::from_utf8(git(
+        &repo,
+        &["rev-parse", "refs/greenshift/history:history.sqlite.gz"],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    git(&repo, &["update-ref", "refs/greenshift/history", &blob]);
+    let other = dir.path().join("other.sqlite");
+    record(&other, "other");
+    pending(&repo, &other, "push", "refs/heads/feature")
+        .success()
+        .stderr(predicates::str::contains("saved "));
+    assert_eq!(object_at(&repo, "refs/greenshift/history"), blob);
+    assert_eq!(greenshift_refs(&repo).len(), 3);
+}
+
+#[test]
+fn a_delta_exported_from_a_store_saves_its_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let db = dir.path().join("history.sqlite");
+    record(&db, "earlier");
+    record(&db, "latest");
+    let latest: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT history_id FROM runs WHERE source='latest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // The artifact `run --history-artifact-mode delta` writes.
+    let delta = dir.path().join("delta.sqlite");
+    greenshift::history::snapshot::snapshot_run(&db, &latest, &delta).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let reference = format!("refs/greenshift/pending/{latest}");
+    assert_eq!(
+        greenshift_refs(&repo)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        vec![reference.clone()]
+    );
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![latest]);
+}
