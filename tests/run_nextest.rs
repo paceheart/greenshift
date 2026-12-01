@@ -322,6 +322,50 @@ fn delta_history_artifact_holds_only_the_recorded_run_and_publishes_once() {
 }
 
 #[test]
+fn delta_history_artifact_with_no_recorded_run_removes_an_earlier_one() {
+    let p = Project::new();
+    std::fs::write(&p.db, "not a greenshift store, nor SQLite at all").unwrap();
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let out = p.run(
+        &[
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("no run was recorded"), "{err}");
+    assert!(
+        err.contains("removed the earlier history artifact"),
+        "{err}"
+    );
+    assert!(!artifact.exists(), "{err}");
+}
+
+#[test]
+fn delta_history_artifact_is_never_written_over_the_store() {
+    let p = Project::new();
+    assert!(p.run(&[], &[]).status.success());
+    let out = p.run(
+        &[
+            "--history-artifact",
+            p.db.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("is the history store"), "{err}");
+    assert_eq!(p.runs().len(), 2, "{err}");
+}
+
+#[test]
 fn durable_ref_restored_before_plan_in_real_run() {
     let p = Project::new();
     assert!(p.run(&[], &[]).status.success());

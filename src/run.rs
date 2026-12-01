@@ -333,23 +333,54 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<i64>
 }
 
 /// Write the history artifact `--history-artifact-mode` asks for: the whole
-/// store, or only the run `recorded` names. A delta with no recorded run is
-/// not written. A failure is a warning; the run's exit status stands.
+/// store, or only the run `recorded` names. A failure is a warning; the run's
+/// exit status stands. In delta mode the path afterwards holds this run or
+/// nothing: when no delta is written, a file an earlier export left there is
+/// removed, so it cannot be mistaken for this run's. A delta is never written
+/// over the history store itself.
 fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<i64>) {
+    use crate::history::snapshot;
     let db = &options.select.db;
-    let exported = match options.history_artifact_mode {
-        HistoryArtifactMode::Full => crate::history::snapshot::snapshot(db, path),
-        HistoryArtifactMode::Delta => match recorded {
-            Some(run_id) => crate::history::snapshot::snapshot_run(db, run_id, path),
-            None => {
-                eprintln!("greenshift: ⚠ no run was recorded, so no delta history artifact");
-                return;
-            }
-        },
+    let mode = options.history_artifact_mode;
+    if mode == HistoryArtifactMode::Delta && same_file(path, db) {
+        eprintln!(
+            "greenshift: ⚠ the history artifact {} is the history store, so no delta history artifact",
+            Tainted::from(path)
+        );
+        return;
+    }
+    let exported = match (mode, recorded) {
+        (HistoryArtifactMode::Full, _) => snapshot::snapshot(db, path),
+        (HistoryArtifactMode::Delta, Some(run_id)) => snapshot::snapshot_run(db, run_id, path),
+        (HistoryArtifactMode::Delta, None) => {
+            eprintln!("greenshift: ⚠ no run was recorded, so no delta history artifact");
+            Ok(())
+        }
     };
-    if let Err(err) = exported {
+    if let Err(err) = &exported {
         eprintln!("greenshift: ⚠ could not export history artifact: {err}");
     }
+    if mode == HistoryArtifactMode::Delta && (recorded.is_none() || exported.is_err()) {
+        match snapshot::discard(path) {
+            Ok(true) => eprintln!(
+                "greenshift: ⚠ removed the earlier history artifact at {}",
+                Tainted::from(path)
+            ),
+            Ok(false) => (),
+            Err(err) => eprintln!(
+                "greenshift: ⚠ could not remove the earlier history artifact at {}: {err}",
+                Tainted::from(path)
+            ),
+        }
+    }
+}
+
+/// Whether `a` and `b` both exist and name the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!(
+        (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// The source the run is recorded as from: the one `--source` names,
