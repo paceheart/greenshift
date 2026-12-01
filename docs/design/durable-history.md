@@ -67,8 +67,8 @@ in CI) folds pending runs in. After merging its artifact it lists the
 pending refs, then fetches and validates each one's snapshot as it does
 canonical history. A ref whose snapshot holds exactly the one run its name
 says is merged into the candidate; a run history already has adds nothing
-again, nor, with a warning, does one replaying reports history already
-holds. The push that compare-and-swaps the history ref also deletes exactly
+again, nor does one replaying reports history already holds (with a
+warning when its source, branch, tag or grouping differ from history's). The push that compare-and-swaps the history ref also deletes exactly
 the pending refs folded in, each leased at the object that was read, as
 one `git push --atomic` (the history remote must accept atomic pushes, as
 GitHub and Forgejo do): if any lease fails nothing is updated or deleted,

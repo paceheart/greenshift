@@ -1151,8 +1151,9 @@ fn a_write_ahead_log_pending_snapshot_does_not_block_later_ones() {
     );
 }
 
-/// A pending run whose reports history already holds folds in as a replay:
-/// history keeps its own run, so the publish says so rather than dropping
+/// A pending run whose reports history already holds under another source
+/// label folds in as a replay: history keeps its own run and label, so the
+/// publish says so rather than dropping
 /// the pending run and its ref without a word.
 #[test]
 fn a_pending_run_replaying_reports_already_in_history_is_warned_of() {
