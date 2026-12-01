@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
+use greenshift::history::Remote;
 use greenshift::store::{NewRun, Store};
 use rusqlite::Connection;
 
@@ -447,8 +448,7 @@ fn storage_failures_while_saving_warn_and_succeed_without_a_ref() {
         "#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then\n  printf '!\\tx:refs/greenshift/pending/x\\t[rejected] (stale info)\\n'\n  exit 1\n fi\ndone\nexec \"$REAL_GIT\" \"$@\"\n",
     )
     .unwrap();
-    std::fs::set_permissions(wrapper.join("git"), std::fs::Permissions::from_mode(0o700))
-        .unwrap();
+    std::fs::set_permissions(wrapper.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
     let real = Command::new("sh")
         .args(["-c", "command -v git"])
         .output()
@@ -467,4 +467,50 @@ fn storage_failures_while_saving_warn_and_succeed_without_a_ref() {
     .stdout("")
     .stderr(predicates::str::contains("git operation failed"));
     assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+/// Two jobs saving at once meet at the remote's create-only check: one
+/// creates the ref, and the other finds its run already there.
+#[cfg(unix)]
+#[test]
+fn simultaneous_saves_of_one_run_create_its_ref_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    // Hold both receive-pack processes after advertisement, so both pushes
+    // expect the ref absent and the server's create-only check decides.
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::write(&hook,"#!/bin/sh\nmkdir -p \"$GIT_DIR/race-barrier\"\ntouch \"$GIT_DIR/race-barrier/$$\"\ni=0\nwhile [ \"$(ls \"$GIT_DIR/race-barrier\" | wc -l)\" -lt 2 ]; do\n i=$((i+1)); [ \"$i\" -lt 500 ] || exit 1\n sleep .01\ndone\n").unwrap();
+    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let saves: Vec<_> = (0..2)
+            .map(|_| {
+                let (repo, delta, barrier) = (&repo, &delta, &barrier);
+                scope.spawn(move || {
+                    let remote = Remote::new(repo.to_str().unwrap()).unwrap();
+                    barrier.wait();
+                    remote.publish_pending(delta).unwrap()
+                })
+            })
+            .collect();
+        saves.into_iter().map(|save| save.join().unwrap()).collect()
+    });
+    let reference = format!("refs/greenshift/pending/{id}");
+    let refs = greenshift_refs(&repo);
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].0, reference);
+    assert_eq!(
+        outcomes.iter().filter(|outcome| outcome.created()).count(),
+        1
+    );
+    for outcome in &outcomes {
+        assert_eq!(outcome.reference(), reference);
+        assert_eq!(outcome.oid(), refs[0].1);
+    }
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![id]);
 }
