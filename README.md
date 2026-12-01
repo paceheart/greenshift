@@ -367,8 +367,8 @@ inventory test is rich; stderr still says `no history: run the full
 suite`. With `history` `error` every inventory test is rich too, and
 stderr names the error instead, as `greenshift: warning: <cause>`, so a
 store greenshift cannot use slows the tests down but never stops them.
-`greenshift: error:` is kept for errors that stop the command. An empty inventory prints
-`{"status":"ok","history":"ok","rich":[],"poor":[]}`.
+`greenshift: error:` is kept for errors that stop the command. An empty
+inventory prints `{"status":"ok","history":"ok","rich":[],"poor":[]}`.
 
 Exit status:
 
