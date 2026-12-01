@@ -346,8 +346,13 @@ fn a_file_that_is_not_a_store_is_an_error() {
         .arg(&db)
         .assert()
         .code(1);
+    assert_eq!(stdout(&out), "");
+    // An error, not the warning a store with no run from the source gets.
     assert!(
-        stderr(&out).contains("not a greenshift history store") && !stderr(&out).contains("write"),
+        stderr(&out).starts_with("greenshift: error: ")
+            && stderr(&out).lines().count() == 1
+            && stderr(&out).contains("not a greenshift history store")
+            && !stderr(&out).contains("write"),
         "{}",
         stderr(&out)
     );

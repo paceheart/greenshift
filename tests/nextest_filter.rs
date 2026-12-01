@@ -673,6 +673,36 @@ fn no_history_matches_every_test_as_rich() {
     assert!(!Path::new(&db).exists());
 }
 
+/// A store that cannot be used is an error, not a fallback: nothing is
+/// printed, so no filterset runs the tests unselected.
+#[test]
+fn a_file_that_is_not_a_store_is_an_error() {
+    use predicates::prelude::*;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("notes.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE notes (body TEXT);")
+        .unwrap();
+    drop(conn);
+    for class in ["--rich", "--poor"] {
+        greenshift()
+            .arg("nextest-filter")
+            .arg("--db")
+            .arg(&db)
+            .arg("--inventory")
+            .arg(empty_inventory(dir.path()))
+            .args(["--source", "nextest", class])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(
+                predicates::str::starts_with("greenshift: error: ")
+                    .and(predicates::str::contains("not a greenshift history store"))
+                    .and(predicates::str::contains("warning").not()),
+            );
+    }
+}
+
 #[test]
 fn a_fresh_project_runs_everything() {
     let p = Project::new();
