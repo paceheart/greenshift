@@ -6,6 +6,7 @@ use std::process::Command;
 
 use greenshift::history::Remote;
 use greenshift::store::Store;
+use predicates::prelude::*;
 use rusqlite::Connection;
 
 #[path = "common/history_fixtures.rs"]
@@ -447,6 +448,49 @@ fn storage_failures_while_saving_warn_and_succeed_without_a_ref() {
     .stdout("")
     .stderr(predicates::str::contains("git operation failed"));
     assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+/// A push Git reports as already up to date (`=`) found this very commit
+/// at the ref: already saved, not created. Forced with a stand-in Git, as a
+/// real save only gets there when it builds the same commit as an earlier
+/// save, which takes the same clock second.
+#[cfg(unix)]
+#[test]
+fn a_push_already_up_to_date_is_already_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let wrapper = dir.path().join("bin");
+    std::fs::create_dir(&wrapper).unwrap();
+    std::fs::write(
+        wrapper.join("git"),
+        "#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then\n  printf 'To remote\\n=\\tx:refs/greenshift/pending/x\\t[up to date]\\nDone\\n'\n  exit 0\n fi\ndone\nexec \"$REAL_GIT\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(real.status.success());
+    let real_git = String::from_utf8(real.stdout).unwrap();
+    pending_with(&repo, &delta, "push", "refs/heads/feature", |command| {
+        command
+            .env(
+                "PATH",
+                format!("{}:{}", wrapper.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("REAL_GIT", real_git.trim());
+    })
+    .success()
+    .stderr(predicates::str::contains(format!(
+        "refs/greenshift/pending/{id} already holds this run"
+    )))
+    .stderr(predicates::str::contains("saved ").not());
 }
 
 /// Two jobs saving at once meet at the remote's create-only check: one
