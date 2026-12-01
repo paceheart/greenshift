@@ -274,6 +274,7 @@ pub struct HistoryPublishOptions {
     #[command(flatten)]
     pub data: HistoryDataOptions,
     /// Required for CI publishing: the forge's configured default branch.
+    /// Ignored, with a warning, by --pending.
     #[arg(long)]
     pub default_branch: Option<String>,
     /// Save a delta artifact (`run --history-artifact-mode delta`), which
@@ -835,6 +836,11 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
             if options.data.cache_dir.is_some() {
                 eprintln!(
                     "greenshift: ⚠ --cache-dir caches canonical history only; ignored with --pending"
+                );
+            }
+            if options.default_branch.is_some() {
+                eprintln!(
+                    "greenshift: ⚠ --default-branch governs canonical publishing only; ignored with --pending"
                 );
             }
         } else if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {

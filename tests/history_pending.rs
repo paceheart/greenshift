@@ -338,3 +338,31 @@ fn the_same_snapshot_committed_differently_is_found_and_kept() {
     assert_eq!(String::from_utf8(output).unwrap().trim(), planted);
     assert_eq!(greenshift_refs(&repo), vec![(reference, planted)]);
 }
+
+#[test]
+fn canonical_only_options_are_ignored_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let cache = dir.path().join("cache");
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF", "refs/heads/feature")
+        .args(["history", "publish", "--pending", "--remote"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&delta)
+        .arg("--cache-dir")
+        .arg(&cache)
+        .args(["--default-branch", "main"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("--cache-dir"))
+        .stderr(predicates::str::contains("--default-branch"));
+    assert!(!cache.exists());
+    assert_eq!(greenshift_refs(&repo).len(), 1);
+}

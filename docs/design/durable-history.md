@@ -45,7 +45,7 @@ publishing it: the artifact must hold exactly one run (anything else is a
 usage error, exit status 2), and it goes, as its own parentless snapshot
 commit, to `refs/greenshift/pending/<history id>`, named by that run's
 history id. Canonical history is neither read nor changed, and `--cache-dir`
-is ignored with a warning. The ref is create-only: the push expects it
+and `--default-branch` are ignored with a warning. The ref is create-only: the push expects it
 absent, so it never replaces anything. Saving the same run again finds the
 same snapshot there, prints its commit and changes nothing; a ref that holds
 anything else is an error, exit status 1, and is left as it was. In GitHub
