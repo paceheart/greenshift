@@ -737,6 +737,18 @@ fn unreadable_pending_entries_are_skipped_with_a_warning_and_left_in_place() {
     let commit = object_at(&repo, &planted_ref);
     let blob = object_at(&repo, &format!("{planted_ref}:history.sqlite.gz"));
     git(&repo, &["update-ref", "-d", &planted_ref]);
+    let two = dir.path().join("two.sqlite");
+    history_fixtures::record_on(&two, "one", "feature");
+    history_fixtures::record_on(&two, "two", "feature");
+    let elsewhere = dir.path().join("elsewhere.git");
+    repository(&elsewhere);
+    let several = Remote::new(elsewhere.to_str().unwrap())
+        .unwrap()
+        .publish(&two, None)
+        .unwrap()
+        .oid()
+        .to_owned();
+    git(&repo, &["fetch", &elsewhere.to_string_lossy(), &several]);
     let bad = [
         // Not a snapshot commit at all.
         (format!("refs/greenshift/pending/{}", "a".repeat(32)), blob),
@@ -747,6 +759,11 @@ fn unreadable_pending_entries_are_skipped_with_a_warning_and_left_in_place() {
         ),
         // A name no run can have.
         ("refs/greenshift/pending/not-a-run".to_owned(), commit),
+        // Two runs.
+        (
+            format!("refs/greenshift/pending/{}", "c".repeat(32)),
+            several,
+        ),
     ];
     for (reference, object) in &bad {
         git(&repo, &["update-ref", reference, object]);
@@ -1027,6 +1044,63 @@ fn a_compare_and_swap_lost_on_the_remote_during_an_atomic_push_is_retried() {
     assert_eq!(
         runs_at(&repo, "refs/greenshift/history", dir.path()),
         sorted([history_ids(&baseline), history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
+/// A pending run whose report group partly overlaps one in history would
+/// lose the rest of its group if folded, so it is skipped and left in place.
+#[test]
+fn a_pending_run_partly_overlapping_a_report_group_is_skipped_and_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let mut reports = Vec::new();
+    for name in ["a", "b"] {
+        let report = dir.path().join(format!("{name}.xml"));
+        std::fs::write(
+            &report,
+            format!(
+                r#"<testsuite name="gears"><testcase name="{name}" time="0.025"/></testsuite>"#
+            ),
+        )
+        .unwrap();
+        reports.push(report);
+    }
+    let ingest = |db: &Path, source: &str, files: &[std::path::PathBuf]| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", source, "--branch", "feature",
+            ])
+            .args(files)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, "baseline", &reports[..1]);
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let delta = dir.path().join("overlap.sqlite");
+    ingest(&delta, "overlap", &reports);
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let overlap_ref = format!("refs/greenshift/pending/{id}");
+    let before = object_at(&repo, &overlap_ref);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(format!(
+            "⚠ pending history {overlap_ref} was skipped"
+        )));
+    assert_eq!(object_at(&repo, &overlap_ref), before);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main)].concat())
     );
 }
 
