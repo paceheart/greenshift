@@ -319,8 +319,9 @@ It prints one line of JSON:
   was none yet (a store with no runs, or one just created). It is
   `warning` when the plan fell back to every inventory test rich because
   the store could not be used (`history` is `error`); stderr names the
-  cause. A plan that cannot be made at all prints nothing and exits 1
-  (see Exit status), so a printed plan is never `error`.
+  cause as `greenshift: warning: <cause>`. A plan that cannot be made
+  at all prints nothing and exits 1 (see Exit status), so a printed plan
+  is never `error`.
 - **History.** `history` comes next, and says why. It is `ok` when the
   store was read, with or without runs, or was missing and has just
   been created empty (with its directory, as `ingest` would). It is
@@ -359,8 +360,9 @@ It prints one line of JSON:
 With no history (where `select` exits 2) there is no poor test, so every
 inventory test is rich; stderr still says `no history: run the full
 suite`. With `history` `error` every inventory test is rich too, and
-stderr names the error instead, so a store greenshift cannot use slows
-the tests down but never stops them. An empty inventory prints
+stderr names the error instead, as `greenshift: warning: <cause>`, so a
+store greenshift cannot use slows the tests down but never stops them.
+`greenshift: error:` is kept for errors that stop the command. An empty inventory prints
 `{"status":"ok","history":"ok","rich":[],"poor":[]}`.
 
 Exit status:
@@ -417,8 +419,8 @@ greenshift run nextest --commit "$(git rev-parse HEAD)" -- --no-fail-fast
   (default `nextest`), and the run is recorded as from it. A missing
   store is created empty, so every test is rich and stderr says
   `no history: run the full suite`. A store that cannot be read is named
-  on stderr, followed by `greenshift: running every test as rich`, and
-  every test is rich.
+  on stderr as `greenshift: warning: <cause>`, followed by
+  `greenshift: running every test as rich`, and every test is rich.
 - **Run.** Each group runs as `cargo nextest run -E <filterset>`, the
   filterset naming the group's tests one by one, rich first. The poor
   group runs whether or not the rich group failed. An empty group does

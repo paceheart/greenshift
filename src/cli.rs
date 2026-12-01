@@ -910,10 +910,17 @@ fn show_merge_replays(report: &crate::history::MergeReport) {
     }
 }
 
-/// Name `err` on stderr as greenshift names every error, whether it ends
-/// the run (from `main`) or is planned past (by [`plan()`]).
+/// Name `err` on stderr as greenshift names every error that ends the
+/// run (from `main`) or fails a step of it.
 pub fn show_error(err: &anyhow::Error) {
     eprintln!("greenshift: error: {err:#}");
+}
+
+/// Name `err` on stderr as a warning: an error greenshift carries on
+/// past, as [`plan()`] (and so `run`) plans every test rich when the
+/// store cannot be used.
+pub fn show_warning(err: &anyhow::Error) {
+    eprintln!("greenshift: warning: {err:#}");
 }
 
 /// Parse every file first, so a bad file leaves the store untouched, then
@@ -1123,10 +1130,10 @@ pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
 /// empty, through [`Store::open`]; an existing one is only read. With no
 /// history there are no lines, so every test is rich. A store that cannot
 /// be created or read is no history too: the plan's `status` is `warning`
-/// and its `history` `error`, stderr names the error, and it still exits
-/// 0, so a broken store never stops the tests from running. The
-/// inventory is read first, so a bad one fails, with nothing printed,
-/// before the store is touched.
+/// and its `history` `error`, stderr names the error as a warning
+/// (`greenshift: warning: ...`), and it still exits 0, so a broken store
+/// never stops the tests from running. The inventory is read first, so a
+/// bad one fails, with nothing printed, before the store is touched.
 pub fn plan(args: &PlanArgs) -> anyhow::Result<ExitCode> {
     let tests = read_inventory(&args.inventory, plan::parse_inventory)?;
     let (history, groups) = plan_groups(&args.select, &tests)?;
@@ -1143,7 +1150,7 @@ pub fn plan(args: &PlanArgs) -> anyhow::Result<ExitCode> {
 /// suite and name, and whether the store could be used. A missing store
 /// is created empty; an existing one is only read. With no history, or a
 /// store that cannot be created or read, every test is rich; stderr says
-/// which, naming the error.
+/// which, naming the error as a warning.
 pub fn plan_groups<'t>(
     args: &SelectArgs,
     tests: &'t [plan::InventoryTest],
@@ -1151,7 +1158,7 @@ pub fn plan_groups<'t>(
     let history = match plan_history(args) {
         Ok(history) => history,
         Err(err) => {
-            show_error(&err);
+            show_warning(&err);
             return Ok((plan::HistoryState::Error, plan::plan(&[], tests)));
         }
     };

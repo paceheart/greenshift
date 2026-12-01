@@ -545,7 +545,7 @@ fn the_inventory_is_required() {
 
 /// A plan of [`NOW`] on a store `h` cannot use: status `warning`, history
 /// `error`, every test rich, exit 0, and one line on stderr naming the
-/// error, which says `why`.
+/// error as a warning, as the plan goes on, which says `why`.
 fn assert_store_error(h: &History, why: &str) {
     let out = h.plan(&inventory(NOW), &["--min-runs", "1"]).success();
     let (status, history, plan) = read_plan(&stdout(&out));
@@ -555,7 +555,7 @@ fn assert_store_error(h: &History, why: &str) {
     assert!(plan.1.is_empty(), "{plan:?}");
     let err = stderr(&out);
     assert!(
-        err.starts_with("greenshift: error: ") && err.ends_with('\n') && err.lines().count() == 1,
+        err.starts_with("greenshift: warning: ") && err.ends_with('\n') && err.lines().count() == 1,
         "{err}"
     );
     assert!(err.contains(why), "{why:?} not in {err}");

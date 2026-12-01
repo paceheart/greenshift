@@ -456,9 +456,14 @@ fn a_store_that_cannot_be_read_still_runs_every_test() {
     let err = stderr(&out);
     // The tests' status, not the store's.
     assert_eq!(out.status.code(), Some(100), "{err}");
-    assert!(err.contains("greenshift: error: history store"), "{err}");
+    // The fallback is a warning, as the tests still run: the store's
+    // error, then what greenshift does instead.
+    let lines: Vec<&str> = err.lines().collect();
     assert!(
-        err.contains("greenshift: running every test as rich"),
+        lines.windows(2).any(|pair| {
+            pair[0].starts_with("greenshift: warning: history store ")
+                && pair[1] == "greenshift: running every test as rich"
+        }),
         "{err}"
     );
     assert!(err.contains("5 tests run: 4 passed, 1 failed"), "{err}");
