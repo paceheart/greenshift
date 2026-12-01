@@ -834,7 +834,7 @@ to its own create-only ref, `refs/greenshift/pending/<run id>`, rather than
 canonical history; pull requests are refused. A publish naming its
 `--default-branch` folds valid pending runs into canonical history and deletes
 their refs in the same atomic push; a pending run claiming the default branch,
-or one that cannot be read, is skipped with a warning and left in place.
+or one that cannot be read or folded, is skipped with a warning and left in place.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone

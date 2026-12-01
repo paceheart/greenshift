@@ -281,7 +281,8 @@ pub struct HistoryPublishOptions {
     /// Save a delta artifact (`run --history-artifact-mode delta`), which
     /// must hold exactly one run, as pending history at
     /// refs/greenshift/pending/<run history id>, without touching canonical
-    /// history. Create-only: the same run saved again changes nothing, and
+    /// history. Create-only: the same run saved again before it folds in
+    /// changes nothing, and
     /// a ref holding anything else is an error. In CI, allowed for pushes
     /// to any branch; pull requests are refused. Everyone who can read the
     /// history remote can read what every branch push saves.

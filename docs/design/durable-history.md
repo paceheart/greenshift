@@ -49,7 +49,7 @@ commit, to `refs/greenshift/pending/<history id>`, named by that run's
 history id. Canonical history is neither read nor changed, and `--cache-dir`
 and `--default-branch` are ignored with a warning. The ref is create-only: the push expects it
 absent, so it never replaces anything. A save prints its commit and names the
-ref on stderr. Saving the same run again with the same greenshift release
+ref on stderr. Until the run folds in, saving it again with the same greenshift release
 finds the same snapshot there, prints its commit and changes nothing ("the
 same" is the snapshot bytes that release writes, so another release's save
 of that run may differ); a ref that holds anything else is an error, exit
@@ -73,7 +73,7 @@ the pending refs folded in, each leased at the object that was read, as
 one `git push --atomic` (the history remote must accept atomic pushes, as
 GitHub and Forgejo do): if any lease fails nothing is updated or deleted,
 and the usual one retry lists and folds again. Any other pending ref (one
-that cannot be fetched or read, holds another run or several, or would
+that cannot be fetched or read, holds no run, another run or several, or would
 exclude its run for a partial report overlap, or conflicts with a run or
 report group history holds) is skipped with a warning
 naming it and left in place, and never fails the publish; so is a run
