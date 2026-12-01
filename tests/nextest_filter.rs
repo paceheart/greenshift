@@ -675,7 +675,7 @@ fn no_history_matches_every_test_as_rich() {
 
 #[test]
 fn a_fresh_project_runs_everything() {
-    let mut p = Project::new();
+    let p = Project::new();
     // No store yet.
     let everything = set(&[
         tests("odd", ODD),
@@ -685,10 +685,69 @@ fn a_fresh_project_runs_everything() {
     assert_eq!(p.filter(&["--rich"]), "all()");
     assert_eq!(p.list(&p.filter(&[])), everything);
     assert_eq!(p.filter(&["--poor"]), "none()");
-    // A store with runs only from another source is no history either.
-    p.run(&[]);
-    assert_eq!(p.filter(&["--source", "elsewhere", "--rich"]), "all()");
-    assert_eq!(p.filter(&["--source", "elsewhere", "--poor"]), "none()");
+}
+
+/// A store with runs, but none from the `--source` chosen: most likely a
+/// mistyped source. That is an error, exit 1 and nothing printed, as a
+/// store `nextest-filter` cannot use is, not the `all()` of a fresh store.
+#[test]
+fn a_store_with_runs_but_none_from_the_source_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let report = dir.path().join("report.xml");
+    std::fs::write(
+        &report,
+        r#"<testsuite name="gears"><testcase name="turns"/></testsuite>"#,
+    )
+    .unwrap();
+    // Distinct commits, so the same report counts as two runs.
+    for (commit, source) in [("aaaaaaa", "nextest"), ("bbbbbbb", "junit")] {
+        greenshift()
+            .arg("ingest")
+            .arg("--db")
+            .arg(&db)
+            .args(["--commit", commit, "--source", source])
+            .arg(&report)
+            .assert()
+            .success();
+    }
+    let filter = |args: &[&str]| {
+        greenshift()
+            .arg("nextest-filter")
+            .arg("--db")
+            .arg(&db)
+            .arg("--inventory")
+            .arg(empty_inventory(dir.path()))
+            .args(args)
+            .assert()
+    };
+    for class in ["--rich", "--poor"] {
+        filter(&["--source", "nxtest", class])
+            .code(1)
+            .stdout("")
+            .stderr(format!(
+                "greenshift: error: history store {} has 2 runs but none from source \"nxtest\"; \
+                 it has runs from \"junit\", \"nextest\"\n",
+                db.display()
+            ));
+    }
+    // One chosen source in the store is enough.
+    filter(&["--source", "nxtest", "--source", "nextest", "--rich"])
+        .success()
+        .stdout("all()\n");
+    // Runs from the source, none of them full, are no history yet.
+    greenshift()
+        .arg("ingest")
+        .arg("--db")
+        .arg(&db)
+        .args(["--commit", "ccccccc", "--source", "half", "--partial"])
+        .arg(&report)
+        .assert()
+        .success();
+    filter(&["--source", "half", "--rich"])
+        .success()
+        .stdout("all()\n")
+        .stderr("no history: run the full suite\n");
 }
 
 #[test]

@@ -304,8 +304,17 @@ fn with_both_thresholds_rich_ends_where_the_later_is_reached() {
 
 #[test]
 fn no_full_run_exits_2() {
-    let h = history();
+    // Runs from the source, but none of them full.
+    let mut h = history();
+    h.ingest_with(&fixture("nextest.xml"), "elsewhere", &["--partial"]);
     let out = h.select(&["--source", "elsewhere"]).code(2);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "no history: run the full suite\n");
+
+    // A store with no runs at all, whatever the source.
+    let empty = History::new();
+    greenshift::store::Store::open(&empty.db).unwrap();
+    let out = empty.select(&["--source", "elsewhere"]).code(2);
     assert_eq!(stdout(&out), "");
     assert_eq!(stderr(&out), "no history: run the full suite\n");
 
@@ -341,6 +350,51 @@ fn a_file_that_is_not_a_store_is_an_error() {
         stderr(&out).contains("not a greenshift history store") && !stderr(&out).contains("write"),
         "{}",
         stderr(&out)
+    );
+}
+
+/// A store with runs, but none from the `--source` chosen: most likely a
+/// mistyped source. That is an error, as a store `select` cannot use is,
+/// not the "no history" of a fresh store.
+#[test]
+fn a_store_with_runs_but_none_from_the_source_is_an_error() {
+    let mut h = History::new();
+    h.ingest(&fixture("nextest.xml"), "nextest");
+    let out = h.select(&["--source", "nxtest"]).code(1);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "greenshift: error: history store {} has 1 run but none from source \"nxtest\"; \
+             it has runs from \"nextest\"\n",
+            h.db.display()
+        )
+    );
+    // One chosen source in the store is enough.
+    h.select(&[
+        "--source",
+        "nxtest",
+        "--source",
+        "nextest",
+        "--min-runs",
+        "1",
+    ])
+    .success();
+}
+
+/// Every chosen source and every source the store has runs from is named.
+#[test]
+fn a_store_with_runs_from_other_sources_names_every_source() {
+    let h = history();
+    let out = h.select(&["--source", "lein", "--source", "jnuit"]).code(1);
+    assert_eq!(stdout(&out), "");
+    assert_eq!(
+        stderr(&out),
+        format!(
+            "greenshift: error: history store {} has 5 runs but none from sources \"lein\", \
+             \"jnuit\"; it has runs from \"nextest\", \"vaelii\"\n",
+            h.db.display()
+        )
     );
 }
 

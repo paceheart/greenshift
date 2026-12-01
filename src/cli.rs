@@ -1113,6 +1113,9 @@ fn resolve_git_ref(
 
 /// Print the selection. Reads the store only; with no full run from the
 /// chosen sources (or no store at all), says so and exits [`NO_HISTORY`].
+/// A store with runs but none from the chosen sources (a mistyped
+/// `--source`, most likely) is an error, as a store that cannot be read
+/// is, so it is not taken for a fresh store.
 pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
     let every_test = |_: &Tainted, _: &Tainted| true;
     with_lines(args, every_test, |lines| {
@@ -1133,8 +1136,9 @@ pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
 /// ([`nextest::Listing::has`]), so rich is never a test the inventory
 /// shows is gone.
 /// With no history there are no lines, so every test is rich: it prints
-/// `all()` or `none()` and exits 0. The inventory is read first, so a bad
-/// one fails before the store is read.
+/// `all()` or `none()` and exits 0. A store with runs but none from the
+/// chosen sources is an error, as for [`select()`]. The inventory is read
+/// first, so a bad one fails before the store is read.
 pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
     let listing = read_inventory(&args.inventory, nextest::listing)?;
     let eligible = |suite: &Tainted, name: &Tainted| listing.has(suite.as_raw(), name.as_raw());
@@ -1368,12 +1372,14 @@ fn with_lines(
 }
 
 /// The history of the chosen sources in the store, read only: none if
-/// there is no store.
+/// there is no store. Otherwise as [`source_history`] reads it, so a
+/// store with runs but none from the chosen sources is an error, as a
+/// store that cannot be read is.
 fn read_history(args: &SelectArgs) -> anyhow::Result<store::History> {
-    Ok(match Store::open_read_only(&args.db)? {
-        Some(store) => store.history(&args.source)?,
-        None => Default::default(),
-    })
+    match Store::open_read_only(&args.db)? {
+        Some(store) => source_history(&store, args),
+        None => Ok(Default::default()),
+    }
 }
 
 /// [`with_lines`] from `history`, already read.
