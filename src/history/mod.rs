@@ -798,7 +798,15 @@ impl Remote {
         let lease = format!("--force-with-lease={reference}:");
         let refspec = format!("{oid}:{reference}");
         match self.git(["push", "--porcelain", &lease, &self.url, &refspec], None) {
-            Ok(_) => Ok(PendingOutcome::new(reference, oid, true)),
+            // A commit built in the same second as an earlier save of this
+            // run is that very commit, which Git reports as up to date
+            // (`=`) instead of rejecting the lease: already saved, not created.
+            Ok(output) => {
+                let created = !output
+                    .split(|&byte| byte == b'\n')
+                    .any(|line| line.starts_with(b"=\t"));
+                Ok(PendingOutcome::new(reference, oid, created))
+            }
             Err(
                 err @ HistoryError::Git {
                     lease_rejected: true,

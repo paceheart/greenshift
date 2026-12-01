@@ -140,20 +140,34 @@ fn branch_push_saves_exactly_its_pending_ref_holding_its_one_run() {
 
 #[test]
 fn repushing_the_same_run_is_a_no_op_success() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("remote.git");
-    repository(&repo);
-    let delta = dir.path().join("delta.sqlite");
-    record(&delta, "branch");
-    pending(&repo, &delta, "push", "refs/heads/feature").success();
-    let before = greenshift_refs(&repo);
-    let output = pending(&repo, &delta, "push", "refs/heads/feature")
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    assert_eq!(greenshift_refs(&repo), before);
-    assert_eq!(String::from_utf8(output).unwrap().trim(), before[0].1);
+    // A save repeated within the same second builds the very same commit,
+    // which Git reports as already up to date rather than lease-rejected;
+    // one in a later second takes the lease-rejected path. Either way the
+    // run was already saved, so each save starts on a fresh second and the
+    // second save must say so.
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("remote.git");
+        repository(&repo);
+        let delta = dir.path().join("delta.sqlite");
+        record(&delta, "branch");
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_nanos(
+            1_000_000_000 - u64::from(since_epoch.subsec_nanos()),
+        ));
+        pending(&repo, &delta, "push", "refs/heads/feature").success();
+        let before = greenshift_refs(&repo);
+        let output = pending(&repo, &delta, "push", "refs/heads/feature")
+            .success()
+            .stderr(predicates::str::contains("already holds this run"))
+            .get_output()
+            .stdout
+            .clone();
+        assert_eq!(greenshift_refs(&repo), before);
+        assert_eq!(String::from_utf8(output).unwrap().trim(), before[0].1);
+    }
 }
 
 #[test]
