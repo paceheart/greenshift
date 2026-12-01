@@ -243,6 +243,14 @@ fn only_branch_pushes_may_save_a_pending_run() {
             .code(2)
             .stderr(predicates::str::contains("only branch pushes"));
     }
+    // A CI job that does not say what it is for is not a branch push either.
+    for unset in ["GITHUB_EVENT_NAME", "GITHUB_REF"] {
+        pending_with(&repo, &delta, "push", "refs/heads/feature", |command| {
+            command.env_remove(unset);
+        })
+        .code(2)
+        .stderr(predicates::str::contains("only branch pushes"));
+    }
     assert_eq!(greenshift_refs(&repo), vec![]);
 }
 

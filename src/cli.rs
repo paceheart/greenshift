@@ -805,6 +805,16 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
     init::apply(root, &actions)
 }
 
+/// The ref a forge's push event is for (`GITHUB_REF` when
+/// `GITHUB_EVENT_NAME` is `push`); `None` for any other event.
+fn pushed_ref() -> Option<String> {
+    if std::env::var("GITHUB_EVENT_NAME").ok().as_deref() == Some("push") {
+        std::env::var("GITHUB_REF").ok()
+    } else {
+        None
+    }
+}
+
 fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<ExitCode> {
     let location = match &args.operation {
         HistoryCommand::Restore(options) => &options.location,
@@ -824,11 +834,13 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
             eprintln!("greenshift: usage error: publishing history from pull requests is refused");
             return Ok(ExitCode::from(2));
         }
+        let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true");
+        let pushed = pushed_ref();
         if options.pending {
-            if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true")
-                && (std::env::var("GITHUB_EVENT_NAME").ok().as_deref() != Some("push")
-                    || !std::env::var("GITHUB_REF")
-                        .is_ok_and(|reference| reference.starts_with("refs/heads/")))
+            if in_actions
+                && !pushed
+                    .as_deref()
+                    .is_some_and(|reference| reference.starts_with("refs/heads/"))
             {
                 eprintln!("greenshift: usage error: only branch pushes may save pending history");
                 return Ok(ExitCode::from(2));
@@ -843,7 +855,7 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                     "greenshift: ⚠ --default-branch governs canonical publishing only; ignored with --pending"
                 );
             }
-        } else if std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true") {
+        } else if in_actions {
             let Some(branch) = options
                 .default_branch
                 .as_deref()
@@ -852,10 +864,7 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                 eprintln!("greenshift: usage error: CI publishing requires --default-branch");
                 return Ok(ExitCode::from(2));
             };
-            if std::env::var("GITHUB_EVENT_NAME").ok().as_deref() != Some("push")
-                || std::env::var("GITHUB_REF").ok().as_deref()
-                    != Some(&format!("refs/heads/{branch}"))
-            {
+            if pushed.as_deref() != Some(&format!("refs/heads/{branch}")) {
                 eprintln!(
                     "greenshift: usage error: only default-branch pushes may publish history"
                 );
