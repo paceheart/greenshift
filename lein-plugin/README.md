@@ -4,9 +4,6 @@ A Leiningen plugin that runs [greenshift](../README.md):
 `lein greenshift <args>` runs `greenshift <args>` in the project's root,
 downloading the pinned greenshift release the first time.
 
-**Not yet published to Clojars.** Until it is, install it from this
-directory with `lein install`.
-
 ## Install
 
 In `project.clj` (or a profile in `~/.lein/profiles.clj`):

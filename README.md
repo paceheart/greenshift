@@ -802,7 +802,7 @@ written, with nothing written, and 2 for a usage error.
 The [lein-greenshift](lein-plugin/README.md) plugin runs greenshift as a
 lein task, `lein greenshift <args>`, with no separate install: it
 downloads the pinned release and checks it against a SHA-256 pinned in
-the plugin. It is not yet published to Clojars.
+the plugin. It is on Clojars as `org.clojars.paceheart/lein-greenshift`.
 
 ```clojure
 :plugins [[org.clojars.paceheart/lein-greenshift "0.7.0"]]
