@@ -737,6 +737,19 @@ impl Store {
     }
 }
 
+impl Store {
+    /// How many runs the store holds from each source, by source.
+    pub fn run_sources(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        self.conn
+            .prepare("SELECT source, count(*) FROM runs GROUP BY source ORDER BY source")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(sqlite_err(&self.path))
+    }
+}
+
 /// Insert only within the caller's transaction, preserving random execution
 /// identities and the same aggregate semantics for both recording paths.
 fn insert_run(

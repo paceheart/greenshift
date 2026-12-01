@@ -708,3 +708,102 @@ fn a_bad_inventory_creates_no_store() {
     assert_eq!(stdout(&out), "");
     assert!(!h.dir.path().join("new").exists(), "the store was created");
 }
+
+/// A plan of [`NOW`] on `h` with `args`: status `warning`, history
+/// `error`, every test rich, exit 0, and `why` alone on stderr.
+fn assert_fallback(h: &History, args: &[&str], why: &str) {
+    let out = h.plan(&inventory(NOW), args).success();
+    let (status, history, plan) = read_plan(&stdout(&out));
+    assert_eq!((status.as_str(), history.as_str()), ("warning", "error"));
+    assert_eq!(plan.0, owned(NOW));
+    assert!(plan.1.is_empty(), "{plan:?}");
+    assert_eq!(stderr(&out), format!("greenshift: warning: {why}\n"));
+}
+
+/// A store with runs, but none from the `--source` chosen: most likely a
+/// mistyped source, so it is not taken for a fresh store.
+#[test]
+fn a_store_with_runs_but_none_from_the_source_is_a_warning() {
+    let h = history();
+    let store = h.db.display();
+    assert_fallback(
+        &h,
+        &["--source", "jnuit"],
+        &format!(
+            r#"history store {store} has 3 runs but none from source "jnuit"; it has runs from "junit""#
+        ),
+    );
+    assert_fallback(
+        &h,
+        &["--source", "a", "--source", "b\u{1b}[31m"],
+        &format!(
+            r#"history store {store} has 3 runs but none from sources "a", "b\u{{1b}}[31m"; it has runs from "junit""#
+        ),
+    );
+    // One source in the store is enough.
+    groups(&stdout(
+        &h.plan(&inventory(NOW), &["--source", "jnuit", "--source", "junit"])
+            .success(),
+    ));
+}
+
+/// Every source the store has runs from is named, once each.
+#[test]
+fn a_store_with_runs_from_several_other_sources_names_them_all() {
+    let mut h = History::new();
+    h.ingest(&[("kit", "a", false)]);
+    let file = h.dir.path().join("other.xml");
+    std::fs::write(&file, junit(&[("kit", "a", false)])).unwrap();
+    for (commit, source) in [("bbbbbbb", "nextest"), ("ccccccc", "nextest")] {
+        greenshift()
+            .arg("ingest")
+            .arg("--db")
+            .arg(&h.db)
+            .args(["--commit", commit, "--source", source])
+            .arg(&file)
+            .assert()
+            .success();
+    }
+    assert_fallback(
+        &h,
+        &["--source", "lein"],
+        &format!(
+            r#"history store {} has 3 runs but none from source "lein"; it has runs from "junit", "nextest""#,
+            h.db.display()
+        ),
+    );
+}
+
+/// No run at all is no history yet, whatever the source: `ok`.
+#[test]
+fn a_store_with_no_runs_is_ok_whatever_the_source() {
+    let mut h = History::new();
+    h.db = h.dir.path().join("new/history.sqlite");
+    for _ in 0..2 {
+        // Missing, then created empty.
+        let out = h.plan(&inventory(NOW), &["--source", "jnuit"]).success();
+        let plan = groups(&stdout(&out));
+        assert_eq!(plan.0, owned(NOW));
+        assert_eq!(stderr(&out), "no history: run the full suite\n");
+    }
+}
+
+/// Runs from the source, none of them full, are no history yet: the
+/// source is right, so `ok`.
+#[test]
+fn a_source_with_only_partial_runs_is_ok() {
+    let h = History::new();
+    let file = h.dir.path().join("partial.xml");
+    std::fs::write(&file, junit(&[("kit", "a", false)])).unwrap();
+    greenshift()
+        .arg("ingest")
+        .arg("--db")
+        .arg(&h.db)
+        .args(["--partial", "--source", "half"])
+        .arg(&file)
+        .assert()
+        .success();
+    let out = h.plan(&inventory(NOW), &["--source", "half"]).success();
+    groups(&stdout(&out));
+    assert_eq!(stderr(&out), "no history: run the full suite\n");
+}

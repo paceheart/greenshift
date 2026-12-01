@@ -142,7 +142,9 @@ pub enum HistoryState {
     /// empty.
     Ok,
     /// The store could not be created, read or used, so the plan was made
-    /// with no history: every test is rich.
+    /// with no history: every test is rich. A store with runs but none
+    /// from the chosen sources cannot be used either, as a mistyped
+    /// source is not a fresh store.
     Error,
 }
 
@@ -179,7 +181,9 @@ impl HistoryState {
 /// printed plan is never an error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// The plan came from usable history, or there was no history yet.
+    /// The plan came from usable history, or there was no history yet: no
+    /// store, a store with no runs, or no full run from the chosen
+    /// sources, which have runs.
     Ok,
     /// The plan fell back to every test rich; stderr names why.
     Warning,

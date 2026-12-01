@@ -1129,11 +1129,13 @@ pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
 /// by suite and name, as one line of JSON. A missing store is created
 /// empty, through [`Store::open`]; an existing one is only read. With no
 /// history there are no lines, so every test is rich. A store that cannot
-/// be created or read is no history too: the plan's `status` is `warning`
-/// and its `history` `error`, stderr names the error as a warning
-/// (`greenshift: warning: ...`), and it still exits 0, so a broken store
-/// never stops the tests from running. The inventory is read first, so a
-/// bad one fails, with nothing printed, before the store is touched.
+/// be created or read is no history too, as is one with runs but none
+/// from the chosen sources (a mistyped `--source`, most likely): the
+/// plan's `status` is `warning` and its `history` `error`, stderr names
+/// the cause as a warning (`greenshift: warning: ...`), and it still
+/// exits 0, so a broken store never stops the tests from running. The
+/// inventory is read first, so a bad one fails, with nothing printed,
+/// before the store is touched.
 pub fn plan(args: &PlanArgs) -> anyhow::Result<ExitCode> {
     let tests = read_inventory(&args.inventory, plan::parse_inventory)?;
     let (history, groups) = plan_groups(&args.select, &tests)?;
@@ -1212,15 +1214,73 @@ fn run_lein_with_control(
 
 /// The history `plan` reads. A missing store is created, and its history
 /// read through the same connection: none, unless another process wrote
-/// runs to it after the check found it missing.
+/// runs to it after the check found it missing. A store with runs but
+/// none from the chosen sources is a [`NoRunFromSource`] error, not no
+/// history, so a mistyped `--source` is not taken for a fresh store.
 fn plan_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     // Only a store known to be missing is created; any other trouble
     // finding it is left to the read below to name.
-    if matches!(args.db.try_exists(), Ok(false)) {
-        return Ok(Store::open(&args.db)?.history(&args.source)?);
+    let store = if matches!(args.db.try_exists(), Ok(false)) {
+        Some(Store::open(&args.db)?)
+    } else {
+        Store::open_read_only(&args.db)?
+    };
+    let Some(store) = store else {
+        return Ok(Default::default());
+    };
+    let history = store.history(&args.source)?;
+    if !args.source.is_empty() && history.runs().is_empty() {
+        let stored = store.run_sources()?;
+        if !stored.is_empty() {
+            return Err(NoRunFromSource {
+                db: Tainted::from(args.db.as_path()),
+                runs: stored.iter().map(|(_, runs)| runs).sum(),
+                chosen: args.source.iter().map(Tainted::raw).collect(),
+                stored: stored
+                    .into_iter()
+                    .map(|(source, _)| Tainted::raw(source))
+                    .collect(),
+            }
+            .into());
+        }
     }
-    read_history(args)
+    Ok(history)
 }
+
+/// A store with runs, none of them from the sources chosen: most likely a
+/// mistyped `--source`.
+#[derive(Debug)]
+struct NoRunFromSource {
+    db: Tainted,
+    runs: i64,
+    chosen: Vec<Tainted>,
+    stored: Vec<Tainted>,
+}
+
+impl std::fmt::Display for NoRunFromSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let quoted = |sources: &[Tainted]| {
+            sources
+                .iter()
+                .map(|source| format!("\"{source}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        write!(
+            f,
+            "history store {} has {} run{} but none from source{} {}; it has runs from {}",
+            self.db,
+            self.runs,
+            if self.runs == 1 { "" } else { "s" },
+            plural(self.chosen.len()),
+            quoted(&self.chosen),
+            quoted(&self.stored)
+        )
+    }
+}
+
+impl std::error::Error for NoRunFromSource {}
 
 /// Read the inventory at `path` (`-` for stdin) and `parse` it, with any
 /// error naming the inventory.
