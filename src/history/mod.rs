@@ -855,7 +855,8 @@ impl Remote {
                 Ok(()) => folded.push((reference.to_owned(), oid.to_owned())),
                 Err(err) if err.is_cancelled() => return Err(err),
                 Err(err) => eprintln!(
-                    "greenshift: ⚠ pending history {reference} was skipped and left in place: {err}"
+                    "greenshift: ⚠ pending history {} was skipped and left in place: {err}",
+                    crate::tainted::Tainted::raw(reference)
                 ),
             }
         }

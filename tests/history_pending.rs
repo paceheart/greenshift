@@ -1199,3 +1199,29 @@ fn a_pending_run_replaying_reports_already_in_history_is_warned_of() {
         sorted([history_ids(&baseline), history_ids(&main)].concat())
     );
 }
+
+/// A pending ref's name comes from whoever pushed it, so the warning that
+/// skips it shows the name escaped.
+#[test]
+fn a_skipped_pending_ref_name_is_shown_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let commit = object_at(&repo, &format!("refs/greenshift/pending/{good}"));
+    git(
+        &repo,
+        &[
+            "update-ref",
+            "refs/greenshift/pending/\u{202e}evil",
+            &commit,
+        ],
+    );
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(
+            r"⚠ pending history refs/greenshift/pending/\u{202e}evil was skipped",
+        ));
+}
