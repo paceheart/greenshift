@@ -474,6 +474,14 @@ fn delta_history_artifact_that_cannot_be_removed_warns_but_the_run_still_succeed
         1,
         "{err}"
     );
+    // The same sidecar that blocked the clear also blocks the export that
+    // follows it, by the same destination rule; name both warnings so a
+    // regression that silences or duplicates either is caught.
+    assert_eq!(
+        err.matches("could not export history artifact").count(),
+        1,
+        "{err}"
+    );
     assert_eq!(p.runs().len(), 1, "{err}");
     assert_eq!(
         std::fs::read(&artifact).unwrap(),

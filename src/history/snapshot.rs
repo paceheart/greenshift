@@ -126,8 +126,13 @@ fn schema(conn: &Connection) -> Result<Vec<SchemaObject>, SnapshotError> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The suffixes SQLite appends to a database's own path to name the
+/// sidecar files that hold part of its live state: the write-ahead log,
+/// its shared-memory index, and a rollback journal.
+pub(crate) const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
 pub(crate) fn check_sidecars(path: &Path) -> Result<(), SnapshotError> {
-    for suffix in ["-wal", "-shm", "-journal"] {
+    for suffix in SIDECAR_SUFFIXES {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
         match std::fs::symlink_metadata(Path::new(&sidecar)) {

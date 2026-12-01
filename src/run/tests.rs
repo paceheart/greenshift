@@ -308,3 +308,19 @@ fn names_store_file_covers_the_sidecars_of_a_symlinked_stores_target() {
     }
     assert!(!names_store_file(&real.join("delta.sqlite"), &db));
 }
+
+/// A bare `--db`/`--history-artifact` pair (no directory component, both
+/// resolved against the current directory) must still be matched by the
+/// sidecar-by-name guard: `Path::parent` is `Some("")`, not `None`, for a
+/// single-component relative path, so the directory comparison must fall
+/// back to `.` on both sides rather than silently stop matching.
+#[test]
+fn names_store_file_matches_sidecar_names_with_no_directory_component() {
+    let db = PathBuf::from("history.sqlite");
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("history.sqlite{suffix}"));
+        assert!(names_store_file(&sidecar, &db), "{suffix}");
+    }
+    let unrelated = PathBuf::from("delta.sqlite-wal");
+    assert!(!names_store_file(&unrelated, &db));
+}

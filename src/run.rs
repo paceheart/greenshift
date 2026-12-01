@@ -420,14 +420,16 @@ fn names_store_file(path: &Path, db: &Path) -> bool {
     };
     let resolved = std::fs::canonicalize(db).ok();
     std::iter::once(db).chain(resolved.as_deref()).any(|db| {
-        ["-wal", "-shm", "-journal"].iter().any(|suffix| {
-            let mut sidecar = db.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            let sidecar = PathBuf::from(sidecar);
-            same_file(path, &sidecar)
-                || (path.file_name() == sidecar.file_name()
-                    && same_file(&directory(path), &directory(&sidecar)))
-        })
+        crate::history::snapshot::SIDECAR_SUFFIXES
+            .iter()
+            .any(|suffix| {
+                let mut sidecar = db.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar = PathBuf::from(sidecar);
+                same_file(path, &sidecar)
+                    || (path.file_name() == sidecar.file_name()
+                        && same_file(&directory(path), &directory(&sidecar)))
+            })
     })
 }
 
