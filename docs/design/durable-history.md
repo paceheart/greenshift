@@ -161,6 +161,10 @@ checks out or executes test output; only a checksummed release binary parses a
 single data artifact. Publication is only for pushes to the configured default
 branch, never pull requests (including `pull_request_target`). The CLI repeats
 that policy for CI invocations and requires `--default-branch` there.
+`publish --pending` is the one exception: in CI it saves from a push to any
+branch, so a job that runs it holds write access to the history remote on
+every branch push, not only the default branch's (no stock workflow runs it
+yet); pull requests stay refused.
 
 The parser accepts only known supported schema versions/application id, disallows extra
 views/triggers/tables/indexes, verifies integrity and foreign keys, checks types,

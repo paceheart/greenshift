@@ -20,7 +20,7 @@ mod outcome;
 pub mod snapshot;
 pub use outcome::{GroupOverlap, MergeReport, PendingOutcome, PublishOutcome, RestoreOutcome};
 
-/// The portable history protocol's sole reference.
+/// The portable history protocol's canonical reference.
 pub const HISTORY_REF: &str = "refs/greenshift/history";
 /// Where a branch run is saved as pending history, under its run's history id.
 pub const PENDING_REF_PREFIX: &str = "refs/greenshift/pending/";
