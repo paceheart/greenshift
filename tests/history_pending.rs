@@ -987,6 +987,49 @@ fn a_pending_ref_moved_before_the_push_is_retried_and_folded() {
     );
 }
 
+/// Canonical history moved after the push's ref advertisement: the remote
+/// fails the whole atomic push, and the publish retries.
+#[cfg(unix)]
+#[test]
+fn a_compare_and_swap_lost_on_the_remote_during_an_atomic_push_is_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let tree = object_at(&repo, "refs/greenshift/history^{tree}");
+    let moved = String::from_utf8(git(&repo, &["commit-tree", &tree, "-m", "competitor"])).unwrap();
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nif mkdir \"$GIT_DIR/raced\" 2>/dev/null; then\n env -u GIT_QUARANTINE_PATH git update-ref refs/greenshift/history {}\nfi\n",
+            moved.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let stdout = publish(&repo, &main).success().get_output().stdout.clone();
+    assert!(repo.join("raced").is_dir());
+    assert_eq!(
+        String::from_utf8(stdout).unwrap().trim(),
+        object_at(&repo, "refs/greenshift/history")
+    );
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
 /// A pending snapshot in write-ahead-log mode leaves SQLite sidecars where
 /// it was read; the pending refs listed after it must still fold.
 #[test]

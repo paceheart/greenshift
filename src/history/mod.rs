@@ -516,7 +516,8 @@ impl Remote {
                         && (line.ends_with("\t[rejected] (stale info)")
                             || line.ends_with("\t[remote rejected] (failed to update ref)")
                             || line.ends_with("\t[remote rejected] (incorrect old value provided)")
-                            || line.ends_with("\t[remote rejected] (reference already exists)"))
+                            || line.ends_with("\t[remote rejected] (reference already exists)")
+                            || line.ends_with("\t[remote rejected] (atomic transaction failed)"))
                 })
             });
             return Err(HistoryError::Git {
