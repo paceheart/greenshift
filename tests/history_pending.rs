@@ -101,16 +101,28 @@ fn runs_at(repo: &Path, reference: &str, scratch: &Path) -> Vec<String> {
 /// `history publish --pending` of `db` to `repo`, as a CI job on `event`
 /// for `git_ref` would run it.
 fn pending(repo: &Path, db: &Path, event: &str, git_ref: &str) -> assert_cmd::assert::Assert {
-    assert_cmd::Command::cargo_bin("greenshift")
-        .unwrap()
+    pending_with(repo, db, event, git_ref, |_| {})
+}
+
+/// [`pending`], with `adjust` applied to the command before it runs.
+fn pending_with(
+    repo: &Path,
+    db: &Path,
+    event: &str,
+    git_ref: &str,
+    adjust: impl FnOnce(&mut assert_cmd::Command),
+) -> assert_cmd::assert::Assert {
+    let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
+    command
         .env("GITHUB_ACTIONS", "true")
         .env("GITHUB_EVENT_NAME", event)
         .env("GITHUB_REF", git_ref)
         .args(["history", "publish", "--pending", "--remote"])
         .arg(repo)
         .arg("--db")
-        .arg(db)
-        .assert()
+        .arg(db);
+    adjust(&mut command);
+    command.assert()
 }
 
 #[test]
@@ -386,4 +398,73 @@ fn canonical_only_options_are_ignored_with_a_warning() {
         .stderr(predicates::str::contains("--default-branch"));
     assert!(!cache.exists());
     assert_eq!(greenshift_refs(&repo).len(), 1);
+}
+
+/// Storage trouble during a pending save warns and leaves the job's exit
+/// status alone, as for every other history operation; only policy
+/// refusals (2) and an occupied pending ref (1) fail it.
+#[cfg(unix)]
+#[test]
+fn storage_failures_while_saving_warn_and_succeed_without_a_ref() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let missing = dir.path().join("missing.sqlite");
+    let garbage = dir.path().join("garbage.sqlite");
+    std::fs::write(&garbage, b"not a database").unwrap();
+    for (remote, artifact) in [
+        (repo.as_path(), missing.as_path()),
+        (repo.as_path(), garbage.as_path()),
+        (dir.path().join("absent.git").as_path(), delta.as_path()),
+    ] {
+        pending(remote, artifact, "push", "refs/heads/feature")
+            .success()
+            .stdout("")
+            .stderr(predicates::str::contains("⚠"));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+
+    // The remote refuses the push outright, not for its lease.
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature")
+        .success()
+        .stdout("")
+        .stderr(predicates::str::contains("git operation failed"));
+    std::fs::remove_file(&hook).unwrap();
+    assert_eq!(greenshift_refs(&repo), vec![]);
+
+    // The lease is rejected, yet the ref is gone when looked up again: there
+    // is nothing to compare, so the push failure itself is what is reported.
+    let wrapper = dir.path().join("bin");
+    std::fs::create_dir(&wrapper).unwrap();
+    std::fs::write(
+        wrapper.join("git"),
+        "#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then\n  printf '!\\tx:refs/greenshift/pending/x\\t[rejected] (stale info)\\n'\n  exit 1\n fi\ndone\nexec \"$REAL_GIT\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper.join("git"), std::fs::Permissions::from_mode(0o700))
+        .unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(real.status.success());
+    let real_git = String::from_utf8(real.stdout).unwrap();
+    pending_with(&repo, &delta, "push", "refs/heads/feature", |command| {
+        command
+            .env(
+                "PATH",
+                format!("{}:{}", wrapper.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("REAL_GIT", real_git.trim());
+    })
+    .success()
+    .stdout("")
+    .stderr(predicates::str::contains("git operation failed"));
+    assert_eq!(greenshift_refs(&repo), vec![]);
 }
