@@ -199,7 +199,7 @@ fn an_empty_inventory_plans_nothing() {
     assert!(plan.rich().is_empty() && plan.poor().is_empty());
     assert_eq!(
         plan.to_json(HistoryState::Ok),
-        r#"{"history":"ok","rich":[],"poor":[]}"#
+        r#"{"status":"ok","history":"ok","rich":[],"poor":[]}"#
     );
 }
 
@@ -261,17 +261,17 @@ fn json_has_rich_then_poor_on_one_line() {
     let lines = stored.lines();
     assert_eq!(
         plan(&lines, &inventory).to_json(HistoryState::Ok),
-        r#"{"history":"ok","rich":[{"suite":"","name":"r"}],"poor":[{"suite":"s","name":"p"}]}"#
+        r#"{"status":"ok","history":"ok","rich":[{"suite":"","name":"r"}],"poor":[{"suite":"s","name":"p"}]}"#
     );
 }
 
 #[test]
-fn json_names_the_history_state_first() {
+fn json_names_the_status_then_the_history_state_first() {
     let inventory = [id("s", "r")];
     let plan = plan(&[], &inventory);
     assert_eq!(
         plan.to_json(HistoryState::Error),
-        r#"{"history":"error","rich":[{"suite":"s","name":"r"}],"poor":[]}"#
+        r#"{"status":"warning","history":"error","rich":[{"suite":"s","name":"r"}],"poor":[]}"#
     );
 }
 
@@ -279,6 +279,18 @@ fn json_names_the_history_state_first() {
 fn a_history_state_displays_as_the_plan_writes_it() {
     assert_eq!(HistoryState::Ok.to_string(), "ok");
     assert_eq!(HistoryState::Error.to_string(), "error");
+}
+
+#[test]
+fn usable_history_is_ok_and_a_fallback_is_a_warning() {
+    assert_eq!(HistoryState::Ok.status(), Status::Ok);
+    assert_eq!(HistoryState::Error.status(), Status::Warning);
+}
+
+#[test]
+fn a_status_displays_as_the_plan_writes_it() {
+    assert_eq!(Status::Ok.to_string(), "ok");
+    assert_eq!(Status::Warning.to_string(), "warning");
 }
 
 #[test]

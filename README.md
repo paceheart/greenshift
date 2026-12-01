@@ -311,16 +311,29 @@ a poor group, to run after.
 It prints one line of JSON:
 
 ```
-{"history":"ok","rich":[{"suite":"…","name":"…"},…],"poor":[{"suite":"…","name":"…"},…]}
+{"status":"ok","history":"ok","rich":[{"suite":"…","name":"…"},…],"poor":[{"suite":"…","name":"…"},…]}
 ```
 
-- **History.** `history` comes first, as it says how to read the groups.
-  It is `ok` when the store was read, with or without runs, or was
-  missing and has just been created empty (with its directory, as
-  `ingest` would). It is `error` when the store could not be used: it
-  was missing and could not be created, or it exists but cannot be read,
-  is corrupt, or is not a greenshift store. An existing store is only
-  read, never migrated or written.
+- **Status.** `status` comes first, as it says how far to trust the
+  groups. It is `ok` when the plan came from usable history, or there
+  was none yet (a store with no runs, or one just created). It is
+  `warning` when the plan fell back to every inventory test rich because
+  the store could not be used (`history` is `error`); stderr names the
+  cause as `greenshift: warning: <cause>`. A store with runs but none
+  from the `--source` given is `warning` too, so a mistyped source does
+  not look like a fresh store; stderr then says, for instance,
+  `greenshift: warning: history store PATH has 3 runs but none from
+  source "jnuit"; it has runs from "junit"`. A plan that cannot be made
+  at all prints nothing and exits 1 (see Exit status), so a printed plan
+  is never `error`.
+- **History.** `history` comes next, and says why. It is `ok` when the
+  store was read, with or without runs, or was missing and has just
+  been created empty (with its directory, as `ingest` would). It is
+  `error` when the store could not be used: it was missing and could not
+  be created; it exists but cannot be read, is corrupt, or is not a
+  greenshift store; or it has runs but none from the `--source` given.
+  Runs from that source but none of them full are no history yet, and
+  `ok`. An existing store is only read, never migrated or written.
 - **Tests.** A test is its `suite` and `name`, both required strings
   (the suite may be empty), compared exactly with the store's suite and
   name as ingested. Other members are ignored, blank lines are skipped,
@@ -352,14 +365,15 @@ It prints one line of JSON:
 With no history (where `select` exits 2) there is no poor test, so every
 inventory test is rich; stderr still says `no history: run the full
 suite`. With `history` `error` every inventory test is rich too, and
-stderr names the error instead, so a store greenshift cannot use slows
-the tests down but never stops them. An empty inventory prints
-`{"history":"ok","rich":[],"poor":[]}`.
+stderr names the error instead, as `greenshift: warning: <cause>`, so a
+store greenshift cannot use slows the tests down but never stops them.
+`greenshift: error:` is kept for errors that stop the command. An empty
+inventory prints `{"status":"ok","history":"ok","rich":[],"poor":[]}`.
 
 Exit status:
 
 - 0: the plan was printed, with or without history, and whether
-  `history` is `ok` or `error`. stderr names any store error, and any
+  `status` is `ok` or `warning`. stderr names any store error, and any
   `--coverage` or `--confidence` threshold never reached, as for
   `select`.
 - 1: the inventory could not be used, and nothing is printed to stdout:
@@ -367,6 +381,21 @@ Exit status:
   `suite` and `name` (stderr names the line). No line is skipped, as a
   skipped test would be in neither group.
 - 2: a usage error, such as no `--inventory`.
+
+In CI, run the plan's groups whatever its `status`, and turn `warning`
+into an annotation, so a fallback shows as ⚠️ rather than ✅. On GitHub
+and Forgejo Actions, `::warning::` does that:
+
+```sh
+greenshift plan --inventory inventory.jsonl > plan.json
+if [ "$(jq -r .status plan.json)" = warning ]; then
+  echo '::warning::⚠ greenshift plan fell back to running every test as rich; see the step log'
+fi
+# run jq -c '.rich[]' plan.json, then jq -c '.poor[]' plan.json
+```
+
+The step fails if `plan` exits nonzero, as it does when the inventory
+cannot be used, so no `error` status needs handling.
 
 ## Run nextest
 
@@ -394,9 +423,10 @@ greenshift run nextest --commit "$(git rev-parse HEAD)" -- --no-fail-fast
   inventory, with `select`'s options. Only runs from `--source` are read
   (default `nextest`), and the run is recorded as from it. A missing
   store is created empty, so every test is rich and stderr says
-  `no history: run the full suite`. A store that cannot be read is named
-  on stderr, followed by `greenshift: running every test as rich`, and
-  every test is rich.
+  `no history: run the full suite`. A store that cannot be read, or that
+  has runs but none from `--source`, is named on stderr as
+  `greenshift: warning: <cause>`, followed by
+  `greenshift: running every test as rich`, and every test is rich.
 - **Run.** Each group runs as `cargo nextest run -E <filterset>`, the
   filterset naming the group's tests one by one, rich first. The poor
   group runs whether or not the rich group failed. An empty group does

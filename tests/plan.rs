@@ -151,13 +151,14 @@ fn stderr(assert: &assert_cmd::assert::Assert) -> String {
 
 type Groups = (Vec<(String, String)>, Vec<(String, String)>);
 
-/// The history state of a plan, and its rich and poor groups as
-/// `(suite, name)`s.
-fn read_plan(out: &str) -> (String, Groups) {
+/// The status and history state of a plan, and its rich and poor groups
+/// as `(suite, name)`s. The status is `ok` exactly when the history state
+/// is, and `warning` exactly when it is `error`.
+fn read_plan(out: &str) -> (String, String, Groups) {
     assert!(out.ends_with('\n') && out.lines().count() == 1, "{out:?}");
     assert!(
-        out.starts_with(r#"{"history":"#),
-        "history is not first: {out}"
+        out.starts_with(r#"{"status":"#),
+        "status is not first: {out}"
     );
     let plan: serde_json::Value = serde_json::from_str(out).unwrap();
     let group = |key: &str| {
@@ -173,17 +174,26 @@ fn read_plan(out: &str) -> (String, Groups) {
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(plan.as_object().unwrap().len(), 3, "{out}");
-    let history = plan["history"]
-        .as_str()
-        .unwrap_or_else(|| panic!("no history string: {out}"))
-        .to_owned();
-    (history, (group("rich"), group("poor")))
+    assert_eq!(plan.as_object().unwrap().len(), 4, "{out}");
+    let string = |key: &str| {
+        plan[key]
+            .as_str()
+            .unwrap_or_else(|| panic!("no {key} string: {out}"))
+            .to_owned()
+    };
+    let (status, history) = (string("status"), string("history"));
+    let paired = [("ok", "ok"), ("warning", "error")];
+    assert!(
+        paired.contains(&(status.as_str(), history.as_str())),
+        "{out}"
+    );
+    (status, history, (group("rich"), group("poor")))
 }
 
-/// The rich and poor groups of a plan whose history is `ok`.
+/// The rich and poor groups of a plan whose status and history are `ok`.
 fn groups(out: &str) -> Groups {
-    let (history, groups) = read_plan(out);
+    let (status, history, groups) = read_plan(out);
+    assert_eq!(status, "ok", "{out}");
     assert_eq!(history, "ok", "{out}");
     groups
 }
@@ -325,7 +335,7 @@ fn an_empty_inventory_plans_nothing() {
         let out = h.plan(text, &["--min-runs", "3"]).success();
         assert_eq!(
             stdout(&out),
-            "{\"history\":\"ok\",\"rich\":[],\"poor\":[]}\n"
+            "{\"status\":\"ok\",\"history\":\"ok\",\"rich\":[],\"poor\":[]}\n"
         );
     }
 }
@@ -533,18 +543,19 @@ fn the_inventory_is_required() {
     assert_eq!(stdout(&out), "");
 }
 
-/// A plan of [`NOW`] on a store `h` cannot use: history `error`, every
-/// test rich, exit 0, and one line on stderr naming the error, which
-/// says `why`.
+/// A plan of [`NOW`] on a store `h` cannot use: status `warning`, history
+/// `error`, every test rich, exit 0, and one line on stderr naming the
+/// error as a warning, as the plan goes on, which says `why`.
 fn assert_store_error(h: &History, why: &str) {
     let out = h.plan(&inventory(NOW), &["--min-runs", "1"]).success();
-    let (history, plan) = read_plan(&stdout(&out));
+    let (status, history, plan) = read_plan(&stdout(&out));
+    assert_eq!(status, "warning");
     assert_eq!(history, "error");
     assert_eq!(plan.0, owned(NOW));
     assert!(plan.1.is_empty(), "{plan:?}");
     let err = stderr(&out);
     assert!(
-        err.starts_with("greenshift: error: ") && err.ends_with('\n') && err.lines().count() == 1,
+        err.starts_with("greenshift: warning: ") && err.ends_with('\n') && err.lines().count() == 1,
         "{err}"
     );
     assert!(err.contains(why), "{why:?} not in {err}");
@@ -696,4 +707,103 @@ fn a_bad_inventory_creates_no_store() {
     let out = h.plan("not json\n", &[]).failure().code(1);
     assert_eq!(stdout(&out), "");
     assert!(!h.dir.path().join("new").exists(), "the store was created");
+}
+
+/// A plan of [`NOW`] on `h` with `args`: status `warning`, history
+/// `error`, every test rich, exit 0, and `why` alone on stderr.
+fn assert_fallback(h: &History, args: &[&str], why: &str) {
+    let out = h.plan(&inventory(NOW), args).success();
+    let (status, history, plan) = read_plan(&stdout(&out));
+    assert_eq!((status.as_str(), history.as_str()), ("warning", "error"));
+    assert_eq!(plan.0, owned(NOW));
+    assert!(plan.1.is_empty(), "{plan:?}");
+    assert_eq!(stderr(&out), format!("greenshift: warning: {why}\n"));
+}
+
+/// A store with runs, but none from the `--source` chosen: most likely a
+/// mistyped source, so it is not taken for a fresh store.
+#[test]
+fn a_store_with_runs_but_none_from_the_source_is_a_warning() {
+    let h = history();
+    let store = h.db.display();
+    assert_fallback(
+        &h,
+        &["--source", "jnuit"],
+        &format!(
+            r#"history store {store} has 3 runs but none from source "jnuit"; it has runs from "junit""#
+        ),
+    );
+    assert_fallback(
+        &h,
+        &["--source", "a", "--source", "b\u{1b}[31m"],
+        &format!(
+            r#"history store {store} has 3 runs but none from sources "a", "b\u{{1b}}[31m"; it has runs from "junit""#
+        ),
+    );
+    // One source in the store is enough.
+    groups(&stdout(
+        &h.plan(&inventory(NOW), &["--source", "jnuit", "--source", "junit"])
+            .success(),
+    ));
+}
+
+/// Every source the store has runs from is named, once each.
+#[test]
+fn a_store_with_runs_from_several_other_sources_names_them_all() {
+    let mut h = History::new();
+    h.ingest(&[("kit", "a", false)]);
+    let file = h.dir.path().join("other.xml");
+    std::fs::write(&file, junit(&[("kit", "a", false)])).unwrap();
+    for (commit, source) in [("bbbbbbb", "nextest"), ("ccccccc", "nextest")] {
+        greenshift()
+            .arg("ingest")
+            .arg("--db")
+            .arg(&h.db)
+            .args(["--commit", commit, "--source", source])
+            .arg(&file)
+            .assert()
+            .success();
+    }
+    assert_fallback(
+        &h,
+        &["--source", "lein"],
+        &format!(
+            r#"history store {} has 3 runs but none from source "lein"; it has runs from "junit", "nextest""#,
+            h.db.display()
+        ),
+    );
+}
+
+/// No run at all is no history yet, whatever the source: `ok`.
+#[test]
+fn a_store_with_no_runs_is_ok_whatever_the_source() {
+    let mut h = History::new();
+    h.db = h.dir.path().join("new/history.sqlite");
+    for _ in 0..2 {
+        // Missing, then created empty.
+        let out = h.plan(&inventory(NOW), &["--source", "jnuit"]).success();
+        let plan = groups(&stdout(&out));
+        assert_eq!(plan.0, owned(NOW));
+        assert_eq!(stderr(&out), "no history: run the full suite\n");
+    }
+}
+
+/// Runs from the source, none of them full, are no history yet: the
+/// source is right, so `ok`.
+#[test]
+fn a_source_with_only_partial_runs_is_ok() {
+    let h = History::new();
+    let file = h.dir.path().join("partial.xml");
+    std::fs::write(&file, junit(&[("kit", "a", false)])).unwrap();
+    greenshift()
+        .arg("ingest")
+        .arg("--db")
+        .arg(&h.db)
+        .args(["--partial", "--source", "half"])
+        .arg(&file)
+        .assert()
+        .success();
+    let out = h.plan(&inventory(NOW), &["--source", "half"]).success();
+    groups(&stdout(&out));
+    assert_eq!(stderr(&out), "no history: run the full suite\n");
 }

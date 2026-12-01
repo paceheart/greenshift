@@ -11,8 +11,9 @@
 //! inventory tests that also failed with them (one, not every one).
 //!
 //! The inventory is JSON lines, one `{"suite": "...", "name": "..."}`
-//! object per test; the plan is one JSON object with a `history` state
-//! (see [`HistoryState`]) and `rich` and `poor` arrays of such objects.
+//! object per test; the plan is one JSON object with a `status` (see
+//! [`Status`]), a `history` state (see [`HistoryState`]) and `rich` and
+//! `poor` arrays of such objects.
 //! Names are compared and written raw, as stored.
 
 use std::collections::HashMap;
@@ -141,7 +142,9 @@ pub enum HistoryState {
     /// empty.
     Ok,
     /// The store could not be created, read or used, so the plan was made
-    /// with no history: every test is rich.
+    /// with no history: every test is rich. A store with runs but none
+    /// from the chosen sources cannot be used either, as a mistyped
+    /// source is not a fresh store.
     Error,
 }
 
@@ -161,12 +164,54 @@ impl std::fmt::Display for HistoryState {
     }
 }
 
+impl HistoryState {
+    /// The plan's `status` for this history state: [`Status::Ok`] when the
+    /// store could be used, [`Status::Warning`] when the plan fell back to
+    /// every test rich.
+    pub fn status(self) -> Status {
+        match self {
+            HistoryState::Ok => Status::Ok,
+            HistoryState::Error => Status::Warning,
+        }
+    }
+}
+
+/// How the plan went: the plan's `status`, its first member. A plan that
+/// could not be made at all prints nothing and exits nonzero, so a
+/// printed plan is never an error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// The plan came from usable history, or there was no history yet: no
+    /// store, a store with no runs, or no full run from the chosen
+    /// sources, which have runs.
+    Ok,
+    /// The plan fell back to every test rich; stderr names why.
+    Warning,
+}
+
+impl Status {
+    /// The status as the plan writes it: `ok` or `warning`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Ok => "ok",
+            Status::Warning => "warning",
+        }
+    }
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl Plan<'_> {
-    /// `{"history":"ok","rich":[{"suite":...,"name":...},...],"poor":[...]}`
-    /// on one line, members in that order: `history` comes first, as it
-    /// says how to read the groups. Strings are JSON-escaped, every control
-    /// and invisible character included, so the plan is one line and no
-    /// such character reaches a terminal raw.
+    /// `{"status":"ok","history":"ok","rich":[{"suite":...,"name":...},...],"poor":[...]}`
+    /// on one line, members in that order: `status`
+    /// ([`HistoryState::status`]) and `history` come first, as they say
+    /// how to read the groups. Strings are JSON-escaped, every control and
+    /// invisible character included, so the plan is one line and no such
+    /// character reaches a terminal raw.
     pub fn to_json(&self, history: HistoryState) -> String {
         let group = |tests: &[&InventoryTest]| {
             let tests: Vec<String> = tests
@@ -182,7 +227,8 @@ impl Plan<'_> {
             format!("[{}]", tests.join(","))
         };
         format!(
-            r#"{{"history":"{history}","rich":{},"poor":{}}}"#,
+            r#"{{"status":"{}","history":"{history}","rich":{},"poor":{}}}"#,
+            history.status(),
             group(self.rich()),
             group(self.poor())
         )

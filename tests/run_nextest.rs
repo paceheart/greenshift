@@ -456,9 +456,14 @@ fn a_store_that_cannot_be_read_still_runs_every_test() {
     let err = stderr(&out);
     // The tests' status, not the store's.
     assert_eq!(out.status.code(), Some(100), "{err}");
-    assert!(err.contains("greenshift: error: history store"), "{err}");
+    // The fallback is a warning, as the tests still run: the store's
+    // error, then what greenshift does instead.
+    let lines: Vec<&str> = err.lines().collect();
     assert!(
-        err.contains("greenshift: running every test as rich"),
+        lines.windows(2).any(|pair| {
+            pair[0].starts_with("greenshift: warning: history store ")
+                && pair[1] == "greenshift: running every test as rich"
+        }),
         "{err}"
     );
     assert!(err.contains("5 tests run: 4 passed, 1 failed"), "{err}");
@@ -575,4 +580,36 @@ fn junit_dir_keeps_each_file_and_a_copy_that_fails_changes_nothing_else() {
     for run in &runs {
         assert_eq!(run.results, every_test(&["gamma"]));
     }
+}
+
+#[test]
+fn a_store_with_runs_but_none_from_the_source_warns_and_runs_every_test() {
+    let p = Project::new();
+    let report = p.dir.path().join("report.xml");
+    std::fs::write(
+        &report,
+        r#"<testsuite name="gears"><testcase name="turns"/></testsuite>"#,
+    )
+    .unwrap();
+    Command::cargo_bin("greenshift")
+        .unwrap()
+        .args(["ingest", "--db"])
+        .arg(&p.db)
+        .arg(&report)
+        .assert()
+        .success();
+    let out = p.run(&["--min-runs", "1"], &[]);
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    let warning = format!(
+        "greenshift: warning: history store {} has 1 run but none from source \"nextest\"; \
+         it has runs from \"junit\"\ngreenshift: running every test as rich\n",
+        p.db.display()
+    );
+    assert!(err.contains(&warning), "{err}");
+    assert!(!err.contains("no history: run the full suite"), "{err}");
+    let runs = p.runs();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[1].source, "nextest");
+    assert_eq!(runs[1].results, every_test(&[]));
 }
