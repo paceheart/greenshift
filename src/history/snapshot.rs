@@ -502,23 +502,16 @@ pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), Sn
         .into_values()
         .find(|run| run.metadata.history_id.as_str() == history_id)
         .ok_or_else(|| invalid("no run with that id to export"))?;
-    // `run.results` is already in ascending test-key order (`load_runs` sorts
-    // every run that way), and each test appears in it at most once (the
-    // store keys `results` by run and test), so inserting each result's key
-    // into a fresh builder in this same order reproduces the canonical order
-    // a separate sort-then-insert pass would, while mapping each result's
-    // old dictionary-wide id directly to its new one as we go.
+    // `load_runs` sorts `run.results` by test key, so the run's own
+    // dictionary is built in key order.
     let mut builder = DictionaryBuilder::default();
-    let mut remap: HashMap<TestId, TestId> = HashMap::with_capacity(run.results.len());
     let mut results = Vec::with_capacity(run.results.len());
     for result in &run.results {
         let key = tests
             .get(result.test())
             .ok_or_else(|| invalid("result test missing from snapshot"))?;
-        let new_id = *remap
-            .entry(result.test())
-            .or_insert_with(|| builder.insert(key.clone()));
-        results.push(ResultRow::new(new_id, result.outcome(), result.duration()));
+        let test = builder.insert(key.clone());
+        results.push(ResultRow::new(test, result.outcome(), result.duration()));
     }
     run.results = results;
     let data = Data {
