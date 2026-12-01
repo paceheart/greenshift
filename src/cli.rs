@@ -1231,7 +1231,11 @@ fn plan_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     let history = store.history(&args.source)?;
     if !args.source.is_empty() && history.runs().is_empty() {
         let stored = store.run_sources()?;
-        if !stored.is_empty() {
+        // Counted after the history was read: a run from a chosen source
+        // that another process recorded in between makes this no history
+        // yet, not a mistyped source.
+        let chosen = |source: &String| args.source.contains(source);
+        if !stored.is_empty() && !stored.iter().any(|(source, _)| chosen(source)) {
             return Err(NoRunFromSource {
                 db: Tainted::from(args.db.as_path()),
                 runs: stored.iter().map(|(_, runs)| runs).sum(),
