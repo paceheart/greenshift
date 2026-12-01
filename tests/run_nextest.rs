@@ -2,7 +2,7 @@
 //! cargo-nextest, and checks what it ran and recorded. Needs
 //! cargo-nextest installed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 use assert_cmd::Command;
@@ -253,6 +253,254 @@ fn durable_restore_failure_still_runs_all_tests_and_exports_failed_results() {
         )
         .unwrap();
     assert_eq!((total, failed), (5, 1));
+}
+
+#[test]
+fn delta_history_artifact_holds_only_the_recorded_run_and_publishes_once() {
+    let p = Project::new();
+    assert!(p.run(&[], &[]).status.success());
+    let repo = p.dir.path().join("remote.git");
+    assert!(std::process::Command::new("git")
+        .args(["init", "--bare"])
+        .arg(&repo)
+        .output()
+        .unwrap()
+        .status
+        .success());
+    let remote = greenshift::history::Remote::new(repo.to_str().unwrap()).unwrap();
+    remote.publish(&p.db, None).unwrap();
+    let artifact = p.dir.path().join("delta.sqlite");
+    let out = p.run(
+        &[
+            "--branch",
+            "feat",
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+            "--",
+            "--no-fail-fast",
+        ],
+        &["gamma"],
+    );
+    assert_eq!(out.status.code(), Some(100), "{}", stderr(&out));
+    assert_eq!(p.runs().len(), 2);
+    greenshift::history::snapshot::validate(&artifact).unwrap();
+    let recorded: String = Connection::open(&p.db)
+        .unwrap()
+        .query_row("SELECT history_id FROM runs WHERE id=2", [], |r| r.get(0))
+        .unwrap();
+    let conn = Connection::open(&artifact).unwrap();
+    let (runs, id, branch): (i64, String, Option<String>) = conn
+        .query_row("SELECT count(*),history_id,branch FROM runs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap();
+    assert_eq!((runs, id, branch.as_deref()), (1, recorded, Some("feat")));
+    let (total, failed): (i64, i64) = conn
+        .query_row(
+            "SELECT count(*),sum(outcome='failed') FROM results",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((total, failed), (5, 1));
+    drop(conn);
+    remote.publish(&artifact, None).unwrap();
+    remote.publish(&artifact, None).unwrap();
+    let restored = p.dir.path().join("restored.sqlite");
+    remote.restore(&restored, None).unwrap();
+    let conn = Connection::open(&restored).unwrap();
+    let (runs, branched, results): (i64, i64, i64) = conn
+        .query_row(
+            "SELECT count(*),sum(branch='feat'),(SELECT count(*) FROM results) FROM runs",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((runs, branched, results), (2, 1, 10));
+}
+
+#[test]
+fn delta_history_artifact_with_no_recorded_run_writes_nothing() {
+    let p = Project::new();
+    std::fs::write(&p.db, "not a greenshift store, nor SQLite at all").unwrap();
+    let artifact = p.dir.path().join("delta.sqlite");
+    let out = p.run(
+        &[
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("no run was recorded"), "{err}");
+    assert!(!artifact.exists(), "{err}");
+}
+
+/// Runs `greenshift run nextest` in delta mode with its artifact at
+/// `artifact`, which something already occupies, and checks it refused
+/// before doing any work: a usage error naming the path, and no store
+/// created. `after` are passed on to nextest. Returns stderr.
+fn refused_at_occupied_delta_artifact(p: &Project, artifact: &Path, after: &[&str]) -> String {
+    let mut args = vec![
+        "--history-artifact",
+        artifact.to_str().unwrap(),
+        "--history-artifact-mode",
+        "delta",
+    ];
+    args.extend(after);
+    let out = p.run(&args, &[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains(&format!(
+            "usage error: the delta history artifact path {} is already occupied; \
+             remove it or choose another path",
+            artifact.display()
+        )),
+        "{err}"
+    );
+    assert!(!p.db.exists(), "the run did work before refusing: {err}");
+    err
+}
+
+#[test]
+fn delta_history_artifact_path_holding_a_file_is_refused_and_left_as_it_was() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    refused_at_occupied_delta_artifact(&p, &artifact, &[]);
+    assert_eq!(
+        std::fs::read(&artifact).unwrap(),
+        b"an earlier run's artifact"
+    );
+}
+
+#[test]
+fn delta_history_artifact_path_holding_a_directory_is_refused_and_left_as_it_was() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::fs::create_dir(&artifact).unwrap();
+    std::fs::write(artifact.join("kept"), "inside").unwrap();
+    refused_at_occupied_delta_artifact(&p, &artifact, &[]);
+    assert_eq!(std::fs::read(artifact.join("kept")).unwrap(), b"inside");
+}
+
+#[cfg(unix)]
+#[test]
+fn delta_history_artifact_path_holding_a_symlink_is_refused_and_left_as_it_was() {
+    let p = Project::new();
+    let target = p.dir.path().join("target.sqlite");
+    std::fs::write(&target, "the link's target").unwrap();
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::os::unix::fs::symlink(&target, &artifact).unwrap();
+    refused_at_occupied_delta_artifact(&p, &artifact, &[]);
+    assert_eq!(std::fs::read_link(&artifact).unwrap(), target);
+    assert_eq!(std::fs::read(&target).unwrap(), b"the link's target");
+}
+
+#[cfg(unix)]
+#[test]
+fn delta_history_artifact_path_holding_a_dangling_symlink_is_refused_and_left_as_it_was() {
+    let p = Project::new();
+    let target = p.dir.path().join("nowhere.sqlite");
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::os::unix::fs::symlink(&target, &artifact).unwrap();
+    refused_at_occupied_delta_artifact(&p, &artifact, &[]);
+    assert_eq!(std::fs::read_link(&artifact).unwrap(), target);
+    assert!(!target.exists());
+}
+
+/// The refusal comes before the backend is set up, so it is the one error
+/// even when the arguments passed on to nextest would fail that setup.
+#[test]
+fn an_occupied_delta_history_artifact_path_is_refused_before_backend_setup() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let err = refused_at_occupied_delta_artifact(&p, &artifact, &["--", "--profile="]);
+    assert_eq!(err.matches("greenshift:").count(), 1, "{err}");
+    assert!(artifact.exists(), "{err}");
+}
+
+#[test]
+fn delta_history_artifact_at_the_store_is_refused() {
+    let p = Project::new();
+    assert!(p.run(&[], &[]).status.success());
+    let out = p.run(
+        &[
+            "--history-artifact",
+            p.db.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("is already occupied"), "{err}");
+    assert_eq!(p.runs().len(), 1, "{err}");
+}
+
+/// The store does not exist when the run starts, so the path is free then;
+/// the run creates the store there. The delta must not replace it.
+#[test]
+fn delta_history_artifact_at_a_store_the_run_creates_is_not_written_over_it() {
+    let p = Project::new();
+    assert!(!p.db.exists());
+    let out = p.run(
+        &[
+            "--history-artifact",
+            p.db.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    assert!(err.contains("could not export history artifact"), "{err}");
+    let runs = p.runs();
+    assert_eq!(runs.len(), 1, "{err}");
+    assert_eq!(runs[0].results, every_test(&[]), "{err}");
+}
+
+/// A CI workspace that is reused keeps the last run's delta; the next run
+/// refuses rather than lose it.
+#[test]
+fn a_second_delta_run_at_the_same_path_is_refused_and_keeps_the_first_delta() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("delta.sqlite");
+    let args = [
+        "--history-artifact",
+        artifact.to_str().unwrap(),
+        "--history-artifact-mode",
+        "delta",
+    ];
+    assert!(p.run(&args, &[]).status.success());
+    let first = std::fs::read(&artifact).unwrap();
+    let out = p.run(&args, &[]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("remove it or choose another path"), "{err}");
+    assert_eq!(std::fs::read(&artifact).unwrap(), first, "{err}");
+    assert_eq!(p.runs().len(), 1, "{err}");
+}
+
+/// Full mode is unchanged: it still writes over an earlier artifact.
+#[test]
+fn full_history_artifact_still_replaces_an_earlier_one() {
+    let p = Project::new();
+    let artifact = p.dir.path().join("full.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let out = p.run(&["--history-artifact", artifact.to_str().unwrap()], &[]);
+    let err = stderr(&out);
+    assert!(out.status.success(), "{err}");
+    greenshift::history::snapshot::validate(&artifact).unwrap();
 }
 
 #[test]

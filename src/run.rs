@@ -21,7 +21,7 @@ use std::process::{ExitCode, ExitStatus};
 
 use anyhow::Context;
 
-use crate::cli::{self, IngestArgs, RunOptions};
+use crate::cli::{self, HistoryArtifactMode, IngestArgs, RunOptions};
 use crate::plan::{Inventory, InventoryTest};
 use crate::select::Class;
 use crate::tainted::Tainted;
@@ -90,9 +90,14 @@ pub trait Backend {
 
 /// Run the whole cycle with `backend`; see the module docs.
 pub fn run(backend: &dyn Backend, options: &RunOptions) -> anyhow::Result<ExitCode> {
+    if let Some(refused) = refuse_occupied_delta_artifact(options) {
+        return Ok(refused);
+    }
     run_with_control(backend, options, &cli::TransportControl::default())
 }
 
+/// Run the whole cycle. The caller has already called
+/// [`refuse_occupied_delta_artifact`], before setting up `backend`.
 pub(crate) fn run_with_control(
     backend: &dyn Backend,
     options: &RunOptions,
@@ -167,15 +172,14 @@ pub(crate) fn run_with_control(
     if let Some(keep) = &options.junit_dir {
         keep_junit(keep, &junit);
     }
-    if tests.is_empty() {
+    let recorded = if tests.is_empty() {
         eprintln!("greenshift: no tests to run, so nothing to record");
+        None
     } else {
-        record(options, backend.name(), &junit);
-    }
+        record(options, backend.name(), &junit)
+    };
     if let Some(path) = &options.history_artifact {
-        if let Err(err) = crate::history::snapshot::snapshot(&options.select.db, path) {
-            eprintln!("greenshift: ⚠ could not export history artifact: {err}");
-        }
+        export_history_artifact(options, path, recorded);
     }
     Ok(ExitCode::from(combined(codes)))
 }
@@ -294,7 +298,7 @@ fn keep_junit(dir: &Path, junit: &[PathBuf]) {
 /// or tag is `--branch` or `--tag`, or as `ingest` finds it in the CI
 /// environment. Any error is named on stderr and does not change the
 /// exit status: the tests have run.
-fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) {
+fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<String> {
     let mut files = Vec::new();
     for file in junit {
         if file.exists() {
@@ -305,7 +309,7 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) {
     }
     if files.is_empty() {
         eprintln!("greenshift: no JUnit to record");
-        return;
+        return None;
     }
     let partial = files.len() < junit.len();
     if partial {
@@ -324,9 +328,100 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) {
         branch: options.branch.clone(),
         tag: options.tag.clone(),
     };
-    if let Err(err) = cli::record_execution(&args) {
-        cli::show_error(&err);
+    match cli::record_execution(&args) {
+        Ok(history_id) => Some(history_id),
+        Err(err) => {
+            cli::show_error(&err);
+            None
+        }
     }
+}
+
+/// In delta mode, refuse to start when anything is already at the artifact
+/// path (a file, a directory, a symlink, even a dangling one), with a usage
+/// error naming it. Greenshift never removes or replaces what is there, so
+/// a fresh workspace runs and a reused one fails loudly instead of losing a
+/// file. Returns the exit code to stop with, or `None` to go on. Each run
+/// calls it first, before anything that can fail, backend setup included.
+pub(crate) fn refuse_occupied_delta_artifact(options: &RunOptions) -> Option<ExitCode> {
+    let path = options.history_artifact.as_deref()?;
+    if options.history_artifact_mode != HistoryArtifactMode::Delta {
+        return None;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!(
+                "greenshift: usage error: could not check the delta history artifact path {}: {error}",
+                Tainted::from(path)
+            );
+            Some(ExitCode::from(2))
+        }
+        Ok(_) => {
+            eprintln!(
+                "greenshift: usage error: the delta history artifact path {} is already occupied; \
+                 remove it or choose another path",
+                Tainted::from(path)
+            );
+            Some(ExitCode::from(2))
+        }
+    }
+}
+
+/// Write the history artifact `--history-artifact-mode` asks for: the whole
+/// store, or only the run `recorded` names. A failure is a warning; the run's
+/// exit status stands. A delta is written only to a path that is still free,
+/// so never over the store, and never at the path of one of its sidecars.
+fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<String>) {
+    use crate::history::snapshot;
+    let db = &options.select.db;
+    let exported = match (options.history_artifact_mode, recorded) {
+        (HistoryArtifactMode::Full, _) => snapshot::snapshot(db, path),
+        (HistoryArtifactMode::Delta, _) if names_a_store_sidecar(path, db) => {
+            eprintln!(
+                "greenshift: ⚠ the history artifact {} is a sidecar path of the history store, so no delta history artifact",
+                Tainted::from(path)
+            );
+            Ok(())
+        }
+        (HistoryArtifactMode::Delta, Some(history_id)) => {
+            snapshot::snapshot_run(db, &history_id, path)
+        }
+        (HistoryArtifactMode::Delta, None) => {
+            eprintln!("greenshift: ⚠ no run was recorded, so no delta history artifact");
+            Ok(())
+        }
+    };
+    if let Err(err) = exported {
+        eprintln!("greenshift: ⚠ could not export history artifact: {err}");
+    }
+}
+
+/// Whether `path` is where SQLite keeps one of the store's sidecar files
+/// (`-journal`, `-wal`, `-shm`), beside the file `db` resolves to. These
+/// rarely exist between runs, so the occupied-path refusal does not see
+/// them, yet a delta written there would later be opened as part of the
+/// store's live state.
+fn names_a_store_sidecar(path: &Path, db: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (Ok(db), Ok(directory)) = (std::fs::canonicalize(db), std::fs::canonicalize(directory))
+    else {
+        return false;
+    };
+    let path = directory.join(name);
+    crate::history::snapshot::SIDECAR_SUFFIXES
+        .iter()
+        .any(|suffix| {
+            let mut sidecar = db.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            path == Path::new(&sidecar)
+        })
 }
 
 /// The source the run is recorded as from: the one `--source` names,

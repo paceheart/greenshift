@@ -1004,3 +1004,37 @@ fn junit_dir_keeps_a_copy_of_each_groups_junit() {
     }
     assert_eq!(cases, expected_results(&[]).len());
 }
+
+/// Refused before the backend is set up, so it needs no lein, no JDK and
+/// no turn.
+#[test]
+fn an_occupied_delta_history_artifact_path_is_refused_before_the_run() {
+    let project = Project::new();
+    let artifact = project.dir.path().join("delta.sqlite");
+    std::fs::write(&artifact, "an earlier run's artifact").unwrap();
+    let out = project.run(
+        &[
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ],
+        &[],
+    );
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(
+        err.contains(&format!(
+            "usage error: the delta history artifact path {} is already occupied; \
+             remove it or choose another path",
+            artifact.display()
+        )),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(&artifact).unwrap(),
+        b"an earlier run's artifact",
+        "{err}"
+    );
+    assert!(!project.db.exists(), "{err}");
+}

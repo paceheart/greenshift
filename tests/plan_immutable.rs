@@ -255,6 +255,7 @@ fn custom_backend_keeps_list_invocation_and_empty_execution_contract() {
     for empty in [false, true] {
         let directory = tempfile::tempdir().unwrap();
         let db = directory.path().join("history.sqlite");
+        let artifact = directory.path().join("delta.sqlite");
         let CliCommand::Run(args) = cli::parse([
             "greenshift",
             "run",
@@ -265,6 +266,10 @@ fn custom_backend_keeps_list_invocation_and_empty_execution_contract() {
             "custom",
             "--branch",
             "fixture",
+            "--history-artifact",
+            artifact.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
         ])
         .unwrap()
         .command
@@ -309,6 +314,19 @@ fn custom_backend_keeps_list_invocation_and_empty_execution_contract() {
             assert_eq!(history.runs()[0].source(), "custom");
             assert!(!history.runs()[0].partial());
             assert_eq!(history.runs()[0].results().len(), 1);
+            greenshift::history::snapshot::validate(&artifact).unwrap();
+            let recorded: String = rusqlite::Connection::open(&db)
+                .unwrap()
+                .query_row("SELECT history_id FROM runs", [], |r| r.get(0))
+                .unwrap();
+            let exported: String = rusqlite::Connection::open(&artifact)
+                .unwrap()
+                .query_row("SELECT history_id FROM runs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(exported, recorded);
+        } else {
+            // No test ran, so no run was recorded, and no delta is written.
+            assert!(!artifact.exists());
         }
     }
 }

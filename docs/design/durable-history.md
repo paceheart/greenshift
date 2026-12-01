@@ -16,8 +16,28 @@ greenshift history restore --remote URL [--db PATH] [--cache-dir DIRECTORY]
 greenshift history publish --remote URL [--db PATH] [--cache-dir DIRECTORY]
                            [--default-branch NAME]
 greenshift run nextest --history-remote URL --history-artifact PATH
+                      [--history-artifact-mode full|delta]
                       [--history-cache-dir DIRECTORY] [other run options]
 ```
+
+`--history-artifact-mode` says what the artifact holds. `full`, the default,
+is the whole local store: the restored history plus the run just recorded.
+`delta` is only the run this invocation recorded, found by its history id, with
+its results, the tests they name, its report memberships, its JUnit file paths
+and the rest of its metadata (`branch` and `tag` included), in the same
+validated snapshot format publish reads, so what this document says of
+published snapshots and their audience holds for it too. Merging a delta
+into a history that lacks its run adds that run; merging it again adds nothing,
+as the run keeps its history id. Delta mode refuses an occupied artifact path:
+if anything is already there (a file, a directory, a symlink, even a dangling
+one), `run` stops with a usage error, exit status 2, before it restores,
+lists or runs anything, and leaves what is there as it was. Greenshift never
+deletes or replaces it, so a fresh CI workspace runs and a reused one fails
+loudly instead of losing a file. The delta is written only to a path that is
+still free when it is written, so never over the history store, even one the
+run itself created at that path, and never at the path of one of the store's
+SQLite sidecars (`-journal`, `-wal`, `-shm`), which would later be read as part
+of its live state; either is a warning, and the run's exit status stands.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
 with an existing local store, preserving its destination runs and admitting

@@ -816,6 +816,9 @@ GitHub workflow reference and the unresolved stock Forgejo token-isolation gate.
 `greenshift history --help` lists the storage commands. Existing local runs keep
 their current behavior unless `--history-remote` is supplied. Restore combines
 canonical and local history rather than discarding unpublished local runs.
+`run --history-artifact PATH` writes the whole store for the publisher;
+with `--history-artifact-mode delta` it writes only the run just recorded, and
+refuses an occupied artifact path rather than replace what is there.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone

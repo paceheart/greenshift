@@ -32,6 +32,8 @@ pub enum SnapshotError {
     Sqlite(Tainted),
     #[error("invalid history snapshot: {0}")]
     Invalid(&'static str),
+    #[error("the history store has no run with history id {0}")]
+    MissingRun(String),
     #[error("could not create canonical history snapshot: {0}")]
     Store(#[from] crate::store::StoreError),
 }
@@ -124,8 +126,13 @@ fn schema(conn: &Connection) -> Result<Vec<SchemaObject>, SnapshotError> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
+/// The suffixes SQLite appends to a database's own path to name the
+/// sidecar files that hold part of its live state: the write-ahead log,
+/// its shared-memory index, and a rollback journal.
+pub(crate) const SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+
 pub(crate) fn check_sidecars(path: &Path) -> Result<(), SnapshotError> {
-    for suffix in ["-wal", "-shm", "-journal"] {
+    for suffix in SIDECAR_SUFFIXES {
         let mut sidecar = path.as_os_str().to_os_string();
         sidecar.push(suffix);
         match std::fs::symlink_metadata(Path::new(&sidecar)) {
@@ -237,6 +244,18 @@ fn load(path: &Path) -> Result<Data, SnapshotError> {
 }
 
 fn load_connection(conn: &Connection, version: i64) -> Result<Data, SnapshotError> {
+    let (tests, runs) = load_runs(conn, version)?;
+    Ok(Data {
+        tests,
+        runs: freeze_runs(runs.into_values()),
+    })
+}
+
+/// Every run keyed by its row id in this database, which names it only here.
+fn load_runs(
+    conn: &Connection,
+    version: i64,
+) -> Result<(TestDictionary, BTreeMap<i64, RunBuilder>), SnapshotError> {
     // Normalize repeated test keys rather than expanding their text per result.
     // There is intentionally no arbitrary history size/allocation limit. Inputs
     // remain capable of exhausting memory, disk or CPU; see the design notes.
@@ -398,10 +417,7 @@ fn load_connection(conn: &Connection, version: i64) -> Result<Data, SnapshotErro
         run.results
             .sort_by(|a, b| tests.get(a.test()).cmp(&tests.get(b.test())));
     }
-    Ok(Data {
-        tests,
-        runs: freeze_runs(runs.into_values()),
-    })
+    Ok((tests, runs))
 }
 
 /// Reject any snapshot that is not canonical greenshift data.
@@ -409,7 +425,17 @@ pub fn validate(path: &Path) -> Result<(), SnapshotError> {
     load(path).map(|_| ())
 }
 
-fn write(data: &Data, output: &Path) -> Result<(), SnapshotError> {
+/// Whether [`write()`] may replace a file already at its output.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// Replace an existing regular file atomically.
+    Replace,
+    /// Write only if nothing is at the output, checked atomically as the
+    /// file is put there: an existing file is an error and is left alone.
+    Free,
+}
+
+fn write(data: &Data, output: &Path, destination: Destination) -> Result<(), SnapshotError> {
     check_output(output)?;
     let parent = output
         .parent()
@@ -427,9 +453,11 @@ fn write(data: &Data, output: &Path) -> Result<(), SnapshotError> {
     validate(temporary.path())?;
     temporary.as_file().sync_all()?;
     check_output(output)?;
-    temporary
-        .persist(output)
-        .map_err(|error| SnapshotError::Io(error.error))?;
+    match destination {
+        Destination::Replace => temporary.persist(output),
+        Destination::Free => temporary.persist_noclobber(output),
+    }
+    .map_err(|error| SnapshotError::Io(error.error))?;
     Ok(())
 }
 
@@ -476,7 +504,42 @@ fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
 /// Export one consistent read transaction into a standalone canonical database.
 /// Existing output is replaced atomically only after complete validation.
 pub fn snapshot(db: &Path, output: &Path) -> Result<(), SnapshotError> {
-    write(&load(db)?, output)
+    write(&load(db)?, output, Destination::Replace)
+}
+
+/// Export only the run with history id `history_id` in `db`: its metadata
+/// (branch and tag included), files, results, report memberships, and just
+/// the tests its results name. Merging the export adds that one run; merging
+/// it again adds nothing, since the run keeps its history id. The run is found
+/// by its history id, not its row id, as a restore into `db` by another
+/// process renumbers the rows. Unlike [`snapshot`], it never replaces
+/// anything: an `output` that is already occupied, `db` itself included, is
+/// an error and is left as it was.
+pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), SnapshotError> {
+    let (conn, version) = open_checked(db)?;
+    let (tests, runs) = load_runs(&conn, version)?;
+    drop(conn);
+    let mut run = runs
+        .into_values()
+        .find(|run| run.metadata.history_id.as_str() == history_id)
+        .ok_or_else(|| SnapshotError::MissingRun(history_id.to_owned()))?;
+    // `load_runs` sorts `run.results` by test key, so the run's own
+    // dictionary is built in key order.
+    let mut builder = DictionaryBuilder::default();
+    let mut results = Vec::with_capacity(run.results.len());
+    for result in &run.results {
+        let key = tests
+            .get(result.test())
+            .ok_or_else(|| invalid("result test missing from snapshot"))?;
+        let test = builder.insert(key.clone());
+        results.push(ResultRow::new(test, result.outcome(), result.duration()));
+    }
+    run.results = results;
+    let data = Data {
+        tests: builder.freeze(),
+        runs: freeze_runs(std::iter::once(run)),
+    };
+    write(&data, output, Destination::Free)
 }
 
 fn remap_runs(
@@ -514,7 +577,7 @@ pub fn merge(current: &Path, incoming: &Path, output: &Path) -> Result<MergeRepo
     let data = load(current)?;
     let other = load(incoming)?;
     let (data, report) = union(data, other)?;
-    write(&data, output)?;
+    write(&data, output, Destination::Replace)?;
     Ok(report)
 }
 
@@ -1064,6 +1127,234 @@ mod import_tests {
                 ))
             ));
         }
+    }
+
+    fn count(path: &Path, sql: &str) -> i64 {
+        Connection::open(path)
+            .unwrap()
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn test_snapshot_run_exports_only_that_run_with_its_tests_and_memberships() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        record(&db, &[B]);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE runs SET branch='feat' WHERE id=2", [])
+            .unwrap();
+        let id: String = conn
+            .query_row("SELECT history_id FROM runs WHERE id=2", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        snapshot_run(&db, &id, &delta).unwrap();
+        validate(&delta).unwrap();
+        assert_eq!(identities(&delta), vec![id]);
+        let conn = Connection::open(&delta).unwrap();
+        let (branch, tag): (Option<String>, Option<String>) = conn
+            .query_row("SELECT branch,tag FROM runs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((branch.as_deref(), tag), (Some("feat"), None));
+        assert_eq!(
+            dictionary_rows(&delta),
+            vec![("gears".to_owned(), "holds".to_owned())]
+        );
+        assert_eq!(count(&delta, "SELECT count(*) FROM results"), 1);
+        assert_eq!(count(&delta, "SELECT count(*) FROM report_memberships"), 1);
+    }
+
+    /// The contract names "branch or tag"; the other test only exercises
+    /// `branch`, so this covers the run's `tag` making it through the delta
+    /// untouched too.
+    #[test]
+    fn test_snapshot_run_carries_the_runs_tag() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE runs SET tag='v1.2.0' WHERE id=1", [])
+            .unwrap();
+        let id: String = conn
+            .query_row("SELECT history_id FROM runs WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        snapshot_run(&db, &id, &delta).unwrap();
+        validate(&delta).unwrap();
+        let conn = Connection::open(&delta).unwrap();
+        let (branch, tag): (Option<String>, Option<String>) = conn
+            .query_row("SELECT branch,tag FROM runs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((branch, tag.as_deref()), (None, Some("v1.2.0")));
+    }
+
+    #[test]
+    fn test_snapshot_run_merges_into_history_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let canonical = dir.path().join("canonical");
+        let delta = dir.path().join("delta");
+        let once = dir.path().join("once");
+        let twice = dir.path().join("twice");
+        record(&db, &[A]);
+        snapshot(&db, &canonical).unwrap();
+        record(&db, &[B]);
+        snapshot_run(&db, &history_id(&db, 2), &delta).unwrap();
+        merge(&canonical, &delta, &once).unwrap();
+        assert_eq!(identities(&once), identities(&db));
+        assert_eq!(count(&once, "SELECT count(*) FROM results"), 2);
+        assert_eq!(count(&once, "SELECT count(*) FROM report_memberships"), 2);
+        merge(&once, &delta, &twice).unwrap();
+        assert_eq!(identities(&twice), identities(&db));
+        assert_eq!(count(&twice, "SELECT count(*) FROM results"), 2);
+        assert_eq!(count(&twice, "SELECT count(*) FROM report_memberships"), 2);
+    }
+
+    fn history_id(path: &Path, row: i64) -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT history_id FROM runs WHERE id=?1", [row], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn test_snapshot_run_keeps_each_tests_own_result_and_the_runs_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(
+            &db,
+            &[r#"<testsuite name="zeta"><testcase name="first"/></testsuite>"#],
+        );
+        // Recorded as a run records, unkeyed, with the store meeting "turns"
+        // before "holds", the reverse of their order in the export.
+        let report = r#"<testsuite name="gears"><testcase name="turns" time="0.5"><failure/></testcase><testcase name="holds" time="0.25"/><testcase name="first" time="0.125"/></testsuite>"#;
+        let cases: Vec<_> = crate::junit::parse_str(report)
+            .unwrap()
+            .into_cases()
+            .collect();
+        let files = [std::path::PathBuf::from("target/junit.xml")];
+        let recorded = Store::open(&db)
+            .unwrap()
+            .record_run(
+                &NewRun {
+                    commit: None,
+                    source: "fixture",
+                    files: &files,
+                    partial: false,
+                    branch: None,
+                    tag: None,
+                },
+                &cases,
+            )
+            .unwrap();
+        snapshot_run(&db, &recorded.history_id, &delta).unwrap();
+        let conn = Connection::open(&delta).unwrap();
+        let results: Vec<(String, String, String, Option<i64>)> = conn
+            .prepare(
+                "SELECT t.suite,t.name,r.outcome,r.duration_ms FROM results r \
+                 JOIN tests t ON t.id=r.test_id ORDER BY t.suite,t.name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row = |suite: &str, name: &str, outcome: &str, ms| {
+            (
+                suite.to_owned(),
+                name.to_owned(),
+                outcome.to_owned(),
+                Some(ms),
+            )
+        };
+        assert_eq!(
+            results,
+            vec![
+                row("gears", "first", "passed", 125),
+                row("gears", "holds", "passed", 250),
+                row("gears", "turns", "failed", 500),
+            ]
+        );
+        assert_eq!(dictionary_rows(&delta).len(), 3);
+        let paths: Vec<Vec<u8>> = conn
+            .prepare("SELECT path FROM run_files ORDER BY position")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(paths, vec![b"target/junit.xml".to_vec()]);
+        assert_eq!(count(&delta, "SELECT count(*) FROM report_memberships"), 0);
+    }
+
+    #[test]
+    fn test_snapshot_run_after_a_restore_renumbers_the_rows_still_exports_that_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let elsewhere = dir.path().join("elsewhere");
+        let incoming = dir.path().join("incoming");
+        let delta = dir.path().join("delta");
+        record(&elsewhere, &[A]);
+        Connection::open(&elsewhere)
+            .unwrap()
+            .execute("UPDATE runs SET ingested_at='2000-01-01 00:00:00'", [])
+            .unwrap();
+        snapshot(&elsewhere, &incoming).unwrap();
+        record(&db, &[B]);
+        let mine = history_id(&db, 1);
+        // Another process restores an earlier run into the same store: it
+        // takes row 1, and this run moves to row 2.
+        restore_existing(&db, &incoming, || false).unwrap();
+        assert_ne!(history_id(&db, 1), mine);
+        snapshot_run(&db, &mine, &delta).unwrap();
+        assert_eq!(identities(&delta), vec![mine]);
+        assert_eq!(
+            dictionary_rows(&delta),
+            vec![("gears".to_owned(), "holds".to_owned())]
+        );
+    }
+
+    #[test]
+    fn test_snapshot_run_never_replaces_an_occupied_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        let id = history_id(&db, 1);
+        std::fs::write(&delta, b"an earlier export").unwrap();
+        assert!(matches!(
+            snapshot_run(&db, &id, &delta),
+            Err(SnapshotError::Io(error)) if error.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(&delta).unwrap(), b"an earlier export");
+        let before = std::fs::read(&db).unwrap();
+        assert!(snapshot_run(&db, &id, &db).is_err());
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        assert_eq!(identities(&db), vec![id]);
+    }
+
+    #[test]
+    fn test_snapshot_run_unknown_run_is_refused_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        let unknown = "0".repeat(32);
+        assert!(matches!(
+            snapshot_run(&db, &unknown, &delta),
+            Err(SnapshotError::MissingRun(id)) if id == unknown
+        ));
+        assert!(!delta.exists());
     }
 }
 
