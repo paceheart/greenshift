@@ -918,7 +918,8 @@ pub fn show_error(err: &anyhow::Error) {
 
 /// Name `err` on stderr as a warning: an error greenshift carries on
 /// past, as [`plan()`] (and so `run`) plans every test rich when the
-/// store cannot be used.
+/// store cannot be used, and [`select()`] and [`nextest_filter()`] fall
+/// back as with no history when it has no run from the chosen sources.
 pub fn show_warning(err: &anyhow::Error) {
     eprintln!("greenshift: warning: {err:#}");
 }
@@ -1089,6 +1090,9 @@ fn resolve_git_ref(
 
 /// Print the selection. Reads the store only; with no full run from the
 /// chosen sources (or no store at all), says so and exits [`NO_HISTORY`].
+/// A store with runs but none from the chosen sources (a mistyped
+/// `--source`, most likely) is named on stderr as a warning instead, so
+/// it is not taken for a fresh store, and also exits [`NO_HISTORY`].
 pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
     let every_test = |_: &Tainted, _: &Tainted| true;
     with_lines(args, every_test, |lines| {
@@ -1109,8 +1113,10 @@ pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
 /// ([`nextest::Listing::has`]), so rich is never a test the inventory
 /// shows is gone.
 /// With no history there are no lines, so every test is rich: it prints
-/// `all()` or `none()` and exits 0. The inventory is read first, so a bad
-/// one fails before the store is read.
+/// `all()` or `none()` and exits 0. So does a store with runs but none
+/// from the chosen sources, after naming it on stderr as a warning, as
+/// [`select()`] does. The inventory is read first, so a bad one fails
+/// before the store is read.
 pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
     let listing = read_inventory(&args.inventory, nextest::listing)?;
     let eligible = |suite: &Tainted, name: &Tainted| listing.has(suite.as_raw(), name.as_raw());
@@ -1214,9 +1220,8 @@ fn run_lein_with_control(
 
 /// The history `plan` reads. A missing store is created, and its history
 /// read through the same connection: none, unless another process wrote
-/// runs to it after the check found it missing. A store with runs but
-/// none from the chosen sources is a [`NoRunFromSource`] error, not no
-/// history, so a mistyped `--source` is not taken for a fresh store.
+/// runs to it after the check found it missing. Otherwise as
+/// [`source_history`] reads it.
 fn plan_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     // Only a store known to be missing is created; any other trouble
     // finding it is left to the read below to name.
@@ -1225,9 +1230,16 @@ fn plan_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     } else {
         Store::open_read_only(&args.db)?
     };
-    let Some(store) = store else {
-        return Ok(Default::default());
-    };
+    match store {
+        Some(store) => source_history(&store, args),
+        None => Ok(Default::default()),
+    }
+}
+
+/// The history of the chosen sources in `store`. A store with runs but
+/// none from the chosen sources is a [`NoRunFromSource`] error, not no
+/// history, so a mistyped `--source` is not taken for a fresh store.
+fn source_history(store: &Store, args: &SelectArgs) -> anyhow::Result<store::History> {
     let history = store.history(&args.source)?;
     if !args.source.is_empty() && history.runs().is_empty() {
         let stored = store.run_sources()?;
@@ -1318,23 +1330,36 @@ impl std::fmt::Display for InventoryContext {
 /// Compute `select`'s lines from the store and hand them to `write`, which
 /// decides the exit status, then name any threshold not reached on stderr.
 /// With no full run from the chosen sources (or no store at all), says so
-/// on stderr and hands `write` `None`. The lines are chosen from the
-/// tests `eligible` keeps, by suite and name; see [`select::analyse_among`].
+/// on stderr and hands `write` `None`. A store with runs but none from the
+/// chosen sources ([`NoRunFromSource`]) is named on stderr as a warning,
+/// and `write` is handed `None` too, so it falls back as with no history.
+/// The lines are chosen from the tests `eligible` keeps, by suite and
+/// name; see [`select::analyse_among`].
 fn with_lines(
     args: &SelectArgs,
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
     write: impl FnOnce(Option<&[Line<'_>]>) -> std::io::Result<ExitCode>,
 ) -> anyhow::Result<ExitCode> {
-    with_history(&read_history(args)?, args, eligible, write)
+    let history = match read_history(args) {
+        Ok(history) => history,
+        Err(err) if err.is::<NoRunFromSource>() => {
+            show_warning(&err);
+            return written(write(None));
+        }
+        Err(err) => return Err(err),
+    };
+    with_history(&history, args, eligible, write)
 }
 
 /// The history of the chosen sources in the store, read only: none if
-/// there is no store.
+/// there is no store. Otherwise as [`source_history`] reads it, so a
+/// store with runs but none from the chosen sources is a
+/// [`NoRunFromSource`] error.
 fn read_history(args: &SelectArgs) -> anyhow::Result<store::History> {
-    Ok(match Store::open_read_only(&args.db)? {
-        Some(store) => store.history(&args.source)?,
-        None => Default::default(),
-    })
+    match Store::open_read_only(&args.db)? {
+        Some(store) => source_history(&store, args),
+        None => Ok(Default::default()),
+    }
 }
 
 /// [`with_lines`] from `history`, already read.

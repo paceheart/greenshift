@@ -218,6 +218,12 @@ Exit status:
 - 1: an error, such as a `--db` file that is not a greenshift store.
 - 2: no full run from the chosen sources, or no store at all. stderr says
   `no history: run the full suite` and nothing is printed to stdout.
+  Runs from the source but none of them full, and a store with no runs,
+  are no history too. A store with runs but none from the `--source`
+  given exits 2 as well, but stderr names it as a warning instead, so a
+  mistyped source does not look like a fresh store:
+  `greenshift: warning: history store PATH has 3 runs but none from
+  source "jnuit"; it has runs from "junit"`.
 
 ## Nextest filter
 
@@ -286,7 +292,11 @@ With no history (where `select` exits 2) there is no poor test, so
 `--rich` prints `all()` and `--poor` prints `none()`, and a fresh repo
 runs every test; stderr still says `no history: run the full suite`, and
 the exit status is 0. Otherwise the exit status, and stderr for a
-threshold never reached, are as for `select`.
+threshold never reached, are as for `select`: a store that cannot be
+used is an error (exit 1, nothing printed). A store with runs but none
+from the `--source` given is treated as no history too (`all()` or
+`none()`, exit 0), so the tests still run, but stderr names it as a
+warning instead of `no history`, as `select` does.
 
 ## Plan
 
