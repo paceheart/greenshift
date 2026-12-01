@@ -274,6 +274,7 @@ pub struct HistoryPublishOptions {
     #[command(flatten)]
     pub data: HistoryDataOptions,
     /// Required for CI publishing: the forge's configured default branch.
+    /// Also folds pending runs into canonical history, deleting their refs.
     /// Ignored, with a warning, by --pending.
     #[arg(long)]
     pub default_branch: Option<String>,

@@ -69,7 +69,8 @@ canonical history. A ref whose snapshot holds exactly the one run its name
 says is merged into the candidate; a run history already has adds nothing
 again. The push that compare-and-swaps the history ref also deletes exactly
 the pending refs folded in, each leased at the object that was read, as
-one `git push --atomic`: if any lease fails nothing is updated or deleted,
+one `git push --atomic` (the history remote must accept atomic pushes, as
+GitHub and Forgejo do): if any lease fails nothing is updated or deleted,
 and the usual one retry lists and folds again. Any other pending ref (one
 that cannot be fetched or read, holds another run or several, or would
 exclude its run for a partial report overlap) is skipped with a warning
@@ -131,7 +132,9 @@ pushed branch, unmerged ones included: everything a snapshot holds for those
 runs, among it their branch names, commits, source labels, test names and
 outcomes (which tests fail on an unmerged branch), paths, timestamps and
 durations. Folding a pending run in deletes its ref and keeps the run in
-canonical history; nothing removes a ref that never folds in,
+canonical history, from which nothing removes it, so a pending ref can be
+withdrawn only until the next default-branch publish; nothing removes a
+ref that never folds in,
 even once its branch is deleted. To remove one by hand, list them with
 `git ls-remote "$REMOTE" 'refs/greenshift/pending/*'` and delete one with
 `git push "$REMOTE" --delete "refs/greenshift/pending/$HISTORY_ID"`, with
