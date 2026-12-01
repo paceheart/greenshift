@@ -29,8 +29,14 @@ fn history_ids(path: &Path) -> Vec<String> {
     ids
 }
 
+/// Run Git on `repo` with a fixed fake identity, so a test that commits
+/// does not depend on one being configured where it runs.
 fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
     let output = Command::new("git")
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
         .arg("--git-dir")
         .arg(repo)
         .args(args)
