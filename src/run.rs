@@ -335,12 +335,12 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<i64>
 
 /// Remove a file an earlier export left at the delta artifact path, before
 /// anything else runs, so that however this run ends the path holds its run
-/// or nothing, and a stale run cannot be mistaken for this one's. The history
-/// store itself is never removed. A no-op outside delta mode, with no
-/// artifact path, or when called again once the path is already clear, so
-/// callers that run before backend-specific setup (which can itself fail
-/// with a usage error) may call this ahead of [`run_with_control`], which
-/// still calls it too.
+/// or nothing, and a stale run cannot be mistaken for this one's. A file that
+/// cannot be removed is named in a warning instead. The history store itself
+/// is never removed. A no-op outside delta mode, with no artifact path, or
+/// when called again once the path is already clear, so callers that run
+/// before backend-specific setup (which can itself fail with a usage error)
+/// may call this ahead of [`run_with_control`], which still calls it too.
 pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) {
     let Some(path) = options.history_artifact.as_deref() else {
         return;

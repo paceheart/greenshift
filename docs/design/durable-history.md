@@ -26,10 +26,12 @@ is the whole local store: the restored history plus the run just recorded.
 its results, the tests they name, its report memberships and its `branch` and
 `tag`, in the same validated snapshot format publish reads. Merging a delta
 into a history that lacks its run adds that run; merging it again adds nothing,
-as the run keeps its history id. Before anything else runs, a file an earlier
-export left at the path is removed, so however the run ends the path holds this
-invocation's run or nothing. A delta is never written over, nor removes, the
-history store itself.
+as the run keeps its history id. Once the command line is parsed, and before
+anything else runs, a file an earlier export left at the path is removed, so
+however the run ends the path holds this invocation's run or nothing; a file
+that cannot be removed is named in a warning instead. A command line greenshift
+cannot parse stops it before that, leaving the path as it was. A delta is never
+written over, nor removes, the history store itself.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
 with an existing local store, preserving its destination runs and admitting
