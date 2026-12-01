@@ -893,7 +893,9 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
             HistoryCommand::Publish(options) if options.pending => {
                 let saved = remote.publish_pending(&options.data.db)?;
                 println!("{}", saved.oid());
-                if !saved.created() {
+                if saved.created() {
+                    eprintln!("greenshift: saved {}", saved.reference());
+                } else {
                     eprintln!(
                         "greenshift: {} already holds this run; nothing to save",
                         saved.reference()

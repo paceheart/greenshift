@@ -134,12 +134,13 @@ fn branch_push_saves_exactly_its_pending_ref_holding_its_one_run() {
     let delta = dir.path().join("delta.sqlite");
     record(&delta, "branch");
     let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
     let output = pending(&repo, &delta, "push", "refs/heads/feature")
         .success()
+        .stderr(predicates::str::contains(format!("saved {reference}")))
         .get_output()
         .stdout
         .clone();
-    let reference = format!("refs/greenshift/pending/{id}");
     let refs = greenshift_refs(&repo);
     assert_eq!(
         refs.iter()
@@ -201,7 +202,9 @@ fn a_different_object_at_the_pending_ref_is_refused_and_left_alone() {
     let before = greenshift_refs(&repo);
     pending(&repo, &delta, "push", "refs/heads/feature")
         .code(1)
-        .stderr(predicates::str::contains("already holds a different"));
+        .stderr(predicates::str::contains(format!(
+            "{reference} already holds a different"
+        )));
     assert_eq!(greenshift_refs(&repo), before);
 }
 

@@ -79,8 +79,8 @@ pub enum HistoryError {
     Snapshot(#[from] snapshot::SnapshotError),
     #[error(transparent)]
     Store(#[from] crate::store::StoreError),
-    #[error("history: {0}")]
-    Conflict(&'static str),
+    #[error("history: {reference} already holds a different snapshot; it was left as it was")]
+    Conflict { reference: Box<str> },
     #[error("history: git operation failed ({status})")]
     Git {
         status: ExitStatus,
@@ -102,7 +102,7 @@ impl HistoryError {
     /// A create-only ref already holds something else: neither unavailable
     /// storage nor a usage mistake, and never overwritten.
     pub fn is_conflict(&self) -> bool {
-        matches!(self, Self::Conflict(_))
+        matches!(self, Self::Conflict { .. })
     }
 }
 
@@ -829,10 +829,9 @@ impl Remote {
                 if held.is_some_and(|held| held.trim_ascii() == tree.as_bytes()) {
                     Ok(PendingOutcome::new(reference, existing, false))
                 } else {
-                    Err(HistoryError::Conflict(
-                        "the pending history ref for this run already holds a different snapshot; \
-                         it was left as it was",
-                    ))
+                    Err(HistoryError::Conflict {
+                        reference: reference.into_boxed_str(),
+                    })
                 }
             }
             Err(err) => Err(err),
