@@ -405,7 +405,9 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<S
 /// rollback `-journal`): a delta must clear or write over none of them,
 /// not only `db`'s own main file. A sidecar usually does not exist between
 /// runs, so it is matched by its name in `db`'s directory as well as by
-/// inode: a delta written there would become one.
+/// inode: a delta written there would become one. SQLite keeps the
+/// sidecars of a symlinked `db` beside the file it resolves to, so those
+/// are matched too.
 fn names_store_file(path: &Path, db: &Path) -> bool {
     if same_file(path, db) {
         return true;
@@ -416,13 +418,16 @@ fn names_store_file(path: &Path, db: &Path) -> bool {
             .unwrap_or(Path::new("."))
             .to_path_buf()
     };
-    ["-wal", "-shm", "-journal"].iter().any(|suffix| {
-        let mut sidecar = db.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        let sidecar = PathBuf::from(sidecar);
-        same_file(path, &sidecar)
-            || (path.file_name() == sidecar.file_name()
-                && same_file(&directory(path), &directory(&sidecar)))
+    let resolved = std::fs::canonicalize(db).ok();
+    std::iter::once(db).chain(resolved.as_deref()).any(|db| {
+        ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+            let mut sidecar = db.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar = PathBuf::from(sidecar);
+            same_file(path, &sidecar)
+                || (path.file_name() == sidecar.file_name()
+                    && same_file(&directory(path), &directory(&sidecar)))
+        })
     })
 }
 

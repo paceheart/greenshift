@@ -286,3 +286,25 @@ fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
     let other = elsewhere.path().join("history.sqlite-wal");
     assert!(!names_store_file(&other, &db));
 }
+
+/// SQLite puts the sidecars of a symlinked store beside the file the link
+/// resolves to, so a delta named as one of those is the store's too.
+#[cfg(unix)]
+#[test]
+fn names_store_file_covers_the_sidecars_of_a_symlinked_stores_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::fs::create_dir(&link).unwrap();
+    let target = real.join("history.sqlite");
+    std::fs::write(&target, "the store's own main file").unwrap();
+    let db = link.join("history.sqlite");
+    std::os::unix::fs::symlink(&target, &db).unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = target.clone().into_os_string();
+        sidecar.push(suffix);
+        assert!(names_store_file(Path::new(&sidecar), &db), "{suffix}");
+    }
+    assert!(!names_store_file(&real.join("delta.sqlite"), &db));
+}
