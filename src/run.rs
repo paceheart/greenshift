@@ -90,16 +90,17 @@ pub trait Backend {
 
 /// Run the whole cycle with `backend`; see the module docs.
 pub fn run(backend: &dyn Backend, options: &RunOptions) -> anyhow::Result<ExitCode> {
-    clear_stale_delta_artifact(options);
-    run_with_control(backend, options, &cli::TransportControl::default())
+    let cleared = clear_stale_delta_artifact(options);
+    run_with_control(backend, options, &cli::TransportControl::default(), cleared)
 }
 
-/// Run the whole cycle once the caller has called
-/// [`clear_stale_delta_artifact`], before building `backend`.
+/// Run the whole cycle. `_cleared` shows the caller has already called
+/// [`clear_stale_delta_artifact`], as it must before anything that can fail.
 pub(crate) fn run_with_control(
     backend: &dyn Backend,
     options: &RunOptions,
     control: &cli::TransportControl,
+    _cleared: StaleDeltaCleared,
 ) -> anyhow::Result<ExitCode> {
     let mut history_unavailable = false;
     if let Some(url) = &options.history_remote {
@@ -340,17 +341,16 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<Stri
 /// or nothing, and a stale run cannot be mistaken for this one's. A file that
 /// cannot be removed is named in a warning instead. The history store itself
 /// is never removed. A no-op outside delta mode or with no artifact path.
-/// Each run calls it once, before building its backend, since that can
-/// itself fail with a usage error.
-pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) {
+/// Each run calls it once, first, since building its backend can itself fail
+/// with a usage error; [`run_with_control`] takes what it returns.
+pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) -> StaleDeltaCleared {
     let Some(path) = options.history_artifact.as_deref() else {
-        return;
+        return StaleDeltaCleared(());
     };
-    if options.history_artifact_mode != HistoryArtifactMode::Delta {
-        return;
-    }
-    if same_file(path, &options.select.db) {
-        return;
+    if options.history_artifact_mode != HistoryArtifactMode::Delta
+        || same_file(path, &options.select.db)
+    {
+        return StaleDeltaCleared(());
     }
     match crate::history::snapshot::discard(path) {
         Ok(true) => eprintln!(
@@ -363,7 +363,12 @@ pub(crate) fn clear_stale_delta_artifact(options: &RunOptions) {
             Tainted::from(path)
         ),
     }
+    StaleDeltaCleared(())
 }
+
+/// Proof that [`clear_stale_delta_artifact`] has run for this run; only it
+/// makes one.
+pub(crate) struct StaleDeltaCleared(());
 
 /// Write the history artifact `--history-artifact-mode` asks for: the whole
 /// store, or only the run `recorded` names. A failure is a warning; the run's

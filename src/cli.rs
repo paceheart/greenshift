@@ -1201,13 +1201,13 @@ fn run_nextest_with_control(
 ) -> anyhow::Result<ExitCode> {
     // Before the backend, whose setup can fail with a usage error (a bad
     // `--profile` among the passed-on arguments).
-    run::clear_stale_delta_artifact(&args.options);
+    let cleared = run::clear_stale_delta_artifact(&args.options);
     let backend = run::nextest::Nextest::new(
         &args.args,
         std::env::var_os("NEXTEST_PROFILE").as_deref(),
         args.max_filterset_bytes,
     )?;
-    run::run_with_control(&backend, &args.options, control)
+    run::run_with_control(&backend, &args.options, control, cleared)
 }
 
 /// Run the whole cycle with Leiningen; see [`run`] and [`run::lein`].
@@ -1220,13 +1220,13 @@ fn run_lein_with_control(
     control: &TransportControl,
 ) -> anyhow::Result<ExitCode> {
     // Before the backend, as for nextest.
-    run::clear_stale_delta_artifact(&args.options);
+    let cleared = run::clear_stale_delta_artifact(&args.options);
     let (selector, note) = run::lein::Selector::for_project(std::path::Path::new("project.clj"));
     if let Some(note) = note {
         eprintln!("greenshift: {note}");
     }
     let backend = run::lein::Lein::new(args.args.clone(), selector, args.max_only_bytes);
-    run::run_with_control(&backend, &args.options, control)
+    run::run_with_control(&backend, &args.options, control, cleared)
 }
 
 /// The history `plan` reads. A missing store is created, and its history
