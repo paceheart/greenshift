@@ -403,15 +403,26 @@ fn export_history_artifact(options: &RunOptions, path: &Path, recorded: Option<S
 /// Whether `path` names the history store at `db` itself, or one of the
 /// SQLite files that holds part of its live state (`-wal`, `-shm`, a
 /// rollback `-journal`): a delta must clear or write over none of them,
-/// not only `db`'s own main file.
+/// not only `db`'s own main file. A sidecar usually does not exist between
+/// runs, so it is matched by its name in `db`'s directory as well as by
+/// inode: a delta written there would become one.
 fn names_store_file(path: &Path, db: &Path) -> bool {
     if same_file(path, db) {
         return true;
     }
+    let directory = |p: &Path| {
+        p.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_path_buf()
+    };
     ["-wal", "-shm", "-journal"].iter().any(|suffix| {
         let mut sidecar = db.as_os_str().to_os_string();
         sidecar.push(suffix);
-        same_file(path, Path::new(&sidecar))
+        let sidecar = PathBuf::from(sidecar);
+        same_file(path, &sidecar)
+            || (path.file_name() == sidecar.file_name()
+                && same_file(&directory(path), &directory(&sidecar)))
     })
 }
 

@@ -246,3 +246,43 @@ fn a_delta_artifact_at_a_store_sidecar_path_is_neither_cleared_nor_written_over(
         );
     }
 }
+
+/// The store's sidecars normally do not exist between runs (it keeps a
+/// rollback journal only during a transaction), so a delta artifact named
+/// as one must be refused by its name and directory, not only when the
+/// file is already there: otherwise the delta is written into the store's
+/// sidecar slot, and every later run keeps that stale delta.
+#[test]
+fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let file = dir.path().join("execution.xml");
+    std::fs::write(
+        &file,
+        r#"<testsuite name="gears"><testcase name="holds"/></testsuite>"#,
+    )
+    .unwrap();
+    let opts = options(&["--db", db.to_str().unwrap(), "--branch", "fixture"]);
+    let history_id = record(&opts, "nextest", std::slice::from_ref(&file)).unwrap();
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut sidecar = db.clone().into_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        assert!(!sidecar.exists(), "{suffix}");
+        assert!(names_store_file(&sidecar, &db), "{suffix}");
+        let opts = options(&[
+            "--db",
+            db.to_str().unwrap(),
+            "--history-artifact",
+            sidecar.to_str().unwrap(),
+            "--history-artifact-mode",
+            "delta",
+        ]);
+        let _cleared = clear_stale_delta_artifact(&opts);
+        export_history_artifact(&opts, &sidecar, Some(history_id.clone()));
+        assert!(!sidecar.exists(), "a delta was written at {suffix}");
+    }
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = elsewhere.path().join("history.sqlite-wal");
+    assert!(!names_store_file(&other, &db));
+}
