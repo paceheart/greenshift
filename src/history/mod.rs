@@ -782,7 +782,11 @@ impl Remote {
     /// [`HistoryError::Conflict`] and is left alone. Canonical history is
     /// neither read nor changed.
     pub fn publish_pending(&self, artifact: &Path) -> Result<PendingOutcome, HistoryError> {
-        let ids = snapshot::history_ids(artifact).map_err(error)?;
+        // Name the ref from the very copy that is saved, never from a
+        // separate read of an artifact that could change in between.
+        let candidate = self.scratch.path().join("pending.sqlite");
+        snapshot::snapshot(artifact, &candidate).map_err(error)?;
+        let ids = snapshot::history_ids(&candidate).map_err(error)?;
         let [id] = ids.as_slice() else {
             return Err(HistoryError::Usage(
                 "a pending history artifact must hold exactly one run; \
@@ -790,8 +794,6 @@ impl Remote {
             ));
         };
         let reference = format!("{PENDING_REF_PREFIX}{id}");
-        let candidate = self.scratch.path().join("pending.sqlite");
-        snapshot::snapshot(artifact, &candidate).map_err(error)?;
         let (tree, oid) = self.commit_snapshot(&compress(&candidate)?)?;
         let lease = format!("--force-with-lease={reference}:");
         let refspec = format!("{oid}:{reference}");
