@@ -1198,6 +1198,77 @@ mod import_tests {
     }
 
     #[test]
+    fn test_snapshot_run_keeps_each_tests_own_result_and_the_runs_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let delta = dir.path().join("delta");
+        record(
+            &db,
+            &[r#"<testsuite name="zeta"><testcase name="first"/></testsuite>"#],
+        );
+        // Recorded as a run records, unkeyed, with the store meeting "turns"
+        // before "holds", the reverse of their order in the export.
+        let report = r#"<testsuite name="gears"><testcase name="turns" time="0.5"><failure/></testcase><testcase name="holds" time="0.25"/><testcase name="first" time="0.125"/></testsuite>"#;
+        let cases: Vec<_> = crate::junit::parse_str(report)
+            .unwrap()
+            .into_cases()
+            .collect();
+        let files = [std::path::PathBuf::from("target/junit.xml")];
+        let recorded = Store::open(&db)
+            .unwrap()
+            .record_run(
+                &NewRun {
+                    commit: None,
+                    source: "fixture",
+                    files: &files,
+                    partial: false,
+                    branch: None,
+                    tag: None,
+                },
+                &cases,
+            )
+            .unwrap();
+        snapshot_run(&db, &recorded.history_id, &delta).unwrap();
+        let conn = Connection::open(&delta).unwrap();
+        let results: Vec<(String, String, String, Option<i64>)> = conn
+            .prepare(
+                "SELECT t.suite,t.name,r.outcome,r.duration_ms FROM results r \
+                 JOIN tests t ON t.id=r.test_id ORDER BY t.suite,t.name",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let row = |suite: &str, name: &str, outcome: &str, ms| {
+            (
+                suite.to_owned(),
+                name.to_owned(),
+                outcome.to_owned(),
+                Some(ms),
+            )
+        };
+        assert_eq!(
+            results,
+            vec![
+                row("gears", "first", "passed", 125),
+                row("gears", "holds", "passed", 250),
+                row("gears", "turns", "failed", 500),
+            ]
+        );
+        assert_eq!(dictionary_rows(&delta).len(), 3);
+        let paths: Vec<Vec<u8>> = conn
+            .prepare("SELECT path FROM run_files ORDER BY position")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(paths, vec![b"target/junit.xml".to_vec()]);
+        assert_eq!(count(&delta, "SELECT count(*) FROM report_memberships"), 0);
+    }
+
+    #[test]
     fn test_snapshot_run_after_a_restore_renumbers_the_rows_still_exports_that_run() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db");
