@@ -37,8 +37,10 @@ Elsewhere (macOS, Windows, ARM) the plugin says so and exits 1: build
 greenshift yourself and use `:path`, below.
 
 The download uses the JVM's own proxy settings, not lein's `http_proxy`
-and `no_proxy` variables. Behind a proxy, pass them to the JVM, for
-example `JVM_OPTS="-Dhttps.proxyHost=proxy.example -Dhttps.proxyPort=3128"
+and `no_proxy` variables. The plugin runs in lein's own JVM, so behind a
+proxy pass them through `LEIN_JVM_OPTS` (not `JVM_OPTS`, which only
+reaches the project's JVM), for example
+`LEIN_JVM_OPTS="-Dhttps.proxyHost=proxy.example -Dhttps.proxyPort=3128"
 lein greenshift --version`.
 
 ## Checksums
