@@ -46,9 +46,12 @@ usage error, exit status 2), and it goes, as its own parentless snapshot
 commit, to `refs/greenshift/pending/<history id>`, named by that run's
 history id. Canonical history is neither read nor changed, and `--cache-dir`
 and `--default-branch` are ignored with a warning. The ref is create-only: the push expects it
-absent, so it never replaces anything. Saving the same run again finds the
-same snapshot there, prints its commit and changes nothing; a ref that holds
-anything else is an error, exit status 1, and is left as it was. In GitHub
+absent, so it never replaces anything. A save prints its commit and names the
+ref on stderr. Saving the same run again with the same greenshift release
+finds the same snapshot there, prints its commit and changes nothing ("the
+same" is the snapshot bytes that release writes, so another release's save
+of that run may differ); a ref that holds anything else is an error, exit
+status 1, naming the ref, and is left as it was. In GitHub
 Actions (or a forge that sets its variables), only a push to a branch may
 save, whichever branch it is; `pull_request` (fork or not) and
 `pull_request_target` runs are refused, as are tag pushes and other events,
@@ -106,8 +109,13 @@ relative JUnit paths when absolute paths should not be shared. The snapshot does
 not redact paths or silently change durable run identities.
 Pending saves (`publish --pending`) extend that audience to runs of every
 pushed branch, unmerged ones included: their branch names, commits, test
-names and paths. Nothing yet removes a pending ref, even once its branch is
-deleted.
+names, paths, timestamps and durations. Nothing yet removes a pending ref,
+even once its branch is deleted. To remove one by hand, list them with
+`git ls-remote <remote> 'refs/greenshift/pending/*'` and delete one with
+`git push <remote> --delete refs/greenshift/pending/<history id>`; that is
+also how to clear a ref a save refused as occupied. Deleting a ref does not
+delete its objects: a hosted forge may serve them by commit id until it
+garbage-collects them, which can take a request to the forge.
 
 ## Stock cache contract
 

@@ -841,7 +841,8 @@ JUnit paths at `greenshift ingest` when absolute paths should not be published;
 fresh directory under `$TMPDIR` (or `/tmp`), so they carry a user name only
 if `$TMPDIR` does. With `--pending`, this reaches the history remote from every
 branch push, not just the default branch, and nothing yet removes a pending ref
-when its branch is deleted.
+when its branch is deleted; [the design notes](docs/design/durable-history.md)
+say how to remove one by hand.
 
 Ordinary history storage errors warn without failing tests; malformed history arguments
 or publish-policy refusals exit 2, and a pending ref that already holds something

@@ -282,7 +282,8 @@ pub struct HistoryPublishOptions {
     /// refs/greenshift/pending/<run history id>, without touching canonical
     /// history. Create-only: the same run saved again changes nothing, and
     /// a ref holding anything else is an error. In CI, allowed for pushes
-    /// to any branch; pull requests are refused.
+    /// to any branch; pull requests are refused. Everyone who can read the
+    /// history remote can read what every branch push saves.
     #[arg(long)]
     pub pending: bool,
 }
