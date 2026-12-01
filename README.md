@@ -829,6 +829,9 @@ canonical and local history rather than discarding unpublished local runs.
 `run --history-artifact PATH` writes the whole store for the publisher;
 with `--history-artifact-mode delta` it writes only the run just recorded, and
 refuses an occupied artifact path rather than replace what is there.
+`history publish --pending` saves such a one-run delta from a branch push
+to its own create-only ref, `refs/greenshift/pending/<run id>`, rather than
+canonical history; pull requests are refused.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone
@@ -836,10 +839,14 @@ with access to the destination repository can read that metadata. Use relative
 JUnit paths at `greenshift ingest` when absolute paths should not be published;
 `run nextest` records the absolute paths of its own JUnit files, in a
 fresh directory under `$TMPDIR` (or `/tmp`), so they carry a user name only
-if `$TMPDIR` does.
+if `$TMPDIR` does. With `--pending`, this reaches the history remote from every
+branch push, not just the default branch, and nothing yet removes a pending ref
+when its branch is deleted; [the design notes](docs/design/durable-history.md)
+say how to remove one by hand.
 
 Ordinary history storage errors warn without failing tests; malformed history arguments
-or publish-policy refusals exit 2. A second CAS rejection does not automatically
+or publish-policy refusals exit 2, and a pending ref that already holds something
+other than the run being saved exits 1. A second CAS rejection does not automatically
 recover that run's new results; durable delivery remains separate work. Ctrl-C
 during history transport terminates its Git helpers and returns 130.
 

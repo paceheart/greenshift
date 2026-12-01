@@ -425,6 +425,18 @@ pub fn validate(path: &Path) -> Result<(), SnapshotError> {
     load(path).map(|_| ())
 }
 
+/// The history ids of the runs a valid snapshot holds, in row order. Like
+/// [`validate`], it rejects any snapshot that is not canonical greenshift data,
+/// so each id is 32 lowercase hex digits: safe as one Git ref name component.
+pub fn history_ids(path: &Path) -> Result<Vec<String>, SnapshotError> {
+    let data = load(path)?;
+    Ok(data
+        .runs
+        .iter()
+        .map(|run| run.metadata().history_id().as_str().to_owned())
+        .collect())
+}
+
 /// Whether [`write()`] may replace a file already at its output.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Destination {
@@ -1215,6 +1227,48 @@ mod import_tests {
         assert_eq!(identities(&twice), identities(&db));
         assert_eq!(count(&twice, "SELECT count(*) FROM results"), 2);
         assert_eq!(count(&twice, "SELECT count(*) FROM report_memberships"), 2);
+    }
+
+    #[test]
+    fn test_history_ids_lists_every_run_in_row_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let mut store = Store::open(&db).unwrap();
+        // Random ids: record until their row order is not also their sorted
+        // order, so the order asserted is the rows' own.
+        for run in 0.. {
+            assert!(run < 20, "random ids stayed sorted");
+            store
+                .record_run(
+                    &NewRun {
+                        commit: None,
+                        source: &format!("run-{run}"),
+                        files: &[],
+                        partial: false,
+                        branch: None,
+                        tag: None,
+                    },
+                    std::iter::empty(),
+                )
+                .unwrap();
+            let rows: Vec<String> = Connection::open(&db)
+                .unwrap()
+                .prepare("SELECT history_id FROM runs ORDER BY id")
+                .unwrap()
+                .query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            if rows.is_sorted() {
+                continue;
+            }
+            assert_eq!(history_ids(&db).unwrap(), rows);
+            assert!(rows.iter().all(|id| id.len() == 32
+                && id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))));
+            break;
+        }
     }
 
     fn history_id(path: &Path, row: i64) -> String {

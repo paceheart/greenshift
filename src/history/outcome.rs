@@ -108,3 +108,47 @@ pub enum RestoreOutcome {
     Missing,
     Restored(MergeReport),
 }
+
+/// A run saved as pending history: the ref it is at and the commit there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingOutcome {
+    reference: Box<str>,
+    oid: Box<str>,
+    created: bool,
+}
+
+impl PendingOutcome {
+    /// This publish created `reference`, at `oid`.
+    pub(super) fn saved(reference: String, oid: String) -> Self {
+        Self::new(reference, oid, true)
+    }
+
+    /// `reference` already held this run, at `oid`; nothing changed.
+    pub(super) fn already_saved(reference: String, oid: String) -> Self {
+        Self::new(reference, oid, false)
+    }
+
+    fn new(reference: String, oid: String, created: bool) -> Self {
+        Self {
+            reference: reference.into_boxed_str(),
+            oid: oid.into_boxed_str(),
+            created,
+        }
+    }
+
+    /// The pending ref, `refs/greenshift/pending/<run history id>`.
+    pub fn reference(&self) -> &str {
+        &self.reference
+    }
+
+    /// The commit at [`Self::reference`].
+    pub fn oid(&self) -> &str {
+        &self.oid
+    }
+
+    /// Whether this publish created the ref; false when the same snapshot
+    /// was already there.
+    pub fn created(&self) -> bool {
+        self.created
+    }
+}

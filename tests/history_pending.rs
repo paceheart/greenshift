@@ -1,0 +1,620 @@
+//! `history publish --pending`: a branch push run saves its delta artifact
+//! as `refs/greenshift/pending/<run-id>`, create-only.
+
+use std::path::Path;
+use std::process::Command;
+
+use greenshift::history::Remote;
+use greenshift::store::Store;
+use predicates::prelude::*;
+use rusqlite::Connection;
+
+#[path = "common/history_fixtures.rs"]
+mod history_fixtures;
+use history_fixtures::repository;
+
+fn record(path: &Path, name: &str) {
+    history_fixtures::record_on(path, name, "feature");
+}
+
+fn history_ids(path: &Path) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn
+        .prepare("SELECT history_id FROM runs ORDER BY history_id")
+        .unwrap();
+    let ids = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    ids
+}
+
+/// Run Git on `repo` with a fixed fake identity, so a test that commits
+/// does not depend on one being configured where it runs.
+fn git(repo: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "git {args:?} failed");
+    output.stdout
+}
+
+/// Every greenshift ref in `repo`, as `(name, object)` pairs.
+fn greenshift_refs(repo: &Path) -> Vec<(String, String)> {
+    let listed = git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/greenshift/",
+        ],
+    );
+    String::from_utf8(listed)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (name, oid) = line.split_once(' ').unwrap();
+            (name.to_owned(), oid.to_owned())
+        })
+        .collect()
+}
+
+/// The history ids of the runs the snapshot at `reference` holds.
+fn runs_at(repo: &Path, reference: &str, scratch: &Path) -> Vec<String> {
+    use std::io::Read;
+    let compressed = git(
+        repo,
+        &[
+            "cat-file",
+            "blob",
+            &format!("{reference}:history.sqlite.gz"),
+        ],
+    );
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(compressed.as_slice())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let path = scratch.join(format!("read-{}.sqlite", reference.replace('/', "-")));
+    std::fs::write(&path, bytes).unwrap();
+    history_ids(&path)
+}
+
+/// `history publish --pending` of `db` to `repo`, as a CI job on `event`
+/// for `git_ref` would run it.
+fn pending(repo: &Path, db: &Path, event: &str, git_ref: &str) -> assert_cmd::assert::Assert {
+    pending_with(repo, db, event, git_ref, |_| {})
+}
+
+/// [`pending`], with `adjust` applied to the command before it runs.
+fn pending_with(
+    repo: &Path,
+    db: &Path,
+    event: &str,
+    git_ref: &str,
+    adjust: impl FnOnce(&mut assert_cmd::Command),
+) -> assert_cmd::assert::Assert {
+    let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
+    command
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_REF", git_ref)
+        .args(["history", "publish", "--pending", "--remote"])
+        .arg(repo)
+        .arg("--db")
+        .arg(db);
+    adjust(&mut command);
+    command.assert()
+}
+
+#[test]
+fn branch_push_saves_exactly_its_pending_ref_holding_its_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
+    let output = pending(&repo, &delta, "push", "refs/heads/feature")
+        .success()
+        .stderr(predicates::str::contains(format!("saved {reference}")))
+        .get_output()
+        .stdout
+        .clone();
+    let refs = greenshift_refs(&repo);
+    assert_eq!(
+        refs.iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec![reference.as_str()]
+    );
+    assert_eq!(String::from_utf8(output).unwrap().trim(), refs[0].1);
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![id]);
+}
+
+#[test]
+fn repushing_the_same_run_is_a_no_op_success() {
+    // A save repeated within the same second builds the very same commit,
+    // which Git reports as already up to date rather than lease-rejected;
+    // one in a later second takes the lease-rejected path. Either way the
+    // run was already saved, so each save starts on a fresh second and the
+    // second save must say so.
+    for _ in 0..3 {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("remote.git");
+        repository(&repo);
+        let delta = dir.path().join("delta.sqlite");
+        record(&delta, "branch");
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_nanos(
+            1_000_000_000 - u64::from(since_epoch.subsec_nanos()),
+        ));
+        pending(&repo, &delta, "push", "refs/heads/feature").success();
+        let before = greenshift_refs(&repo);
+        let output = pending(&repo, &delta, "push", "refs/heads/feature")
+            .success()
+            .stderr(predicates::str::contains("already holds this run"))
+            .get_output()
+            .stdout
+            .clone();
+        assert_eq!(greenshift_refs(&repo), before);
+        assert_eq!(String::from_utf8(output).unwrap().trim(), before[0].1);
+    }
+}
+
+#[test]
+fn a_different_object_at_the_pending_ref_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let other = dir.path().join("other.sqlite");
+    record(&other, "other");
+    pending(&repo, &other, "push", "refs/heads/feature").success();
+    let [(other_ref, other_oid)] = <[_; 1]>::try_from(greenshift_refs(&repo)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
+    git(&repo, &["update-ref", &reference, &other_oid]);
+    git(&repo, &["update-ref", "-d", &other_ref]);
+    let before = greenshift_refs(&repo);
+    pending(&repo, &delta, "push", "refs/heads/feature")
+        .code(1)
+        .stderr(predicates::str::contains(format!(
+            "{reference} already holds something other than this run's snapshot"
+        )));
+    assert_eq!(greenshift_refs(&repo), before);
+}
+
+#[test]
+fn pull_requests_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    // Refused by event alone, so a fork's pull request is refused too.
+    for (event, git_ref) in [
+        ("pull_request", "refs/pull/1/merge"),
+        ("pull_request_target", "refs/heads/main"),
+    ] {
+        pending(&repo, &delta, event, git_ref)
+            .code(2)
+            .stderr(predicates::str::contains("refused"));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn only_branch_pushes_may_save_a_pending_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    for (event, git_ref) in [
+        ("push", "refs/tags/v1.0.0"),
+        ("push", "refs/heads/"),
+        ("workflow_dispatch", "refs/heads/feature"),
+        ("schedule", "refs/heads/main"),
+    ] {
+        pending(&repo, &delta, event, git_ref)
+            .code(2)
+            .stderr(predicates::str::contains("only branch pushes"));
+    }
+    // A CI job that does not say what it is for is not a branch push either.
+    for unset in ["GITHUB_EVENT_NAME", "GITHUB_REF"] {
+        pending_with(&repo, &delta, "push", "refs/heads/feature", |command| {
+            command.env_remove(unset);
+        })
+        .code(2)
+        .stderr(predicates::str::contains("only branch pushes"));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn an_artifact_not_holding_exactly_one_run_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let full = dir.path().join("full.sqlite");
+    record(&full, "first");
+    record(&full, "second");
+    let empty = dir.path().join("empty.sqlite");
+    Store::open(&empty).unwrap();
+    for artifact in [&full, &empty] {
+        pending(&repo, artifact, "push", "refs/heads/feature")
+            .code(2)
+            .stderr(predicates::str::contains(
+                "usage error: history artifact: a pending save needs exactly one run",
+            ));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn outside_ci_a_pending_save_is_not_policed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("GITHUB_REF")
+        .args(["history", "publish", "--pending", "--remote"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&delta)
+        .assert()
+        .success();
+    assert_eq!(greenshift_refs(&repo).len(), 1);
+}
+
+#[test]
+fn a_non_commit_at_the_pending_ref_is_refused_and_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let tree = String::from_utf8(git(&repo, &["rev-parse", &format!("{reference}^{{tree}}")]))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let blob = String::from_utf8(git(
+        &repo,
+        &["rev-parse", &format!("{reference}:history.sqlite.gz")],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    // The very snapshot this run would save, but as a bare tree; and its
+    // blob alone. Neither is a saved run.
+    for object in [tree, blob] {
+        git(&repo, &["update-ref", &reference, &object]);
+        let before = greenshift_refs(&repo);
+        pending(&repo, &delta, "push", "refs/heads/feature")
+            .code(1)
+            .stderr(predicates::str::contains(
+                "already holds something other than this run's snapshot",
+            ));
+        assert_eq!(greenshift_refs(&repo), before);
+    }
+}
+
+#[test]
+fn the_same_snapshot_committed_differently_is_found_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let reference = format!("refs/greenshift/pending/{id}");
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    // Another commit of the same tree, so it differs from any commit this
+    // publish could build itself, whatever the clock says.
+    let planted = String::from_utf8(git(
+        &repo,
+        &[
+            "commit-tree",
+            &format!("{reference}^{{tree}}"),
+            "-m",
+            "saved earlier",
+        ],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    git(&repo, &["update-ref", &reference, &planted]);
+    let output = pending(&repo, &delta, "push", "refs/heads/feature")
+        .success()
+        .stderr(predicates::str::contains("already holds this run"))
+        .get_output()
+        .stdout
+        .clone();
+    assert_eq!(String::from_utf8(output).unwrap().trim(), planted);
+    assert_eq!(greenshift_refs(&repo), vec![(reference, planted)]);
+}
+
+#[test]
+fn canonical_only_options_are_ignored_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let cache = dir.path().join("cache");
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF", "refs/heads/feature")
+        .args(["history", "publish", "--pending", "--remote"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&delta)
+        .arg("--cache-dir")
+        .arg(&cache)
+        .args(["--default-branch", "main"])
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("--cache-dir"))
+        .stderr(predicates::str::contains("--default-branch"));
+    assert!(!cache.exists());
+    assert_eq!(greenshift_refs(&repo).len(), 1);
+}
+
+/// Storage trouble during a pending save warns and leaves the job's exit
+/// status alone, as for every other history operation; only policy
+/// refusals (2) and an occupied pending ref (1) fail it.
+#[cfg(unix)]
+#[test]
+fn storage_failures_while_saving_warn_and_succeed_without_a_ref() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let missing = dir.path().join("missing.sqlite");
+    let garbage = dir.path().join("garbage.sqlite");
+    std::fs::write(&garbage, b"not a database").unwrap();
+    for (remote, artifact) in [
+        (repo.as_path(), missing.as_path()),
+        (repo.as_path(), garbage.as_path()),
+        (dir.path().join("absent.git").as_path(), delta.as_path()),
+    ] {
+        pending(remote, artifact, "push", "refs/heads/feature")
+            .success()
+            .stdout("")
+            .stderr(predicates::str::contains("⚠"));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+
+    // The remote refuses the push outright, not for its lease.
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature")
+        .success()
+        .stdout("")
+        .stderr(predicates::str::contains("git operation failed"));
+    std::fs::remove_file(&hook).unwrap();
+    assert_eq!(greenshift_refs(&repo), vec![]);
+
+    // The lease is rejected, yet the ref is gone when looked up again: there
+    // is nothing to compare, so the push failure itself is what is reported.
+    let wrapper = dir.path().join("bin");
+    std::fs::create_dir(&wrapper).unwrap();
+    std::fs::write(
+        wrapper.join("git"),
+        "#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then\n  printf '!\\tx:refs/greenshift/pending/x\\t[rejected] (stale info)\\n'\n  exit 1\n fi\ndone\nexec \"$REAL_GIT\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(real.status.success());
+    let real_git = String::from_utf8(real.stdout).unwrap();
+    pending_with(&repo, &delta, "push", "refs/heads/feature", |command| {
+        command
+            .env(
+                "PATH",
+                format!("{}:{}", wrapper.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("REAL_GIT", real_git.trim());
+    })
+    .success()
+    .stdout("")
+    .stderr(predicates::str::contains("git operation failed"));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+/// A push Git reports as already up to date (`=`) found this very commit
+/// at the ref: already saved, not created. Forced with a stand-in Git, as a
+/// real save only gets there when it builds the same commit as an earlier
+/// save, which takes the same clock second.
+#[cfg(unix)]
+#[test]
+fn a_push_already_up_to_date_is_already_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let wrapper = dir.path().join("bin");
+    std::fs::create_dir(&wrapper).unwrap();
+    std::fs::write(
+        wrapper.join("git"),
+        "#!/bin/sh\nfor arg in \"$@\"; do\n if [ \"$arg\" = push ]; then\n  printf 'To remote\\n=\\tx:refs/greenshift/pending/x\\t[up to date]\\nDone\\n'\n  exit 0\n fi\ndone\nexec \"$REAL_GIT\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(real.status.success());
+    let real_git = String::from_utf8(real.stdout).unwrap();
+    pending_with(&repo, &delta, "push", "refs/heads/feature", |command| {
+        command
+            .env(
+                "PATH",
+                format!("{}:{}", wrapper.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("REAL_GIT", real_git.trim());
+    })
+    .success()
+    .stderr(predicates::str::contains(format!(
+        "refs/greenshift/pending/{id} already holds this run"
+    )))
+    .stderr(predicates::str::contains("saved ").not());
+}
+
+/// Two jobs saving at once meet at the remote's create-only check: one
+/// creates the ref, and the other finds its run already there.
+#[cfg(unix)]
+#[test]
+fn simultaneous_saves_of_one_run_create_its_ref_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    // Hold both receive-pack processes after advertisement, so both pushes
+    // expect the ref absent and the server's create-only check decides.
+    // The wait gives up after about 30 s, under the 60 s Git timeout, so a
+    // slow second save on a loaded host still meets the first.
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::write(&hook,"#!/bin/sh\nmkdir -p \"$GIT_DIR/race-barrier\"\ntouch \"$GIT_DIR/race-barrier/$$\"\ni=0\nwhile [ \"$(ls \"$GIT_DIR/race-barrier\" | wc -l)\" -lt 2 ]; do\n i=$((i+1)); [ \"$i\" -lt 3000 ] || exit 1\n sleep .01\ndone\n").unwrap();
+    std::fs::set_permissions(hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let outcomes: Vec<_> = std::thread::scope(|scope| {
+        let saves: Vec<_> = (0..2)
+            .map(|_| {
+                let (repo, delta, barrier) = (&repo, &delta, &barrier);
+                scope.spawn(move || {
+                    let remote = Remote::new(repo.to_str().unwrap()).unwrap();
+                    barrier.wait();
+                    remote.publish_pending(delta).unwrap()
+                })
+            })
+            .collect();
+        saves.into_iter().map(|save| save.join().unwrap()).collect()
+    });
+    let reference = format!("refs/greenshift/pending/{id}");
+    let refs = greenshift_refs(&repo);
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].0, reference);
+    assert_eq!(
+        outcomes.iter().filter(|outcome| outcome.created()).count(),
+        1
+    );
+    for outcome in &outcomes {
+        assert_eq!(outcome.reference(), reference);
+        assert_eq!(outcome.oid(), refs[0].1);
+    }
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![id]);
+}
+
+/// The object at `reference` in `repo`.
+fn object_at(repo: &Path, reference: &str) -> String {
+    String::from_utf8(git(repo, &["rev-parse", reference]))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn canonical_history_is_neither_read_nor_changed() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let canonical = dir.path().join("canonical.sqlite");
+    record(&canonical, "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&canonical, None)
+        .unwrap();
+    let published = object_at(&repo, "refs/greenshift/history");
+    let delta = dir.path().join("delta.sqlite");
+    record(&delta, "branch");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    assert_eq!(object_at(&repo, "refs/greenshift/history"), published);
+    // Only this run, not merged with canonical history as plain publish would.
+    let reference = format!("refs/greenshift/pending/{id}");
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![id]);
+
+    // Canonical history that could not even be read does not stop a save.
+    let blob = String::from_utf8(git(
+        &repo,
+        &["rev-parse", "refs/greenshift/history:history.sqlite.gz"],
+    ))
+    .unwrap()
+    .trim()
+    .to_owned();
+    git(&repo, &["update-ref", "refs/greenshift/history", &blob]);
+    let other = dir.path().join("other.sqlite");
+    record(&other, "other");
+    pending(&repo, &other, "push", "refs/heads/feature")
+        .success()
+        .stderr(predicates::str::contains("saved "));
+    assert_eq!(object_at(&repo, "refs/greenshift/history"), blob);
+    assert_eq!(greenshift_refs(&repo).len(), 3);
+}
+
+#[test]
+fn a_delta_exported_from_a_store_saves_its_one_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let db = dir.path().join("history.sqlite");
+    record(&db, "earlier");
+    record(&db, "latest");
+    let latest: String = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT history_id FROM runs WHERE source='latest'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    // The artifact `run --history-artifact-mode delta` writes.
+    let delta = dir.path().join("delta.sqlite");
+    greenshift::history::snapshot::snapshot_run(&db, &latest, &delta).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let reference = format!("refs/greenshift/pending/{latest}");
+    assert_eq!(
+        greenshift_refs(&repo)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        vec![reference.clone()]
+    );
+    assert_eq!(runs_at(&repo, &reference, dir.path()), vec![latest]);
+}
