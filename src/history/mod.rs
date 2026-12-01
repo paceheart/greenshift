@@ -782,7 +782,7 @@ impl Remote {
                     },
                 ) if !retried => {
                     let head = self.head()?;
-                    if head == old {
+                    if head == old && folded.is_empty() {
                         return Err(err);
                     }
                     retried = true;

@@ -834,11 +834,17 @@ fn a_publish_naming_no_default_branch_leaves_pending_runs_alone() {
     );
 }
 
-/// A publish whose first `times` pushes each find canonical history moved
-/// on just before them, by a stand-in Git that commits the baseline's tree
-/// anew; returns what it printed on stdout and how many pushes it made.
+/// A publish whose first `times` pushes each find `reference` moved on just
+/// before them, by a stand-in Git that commits its tree anew; returns what
+/// it printed on stdout and how many pushes it made.
 #[cfg(unix)]
-fn publish_racing(repo: &Path, db: &Path, dir: &Path, times: usize) -> (String, usize) {
+fn publish_racing(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+) -> (String, usize) {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("bin");
     std::fs::create_dir(&wrapper).unwrap();
@@ -850,8 +856,8 @@ for arg in "$@"; do
   echo push >> "$PUSH_LOG"
   pushes=$(wc -l < "$PUSH_LOG")
   if [ "$pushes" -le "$TIMES" ]; then
-   moved=$(echo "competitor $pushes" | "$REAL_GIT" --git-dir="$TARGET_REPO" commit-tree "$BASELINE_TREE") || exit 98
-   "$REAL_GIT" --git-dir="$TARGET_REPO" update-ref refs/greenshift/history "$moved" || exit 98
+   moved=$(echo "competitor $pushes" | GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid "$REAL_GIT" --git-dir="$TARGET_REPO" commit-tree "$RACE_TREE") || exit 98
+   "$REAL_GIT" --git-dir="$TARGET_REPO" update-ref "$RACE_REF" "$moved" || exit 98
   fi
   break
  fi
@@ -878,9 +884,10 @@ exec "$REAL_GIT" "$@"
             .env("PUSH_LOG", &log)
             .env("TIMES", times.to_string())
             .env("TARGET_REPO", repo)
+            .env("RACE_REF", reference)
             .env(
-                "BASELINE_TREE",
-                object_at(repo, "refs/greenshift/history^{tree}"),
+                "RACE_TREE",
+                object_at(repo, &format!("{reference}^{{tree}}")),
             );
     })
     .success()
@@ -911,7 +918,7 @@ fn a_lost_compare_and_swap_deletes_no_pending_ref() {
     assert_eq!(pending_before.len(), 2);
     let main = dir.path().join("main.sqlite");
     history_fixtures::record_on(&main, "main", "main");
-    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 2);
+    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 2, "refs/greenshift/history");
     assert_eq!((stdout.as_str(), pushes), ("", 2));
     let refs = greenshift_refs(&repo);
     assert_eq!(&refs[1..], pending_before.as_slice());
@@ -937,7 +944,40 @@ fn a_retried_compare_and_swap_still_folds_pending_runs() {
     let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
     let main = dir.path().join("main.sqlite");
     history_fixtures::record_on(&main, "main", "main");
-    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 1);
+    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 1, "refs/greenshift/history");
+    assert_eq!(pushes, 2);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
+/// A pending ref that moves between being read and the push fails its
+/// lease; the publish retries, folding what the ref now holds.
+#[cfg(unix)]
+#[test]
+fn a_pending_ref_moved_before_the_push_is_retried_and_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let (stdout, pushes) = publish_racing(
+        &repo,
+        &main,
+        dir.path(),
+        1,
+        &format!("refs/greenshift/pending/{branch_run}"),
+    );
     assert_eq!(pushes, 2);
     assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
     assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
