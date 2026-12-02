@@ -274,13 +274,15 @@ pub struct HistoryPublishOptions {
     #[command(flatten)]
     pub data: HistoryDataOptions,
     /// Required for CI publishing: the forge's configured default branch.
+    /// Also folds pending runs into canonical history, deleting their refs.
     /// Ignored, with a warning, by --pending.
     #[arg(long)]
     pub default_branch: Option<String>,
     /// Save a delta artifact (`run --history-artifact-mode delta`), which
     /// must hold exactly one run, as pending history at
     /// refs/greenshift/pending/<run history id>, without touching canonical
-    /// history. Create-only: the same run saved again changes nothing, and
+    /// history. Create-only: the same run saved again before it folds in
+    /// changes nothing, and
     /// a ref holding anything else is an error. In CI, allowed for pushes
     /// to any branch; pull requests are refused. Everyone who can read the
     /// history remote can read what every branch push saves.
@@ -914,8 +916,14 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                 }
             }
             HistoryCommand::Publish(options) => {
-                let published =
-                    remote.publish(&options.data.db, options.data.cache_dir.as_deref())?;
+                let published = remote.publish_folding(
+                    &options.data.db,
+                    options.data.cache_dir.as_deref(),
+                    options
+                        .default_branch
+                        .as_deref()
+                        .filter(|branch| !branch.is_empty()),
+                )?;
                 println!("{}", published.oid());
                 show_publish_report(published.report());
             }

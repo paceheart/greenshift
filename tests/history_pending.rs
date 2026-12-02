@@ -618,3 +618,739 @@ fn a_delta_exported_from_a_store_saves_its_one_run() {
     );
     assert_eq!(runs_at(&repo, &reference, dir.path()), vec![latest]);
 }
+
+/// Plain `history publish` of `db` to `repo`, as the default-branch
+/// publisher runs it for a push to `main`.
+fn publish(repo: &Path, db: &Path) -> assert_cmd::assert::Assert {
+    publish_with(repo, db, |_| {})
+}
+
+/// [`publish`], with `adjust` applied to the command before it runs.
+fn publish_with(
+    repo: &Path,
+    db: &Path,
+    adjust: impl FnOnce(&mut assert_cmd::Command),
+) -> assert_cmd::assert::Assert {
+    let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
+    command
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_EVENT_NAME", "push")
+        .env("GITHUB_REF", "refs/heads/main")
+        .args(["history", "publish", "--default-branch", "main", "--remote"])
+        .arg(repo)
+        .arg("--db")
+        .arg(db);
+    adjust(&mut command);
+    command.assert()
+}
+
+/// A one-run delta recorded from `source` on `branch`, saved as pending
+/// history from a push to `feature`; its run's history id.
+fn save_pending(repo: &Path, dir: &Path, source: &str, branch: &str) -> String {
+    let delta = dir.join(format!("{source}.sqlite"));
+    history_fixtures::record_on(&delta, source, branch);
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    pending(repo, &delta, "push", "refs/heads/feature").success();
+    id
+}
+
+/// The names of every greenshift ref in `repo`.
+fn ref_names(repo: &Path) -> Vec<String> {
+    greenshift_refs(repo)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn sorted(mut ids: Vec<String>) -> Vec<String> {
+    ids.sort();
+    ids
+}
+
+#[test]
+fn default_branch_publish_folds_a_pending_run_and_deletes_its_ref() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let output = publish(&repo, &main).success().get_output().stdout.clone();
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        String::from_utf8(output).unwrap().trim(),
+        object_at(&repo, "refs/greenshift/history")
+    );
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
+#[test]
+fn two_pending_runs_both_fold() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let first = save_pending(&repo, dir.path(), "first", "feature");
+    let second = save_pending(&repo, dir.path(), "second", "other-feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main).success();
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![first, second]].concat())
+    );
+}
+
+#[test]
+fn a_pending_run_already_in_history_is_deleted_without_a_second_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("branch.sqlite");
+    history_fixtures::record_on(&delta, "branch", "feature");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&delta, None)
+        .unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains("replays reports").not());
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![id]].concat())
+    );
+}
+
+#[test]
+fn unreadable_pending_entries_are_skipped_with_a_warning_and_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let planted = save_pending(&repo, dir.path(), "planted", "feature");
+    let planted_ref = format!("refs/greenshift/pending/{planted}");
+    let commit = object_at(&repo, &planted_ref);
+    let blob = object_at(&repo, &format!("{planted_ref}:history.sqlite.gz"));
+    git(&repo, &["update-ref", "-d", &planted_ref]);
+    let two = dir.path().join("two.sqlite");
+    history_fixtures::record_on(&two, "one", "feature");
+    history_fixtures::record_on(&two, "two", "feature");
+    let elsewhere = dir.path().join("elsewhere.git");
+    repository(&elsewhere);
+    let several = Remote::new(elsewhere.to_str().unwrap())
+        .unwrap()
+        .publish(&two, None)
+        .unwrap()
+        .oid()
+        .to_owned();
+    git(&repo, &["fetch", &elsewhere.to_string_lossy(), &several]);
+    let bad = [
+        // Not a snapshot commit at all.
+        (format!("refs/greenshift/pending/{}", "a".repeat(32)), blob),
+        // A run's snapshot, but under another run's name.
+        (
+            format!("refs/greenshift/pending/{}", "b".repeat(32)),
+            commit.clone(),
+        ),
+        // A name no run can have.
+        ("refs/greenshift/pending/not-a-run".to_owned(), commit),
+        // Two runs.
+        (
+            format!("refs/greenshift/pending/{}", "c".repeat(32)),
+            several,
+        ),
+    ];
+    for (reference, object) in &bad {
+        git(&repo, &["update-ref", reference, object]);
+    }
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let assert = publish(&repo, &main).success();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    for (reference, _) in &bad {
+        assert!(
+            stderr.contains(&format!("⚠ pending history {reference} was skipped")),
+            "{stderr}"
+        );
+    }
+    let mut left = bad.to_vec();
+    left.push((
+        "refs/greenshift/history".to_owned(),
+        object_at(&repo, "refs/greenshift/history"),
+    ));
+    left.sort();
+    assert_eq!(greenshift_refs(&repo), left);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![good]].concat())
+    );
+}
+
+/// Issue #80: a pending run's branch is the pusher's unverified claim, so a
+/// run claiming the default branch is never folded in as one of its runs.
+#[test]
+fn a_pending_run_claiming_the_default_branch_is_skipped_and_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let claimed = save_pending(&repo, dir.path(), "claimed", "main");
+    let claimed_ref = format!("refs/greenshift/pending/{claimed}");
+    let before = object_at(&repo, &claimed_ref);
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(format!(
+            "⚠ pending history {claimed_ref} was skipped"
+        )));
+    assert_eq!(
+        ref_names(&repo),
+        vec!["refs/greenshift/history".to_owned(), claimed_ref.clone()]
+    );
+    assert_eq!(object_at(&repo, &claimed_ref), before);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
+/// Without a default branch to tell its own runs from claims of it, publish
+/// folds nothing in.
+#[test]
+fn a_publish_naming_no_default_branch_leaves_pending_runs_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let pending_ref = format!("refs/greenshift/pending/{branch_run}");
+    let before = object_at(&repo, &pending_ref);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_EVENT_NAME")
+        .env_remove("GITHUB_REF")
+        .args(["history", "publish", "--remote"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&main)
+        .assert()
+        .success();
+    assert_eq!(object_at(&repo, &pending_ref), before);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&main)
+    );
+}
+
+/// A publish whose first `times` pushes each find `reference` moved on just
+/// before them, by a stand-in Git that commits its tree anew; returns what
+/// it printed on stdout and how many pushes it made.
+#[cfg(unix)]
+fn publish_racing(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+) -> (String, usize) {
+    use std::os::unix::fs::PermissionsExt;
+    let wrapper = dir.join("bin");
+    std::fs::create_dir(&wrapper).unwrap();
+    std::fs::write(
+        wrapper.join("git"),
+        r#"#!/bin/sh
+for arg in "$@"; do
+ if [ "$arg" = push ]; then
+  echo push >> "$PUSH_LOG"
+  pushes=$(wc -l < "$PUSH_LOG")
+  if [ "$pushes" -le "$TIMES" ]; then
+   moved=$(echo "competitor $pushes" | GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid "$REAL_GIT" --git-dir="$TARGET_REPO" commit-tree "$RACE_TREE") || exit 98
+   "$REAL_GIT" --git-dir="$TARGET_REPO" update-ref "$RACE_REF" "$moved" || exit 98
+  fi
+  break
+ fi
+done
+exec "$REAL_GIT" "$@"
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(wrapper.join("git"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let real = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    assert!(real.status.success());
+    let real_git = String::from_utf8(real.stdout).unwrap();
+    let log = dir.join("push.log");
+    let output = publish_with(repo, db, |command| {
+        command
+            .env(
+                "PATH",
+                format!("{}:{}", wrapper.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("REAL_GIT", real_git.trim())
+            .env("PUSH_LOG", &log)
+            .env("TIMES", times.to_string())
+            .env("TARGET_REPO", repo)
+            .env("RACE_REF", reference)
+            .env(
+                "RACE_TREE",
+                object_at(repo, &format!("{reference}^{{tree}}")),
+            );
+    })
+    .success()
+    .get_output()
+    .clone();
+    let pushes = std::fs::read_to_string(&log).unwrap().lines().count();
+    (String::from_utf8(output.stdout).unwrap(), pushes)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lost_compare_and_swap_deletes_no_pending_ref() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    save_pending(&repo, dir.path(), "first", "feature");
+    save_pending(&repo, dir.path(), "second", "feature");
+    let pending_before: Vec<_> = greenshift_refs(&repo)
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("refs/greenshift/pending/"))
+        .collect();
+    assert_eq!(pending_before.len(), 2);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 2, "refs/greenshift/history");
+    assert_eq!((stdout.as_str(), pushes), ("", 2));
+    let refs = greenshift_refs(&repo);
+    assert_eq!(&refs[1..], pending_before.as_slice());
+    // Canonical history is where the competitor left it.
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&baseline)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_retried_compare_and_swap_still_folds_pending_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 1, "refs/greenshift/history");
+    assert_eq!(pushes, 2);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
+/// A pending ref that moves between being read and the push fails its
+/// lease; the publish retries, folding what the ref now holds.
+#[cfg(unix)]
+#[test]
+fn a_pending_ref_moved_before_the_push_is_retried_and_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let (stdout, pushes) = publish_racing(
+        &repo,
+        &main,
+        dir.path(),
+        1,
+        &format!("refs/greenshift/pending/{branch_run}"),
+    );
+    assert_eq!(pushes, 2);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
+/// Canonical history moved after the push's ref advertisement: the remote
+/// fails the whole atomic push, and the publish retries.
+#[cfg(unix)]
+#[test]
+fn a_compare_and_swap_lost_on_the_remote_during_an_atomic_push_is_retried() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let tree = object_at(&repo, "refs/greenshift/history^{tree}");
+    let moved = String::from_utf8(git(&repo, &["commit-tree", &tree, "-m", "competitor"])).unwrap();
+    let hook = repo.join("hooks/pre-receive");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\nif mkdir \"$GIT_DIR/raced\" 2>/dev/null; then\n env -u GIT_QUARANTINE_PATH git update-ref refs/greenshift/history {}\nfi\n",
+            moved.trim()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let stdout = publish(&repo, &main).success().get_output().stdout.clone();
+    assert!(repo.join("raced").is_dir());
+    assert_eq!(
+        String::from_utf8(stdout).unwrap().trim(),
+        object_at(&repo, "refs/greenshift/history")
+    );
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main), vec![branch_run]].concat())
+    );
+}
+
+/// A pending run whose report group partly overlaps one in history would
+/// lose the rest of its group if folded, so it is skipped and left in place.
+#[test]
+fn a_pending_run_partly_overlapping_a_report_group_is_skipped_and_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let mut reports = Vec::new();
+    for name in ["a", "b"] {
+        let report = dir.path().join(format!("{name}.xml"));
+        std::fs::write(
+            &report,
+            format!(
+                r#"<testsuite name="gears"><testcase name="{name}" time="0.025"/></testsuite>"#
+            ),
+        )
+        .unwrap();
+        reports.push(report);
+    }
+    let ingest = |db: &Path, source: &str, files: &[std::path::PathBuf]| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", source, "--branch", "feature",
+            ])
+            .args(files)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, "baseline", &reports[..1]);
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let delta = dir.path().join("overlap.sqlite");
+    ingest(&delta, "overlap", &reports);
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let overlap_ref = format!("refs/greenshift/pending/{id}");
+    let before = object_at(&repo, &overlap_ref);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(format!(
+            "⚠ pending history {overlap_ref} was skipped"
+        )));
+    assert_eq!(object_at(&repo, &overlap_ref), before);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main)].concat())
+    );
+}
+
+/// A pending snapshot in write-ahead-log mode leaves SQLite sidecars where
+/// it was read; the pending refs listed after it must still fold.
+#[test]
+fn a_write_ahead_log_pending_snapshot_does_not_block_later_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let wal = dir.path().join("wal.sqlite");
+    history_fixtures::record_on(&wal, "wal", "feature");
+    let mode: String = Connection::open(&wal)
+        .unwrap()
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "wal");
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut encoder, &std::fs::read(&wal).unwrap()).unwrap();
+    let gz = dir.path().join("wal.sqlite.gz");
+    std::fs::write(&gz, encoder.finish().unwrap()).unwrap();
+    let blob =
+        String::from_utf8(git(&repo, &["hash-object", "-w", &gz.to_string_lossy()])).unwrap();
+    let index = dir.path().join("index");
+    let tree = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "git --git-dir=\"$0\" update-index --add --cacheinfo 100644,{},history.sqlite.gz && git --git-dir=\"$0\" write-tree",
+            blob.trim()
+        ))
+        .arg(&repo)
+        .env("GIT_INDEX_FILE", &index)
+        .output()
+        .unwrap();
+    assert!(tree.status.success());
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let commit = String::from_utf8(git(&repo, &["commit-tree", tree.trim(), "-m", "wal"])).unwrap();
+    // Listed before any run id.
+    let planted = format!("refs/greenshift/pending/{}", "0".repeat(32));
+    git(&repo, &["update-ref", &planted, commit.trim()]);
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main).success();
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![good]].concat())
+    );
+}
+
+/// A pending run whose reports history already holds under another source
+/// label folds in as a replay: history keeps its own run and label, so the
+/// publish says so rather than dropping
+/// the pending run and its ref without a word.
+#[test]
+fn a_pending_run_replaying_reports_already_in_history_is_warned_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let report = dir.path().join("a.xml");
+    std::fs::write(
+        &report,
+        r#"<testsuite name="gears"><testcase name="a" time="0.025"/></testsuite>"#,
+    )
+    .unwrap();
+    let ingest = |db: &Path, source: &str| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", source, "--branch", "feature",
+            ])
+            .arg(&report)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, "baseline");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let delta = dir.path().join("replay.sqlite");
+    ingest(&delta, "replay");
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(format!(
+            "⚠ pending history refs/greenshift/pending/{id} replays reports history already holds"
+        )));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&baseline), history_ids(&main)].concat())
+    );
+}
+
+/// A pending ref's name comes from whoever pushed it, so the warning that
+/// skips it shows the name escaped.
+#[test]
+fn a_skipped_pending_ref_name_is_shown_escaped() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let commit = object_at(&repo, &format!("refs/greenshift/pending/{good}"));
+    git(
+        &repo,
+        &[
+            "update-ref",
+            "refs/greenshift/pending/\u{202e}evil",
+            &commit,
+        ],
+    );
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(
+            r"⚠ pending history refs/greenshift/pending/\u{202e}evil was skipped",
+        ));
+}
+
+/// Git allows a ref name that is not UTF-8; such a pending ref is skipped
+/// like any other unreadable entry, not a failure of the whole publish.
+#[cfg(unix)]
+#[test]
+fn a_pending_ref_name_that_is_not_utf8_is_skipped() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let commit = object_at(&repo, &format!("refs/greenshift/pending/{good}"));
+    let planted = Command::new("git")
+        .arg("--git-dir")
+        .arg(&repo)
+        .arg("update-ref")
+        .arg(std::ffi::OsStr::from_bytes(
+            b"refs/greenshift/pending/\xffbad",
+        ))
+        .arg(&commit)
+        .status()
+        .unwrap();
+    assert!(planted.success());
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(
+            "⚠ pending history refs/greenshift/pending/\u{fffd}bad was skipped",
+        ));
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![good]].concat())
+    );
+}
+
+/// Listing `refs/greenshift/pending/*` also matches a branch whose name
+/// ends that way; such a branch is neither folded nor deleted.
+#[test]
+fn a_branch_named_like_a_pending_ref_is_not_folded() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let id = save_pending(&repo, dir.path(), "branch", "feature");
+    let pending = format!("refs/greenshift/pending/{id}");
+    let branch = format!("refs/heads/{pending}");
+    let commit = object_at(&repo, &pending);
+    git(&repo, &["update-ref", &branch, &commit]);
+    git(&repo, &["update-ref", "-d", &pending]);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main).success();
+    assert_eq!(object_at(&repo, &branch), commit);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&main)
+    );
+}
+
+/// With nothing to fold, a default-branch publish does not need a remote
+/// that accepts atomic pushes.
+#[test]
+fn a_publish_folding_nothing_needs_no_atomic_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    git(&repo, &["config", "receive.advertiseAtomic", "false"]);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main).success();
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&main)
+    );
+}
+
+/// A pending run replaying part of a report group history holds warns even
+/// when every label matches history's.
+#[test]
+fn a_pending_run_replaying_part_of_a_report_group_is_warned_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let a = dir.path().join("a.xml");
+    let b = dir.path().join("b.xml");
+    std::fs::write(
+        &a,
+        r#"<testsuite name="g"><testcase name="a"/></testsuite>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &b,
+        r#"<testsuite name="g"><testcase name="b"/></testsuite>"#,
+    )
+    .unwrap();
+    let ingest = |db: &Path, reports: &[&Path]| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", "ci", "--branch", "feature",
+            ])
+            .args(reports)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, &[&a, &b]);
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let delta = dir.path().join("replay.sqlite");
+    ingest(&delta, &[&a]);
+    pending(&repo, &delta, "push", "refs/heads/feature").success();
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish(&repo, &main)
+        .success()
+        .stderr(predicates::str::contains(
+            "replays reports history already holds",
+        ));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+}
