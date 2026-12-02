@@ -1491,6 +1491,49 @@ fn the_pending_time_to_live_is_set_in_days() {
     assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
 }
 
+/// Outside CI, a canonical publish naming no default branch (or an empty
+/// one) expires nothing, so --pending-ttl-days is ignored with a warning;
+/// naming one, it governs that publish and nothing is said of ignoring it.
+#[test]
+fn the_pending_time_to_live_is_ignored_with_a_warning_without_a_default_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let old = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "old", "main")
+    );
+    let commit = backdate(&repo, &old);
+    let local = |source: &str, default_branch: &[&str]| {
+        let db = dir.path().join(format!("{source}.sqlite"));
+        history_fixtures::record_on(&db, source, "main");
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("GITHUB_REF")
+            .args(["history", "publish", "--remote"])
+            .arg(&repo)
+            .arg("--db")
+            .arg(&db)
+            .args(default_branch)
+            .args(["--pending-ttl-days", "0"])
+            .assert()
+            .success()
+    };
+    let ignored = "--pending-ttl-days expires pending refs only on a default-branch publish; ignored without --default-branch";
+    for (source, default_branch) in [("none", &[][..]), ("empty", &["--default-branch", ""][..])] {
+        local(source, default_branch).stderr(predicates::str::contains(ignored));
+        assert_eq!(object_at(&repo, &old), commit, "{source}");
+    }
+    local("named", &["--default-branch", "main"])
+        .stderr(predicates::str::contains(ignored).not())
+        .stderr(predicates::str::contains(format!(
+            "⚠ pending history {old} was skipped and deleted"
+        )));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+}
+
 /// An expired pending ref that moves between being read and the push fails
 /// its lease; the publish retries, and what the ref now holds is newer.
 #[cfg(unix)]
