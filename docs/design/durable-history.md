@@ -171,9 +171,20 @@ contains these commands and pin its independently verified SHA-256.
 with the release and SHA-256 given on its command line and a stricter install
 step (the download is moved into place only once `sha256sum --check --strict`
 passes), and a Forgejo variant that states the capability gate below instead
-of claiming isolation.
-Saving branch runs as pending from the workflow, multi-invocation keys and
-cache-only mode are separate work.
+of claiming isolation; `greenshift init lein` generates the same two jobs.
+In each, the test job exports only the run it recorded
+(`--history-artifact-mode delta`) and the publish job runs for every branch
+push, never a tag push or pull request: on the default branch it runs
+`history publish --default-branch`, folding pending runs in, and saves the
+cache copy; on any other branch it runs `history publish --pending`. The
+default branch's publishes share one repository-wide concurrency group,
+`greenshift-history-publish`, never cancelling the one running. Pending
+saves stay out of it, each run in a group of its own
+(`greenshift-history-pending-<run id>`): a pending save writes only its own
+create-only ref and needs no queue, and in the shared group a branch push
+could replace a default-branch publish waiting to start. Saving in-repository
+pull request runs as pending, multi-invocation keys and cache-only mode are
+separate work.
 
 Reusable workflows cannot elevate their caller's permissions. A caller must
 grant `contents:write` to the calling job; the called **test** job explicitly
@@ -202,13 +213,15 @@ otherwise successful workflow.
 The GitHub test job has `contents:read`, checkout does not persist credentials,
 and the publisher receives `contents:write` on a **fresh hosted runner**. It never
 checks out or executes test output; only a checksummed release binary parses a
-single data artifact. Publication is only for pushes to the configured default
-branch, never pull requests (including `pull_request_target`). The CLI repeats
+single data artifact. Canonical publication is only for pushes to the
+configured default branch, never pull requests (including
+`pull_request_target`). The CLI repeats
 that policy for CI invocations and requires `--default-branch` there.
 `publish --pending` is the one exception: in CI it saves from a push to any
 branch, so a job that runs it holds write access to the history remote on
-every branch push, not only the default branch's (no stock workflow runs it
-yet); pull requests stay refused. That event check guards against
+every branch push, not only the default branch's, as the generated and
+reference workflows' publish jobs do; pull requests stay refused. That event
+check guards against
 misconfiguration, not against the pusher: whoever can push a branch controls
 the workflow it runs, so a pending run's branch, commit and results are that
 pusher's claims, recorded without trusted provenance. Folding keeps them

@@ -603,9 +603,11 @@ one step. Commit what it writes as is:
 
 - **The workflow**, `.github/workflows/greenshift.yml` or
   `.forgejo/workflows/greenshift.yml`: a test job that restores the
-  history, runs the tests and uploads the history as a data artifact, and
-  a separate publisher that publishes it for pushes to the default branch
-  only. `--ci` picks the forge; without it, the one of `.github` and
+  history, runs the tests and uploads the run it recorded as a data
+  artifact, and a separate publisher that runs for every branch push:
+  on the default branch it publishes the run, folding in the runs other
+  branches saved, and on any other branch it saves the run as pending
+  history. `--ci` picks the forge; without it, the one of `.github` and
   `.forgejo` the repository has. `--runs-on` names the runner label
   (default `ubuntu-latest` on GitHub, `docker` on Forgejo), which must be
   an x86_64 Linux runner: releases ship only for
@@ -713,7 +715,8 @@ and commit what it changes:
   it (not counting `latest`, `attest`, `contest`, `protest` or `detest`)
   or is `ci`; `init` copies its `on.push.branches` list when every
   such workflow that has one has the same, adding the default branch
-  when the list lacks it, as the publisher runs only on pushes there. The default branch is the
+  when the list lacks it, as only the publisher's runs there publish
+  canonical history. The default branch is the
   one `origin/HEAD` names, else the one of `origin/main` and
   `origin/master` the clone has, if it has just one, or else `main`, and
   then `init` says on stdout that it guessed. The workflow's
