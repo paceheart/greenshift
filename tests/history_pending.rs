@@ -866,12 +866,33 @@ fn publish_racing(
     times: usize,
     reference: &str,
 ) -> (String, usize) {
+    publish_racing_failing_fetch(repo, db, dir, times, reference, "")
+}
+
+/// [`publish_racing`], where once a push has been made every fetch naming
+/// `fail_fetch` fails, as a remote that stops serving an object would.
+#[cfg(unix)]
+fn publish_racing_failing_fetch(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+    fail_fetch: &str,
+) -> (String, usize) {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("bin");
     std::fs::create_dir(&wrapper).unwrap();
     std::fs::write(
         wrapper.join("git"),
         r#"#!/bin/sh
+if [ -n "$FAIL_FETCH" ] && [ -s "$PUSH_LOG" ]; then
+ fetching=
+ for arg in "$@"; do
+  [ "$arg" = fetch ] && fetching=1
+  [ -n "$fetching" ] && [ "$arg" = "$FAIL_FETCH" ] && exit 1
+ done
+fi
 for arg in "$@"; do
  if [ "$arg" = push ]; then
   echo push >> "$PUSH_LOG"
@@ -905,6 +926,7 @@ exec "$REAL_GIT" "$@"
             .env("PUSH_LOG", &log)
             .env("TIMES", times.to_string())
             .env("TARGET_REPO", repo)
+            .env("FAIL_FETCH", fail_fetch)
             .env("RACE_REF", reference)
             .env(
                 "RACE_TREE",
@@ -1491,4 +1513,43 @@ fn an_expired_pending_ref_moved_before_the_push_is_retried_and_kept() {
         ref_names(&repo),
         vec!["refs/greenshift/history".to_owned(), old]
     );
+}
+
+/// A pending ref whose object cannot be fetched has no time to count from
+/// and is left in place, even when a lost compare-and-swap left a copy of
+/// it, fetched by the first pass, in the publish's scratch repository.
+#[cfg(unix)]
+#[test]
+fn an_expired_pending_ref_the_retry_cannot_fetch_is_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let branch = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "branch", "feature")
+    );
+    let commit = backdate(&repo, &branch);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let (stdout, pushes) = publish_racing_failing_fetch(
+        &repo,
+        &main,
+        dir.path(),
+        1,
+        "refs/greenshift/history",
+        &commit,
+    );
+    assert_eq!(pushes, 2);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(
+        ref_names(&repo),
+        vec!["refs/greenshift/history".to_owned(), branch.clone()]
+    );
+    assert_eq!(object_at(&repo, &branch), commit);
 }

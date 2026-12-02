@@ -579,6 +579,11 @@ impl Remote {
 
     fn read(&self, oid: &str, path: &Path) -> Result<(), HistoryError> {
         self.fetch(oid)?;
+        self.read_fetched(oid, path)
+    }
+
+    /// [`Self::read`] of a commit this pass has already fetched.
+    fn read_fetched(&self, oid: &str, path: &Path) -> Result<(), HistoryError> {
         let tree = self.git(["ls-tree", oid], None)?;
         let tree = std::str::from_utf8(&tree).map_err(error)?;
         let parts: Vec<_> = tree.split_whitespace().collect();
@@ -842,6 +847,10 @@ impl Remote {
             let Some(name) = reference.strip_prefix(PENDING_REF_PREFIX) else {
                 continue;
             };
+            // Whether this pass fetched the ref's object: only then is its
+            // commit time read from what the ref holds now, never from a
+            // copy an earlier pass left in the scratch repository.
+            let fetched = std::cell::Cell::new(false);
             let fold = || -> Result<(), HistoryError> {
                 if !valid_oid(oid) {
                     return Err(error("invalid pending history identity"));
@@ -850,7 +859,9 @@ impl Remote {
                 // snapshot can leave SQLite sidecars beside it.
                 let folding = tempfile::tempdir_in(self.scratch.path()).map_err(error)?;
                 let pending = folding.path().join("pending.sqlite");
-                self.read(oid, &pending)?;
+                self.fetch(oid)?;
+                fetched.set(true);
+                self.read_fetched(oid, &pending)?;
                 match snapshot::run_branches(&pending).map_err(error)?.as_slice() {
                     [(id, _)] if id != name => {
                         Err(error("pending ref holds a run other than the one it names"))
@@ -879,7 +890,7 @@ impl Remote {
                 Err(err) if err.is_cancelled() => return Err(err),
                 Err(err) => {
                     let shown = crate::tainted::Tainted::raw(reference);
-                    let expired = valid_oid(oid)
+                    let expired = fetched.get()
                         && self
                             .committed_at(oid)?
                             .is_some_and(|at| now.saturating_sub(at) >= ttl.as_secs());
