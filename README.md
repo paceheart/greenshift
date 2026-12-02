@@ -839,7 +839,8 @@ canonical history; pull requests are refused. A publish naming its
 their refs in the same atomic push; a pending run claiming the default branch,
 or one that cannot be read or folded, is skipped with a warning and left in
 place until it is older than `--pending-ttl-days` (14 by default, counted from
-its commit), when that publish deletes it, with a warning.
+its commit), when that publish deletes it, with a warning; one it could not
+fetch, or that holds no commit, has no age and stays.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone
