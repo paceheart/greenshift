@@ -834,7 +834,9 @@ to its own create-only ref, `refs/greenshift/pending/<run id>`, rather than
 canonical history; pull requests are refused. A publish naming its
 `--default-branch` folds valid pending runs into canonical history and deletes
 their refs in the same atomic push; a pending run claiming the default branch,
-or one that cannot be read or folded, is skipped with a warning and left in place.
+or one that cannot be read or folded, is skipped with a warning and left in
+place until it is older than `--pending-ttl-days` (14 by default, counted from
+its commit), when that publish deletes it, with a warning.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone
@@ -843,9 +845,10 @@ JUnit paths at `greenshift ingest` when absolute paths should not be published;
 `run nextest` records the absolute paths of its own JUnit files, in a
 fresh directory under `$TMPDIR` (or `/tmp`), so they carry a user name only
 if `$TMPDIR` does. With `--pending`, this reaches the history remote from every
-branch push, not just the default branch, and nothing removes a pending ref
-that never folds in, even when its branch is deleted; [the design notes](docs/design/durable-history.md)
-say how to remove one by hand, which works only until it folds in.
+branch push, not just the default branch, and a pending ref that never folds
+in stays there, even when its branch is deleted, until a default-branch publish
+finds it older than `--pending-ttl-days`; [the design notes](docs/design/durable-history.md)
+say how to remove one sooner by hand, which works only until it folds in.
 
 Ordinary history storage errors warn without failing tests; malformed history arguments
 or publish-policy refusals exit 2, and a pending ref that already holds something

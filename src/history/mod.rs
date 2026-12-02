@@ -24,6 +24,12 @@ pub use outcome::{GroupOverlap, MergeReport, PendingOutcome, PublishOutcome, Res
 pub const HISTORY_REF: &str = "refs/greenshift/history";
 /// Where a branch run is saved as pending history, under its run's history id.
 pub const PENDING_REF_PREFIX: &str = "refs/greenshift/pending/";
+/// How long a pending ref that cannot fold in is kept, from its commit,
+/// before a default-branch publish deletes it (issue #81).
+pub const DEFAULT_PENDING_TTL_DAYS: u32 = 14;
+/// [`DEFAULT_PENDING_TTL_DAYS`] as a duration.
+pub const DEFAULT_PENDING_TTL: Duration =
+    Duration::from_secs(DEFAULT_PENDING_TTL_DAYS as u64 * 86_400);
 const BLOB: &str = "history.sqlite.gz";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -705,7 +711,7 @@ impl Remote {
         artifact: &Path,
         cache: Option<&Path>,
     ) -> Result<PublishOutcome, HistoryError> {
-        self.publish_folding(artifact, cache, None)
+        self.publish_folding(artifact, cache, None, DEFAULT_PENDING_TTL)
     }
 
     /// [`Self::publish`], also folding in the runs saved as pending history
@@ -716,13 +722,15 @@ impl Remote {
     /// default branch's own publish adds its runs. The same atomic push that
     /// compare-and-swaps the history ref deletes exactly the pending refs
     /// folded in, each still where it was read, so a lost compare-and-swap
-    /// deletes none. Any other pending ref is skipped with a warning and
-    /// left in place.
+    /// deletes none. Any other pending ref is skipped with a warning; it is
+    /// deleted in that same push, leased the same way, once its commit was
+    /// committed `pending_ttl` or longer ago, and otherwise left in place.
     pub fn publish_folding(
         &self,
         artifact: &Path,
         cache: Option<&Path>,
         default_branch: Option<&str>,
+        pending_ttl: Duration,
     ) -> Result<PublishOutcome, HistoryError> {
         snapshot::validate(artifact).map_err(error)?;
         let current = self.scratch.path().join("current.sqlite");
@@ -737,28 +745,35 @@ impl Remote {
                 snapshot::snapshot(artifact, &candidate).map_err(error)?;
                 MergeReport::default()
             };
-            let folded = match default_branch {
-                Some(branch) => self.fold_pending(&candidate, branch)?,
-                None => Vec::new(),
+            let Pending { folded, expired } = match default_branch {
+                Some(branch) => self.fold_pending(&candidate, branch, pending_ttl)?,
+                None => Pending::default(),
             };
+            let deleted: Vec<_> = folded
+                .iter()
+                .chain(expired.iter().map(|(deletion, _)| deletion))
+                .collect();
             let compressed = compress(&candidate)?;
             let SnapshotCommit { commit: oid, .. } = self.commit_snapshot(&compressed)?;
             let mut push = vec!["push".to_owned(), "--porcelain".to_owned()];
-            if !folded.is_empty() {
+            if !deleted.is_empty() {
                 push.push("--atomic".to_owned());
             }
             push.push(format!(
                 "--force-with-lease={HISTORY_REF}:{}",
                 old.as_deref().unwrap_or("")
             ));
-            for (reference, pending) in &folded {
+            for (reference, pending) in &deleted {
                 push.push(format!("--force-with-lease={reference}:{pending}"));
             }
             push.push(self.url.clone());
             push.push(format!("{oid}:{HISTORY_REF}"));
-            push.extend(folded.iter().map(|(reference, _)| format!(":{reference}")));
+            push.extend(deleted.iter().map(|(reference, _)| format!(":{reference}")));
             match self.git(&push, None) {
                 Ok(_) => {
+                    for (_, warning) in &expired {
+                        eprintln!("{warning}");
+                    }
                     if let Some(dir) = cache {
                         let cached = (|| -> Result<(), HistoryError> {
                             let path = dir.join(&oid);
@@ -783,7 +798,7 @@ impl Remote {
                     },
                 ) if !retried => {
                     let head = self.head()?;
-                    if head == old && folded.is_empty() {
+                    if head == old && deleted.is_empty() {
                         return Err(err);
                     }
                     retried = true;
@@ -795,13 +810,15 @@ impl Remote {
     }
 
     /// Merge into `candidate` each pending run that may fold in under
-    /// `default_branch`, warning of and skipping every other pending ref.
-    /// Returns the refs folded in, each with the object it was read at.
+    /// `default_branch`, skipping every other pending ref: one committed
+    /// `ttl` or longer ago is to be deleted, and any other is warned of and
+    /// left in place.
     fn fold_pending(
         &self,
         candidate: &Path,
         default_branch: &str,
-    ) -> Result<Vec<(String, String)>, HistoryError> {
+        ttl: Duration,
+    ) -> Result<Pending, HistoryError> {
         let listed = self.git(
             [
                 "ls-remote",
@@ -812,7 +829,10 @@ impl Remote {
             None,
         )?;
         let merged = self.scratch.path().join("folded.sqlite");
-        let mut folded = Vec::new();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        let mut pending = Pending::default();
         // Lossy, so a ref name that is not UTF-8 is skipped like any other
         // ref that is not a run's: no run id holds U+FFFD.
         for line in String::from_utf8_lossy(&listed).lines() {
@@ -853,16 +873,51 @@ impl Remote {
                     _ => Err(error("pending snapshot does not hold exactly one run")),
                 }
             };
+            let deletion = (reference.to_owned(), oid.to_owned());
             match fold() {
-                Ok(()) => folded.push((reference.to_owned(), oid.to_owned())),
+                Ok(()) => pending.folded.push(deletion),
                 Err(err) if err.is_cancelled() => return Err(err),
-                Err(err) => eprintln!(
-                    "greenshift: ⚠ pending history {} was skipped and left in place: {err}",
-                    crate::tainted::Tainted::raw(reference)
-                ),
+                Err(err) => {
+                    let shown = crate::tainted::Tainted::raw(reference);
+                    let expired = valid_oid(oid)
+                        && self
+                            .committed_at(oid)?
+                            .is_some_and(|at| now.saturating_sub(at) >= ttl.as_secs());
+                    if expired {
+                        let days = ttl.as_secs() / 86_400;
+                        pending.expired.push((
+                            deletion,
+                            format!(
+                                "greenshift: ⚠ pending history {shown} was skipped and deleted, unfolded for more than {days} days: {err}"
+                            ),
+                        ));
+                    } else {
+                        eprintln!(
+                            "greenshift: ⚠ pending history {shown} was skipped and left in place: {err}"
+                        );
+                    }
+                }
             }
         }
-        Ok(folded)
+        Ok(pending)
+    }
+
+    /// When the commit `oid`, already fetched, was committed, in seconds
+    /// since the Unix epoch; `None` if it is not a fetched commit or says
+    /// no such time.
+    fn committed_at(&self, oid: &str) -> Result<Option<u64>, HistoryError> {
+        let commit = match self.git(["cat-file", "commit", oid], None) {
+            Ok(commit) => commit,
+            Err(err) if err.is_cancelled() => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        let header = String::from_utf8_lossy(&commit);
+        Ok(header
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .find_map(|line| line.strip_prefix("committer "))
+            .and_then(|committer| committer.rsplit(' ').nth(1))
+            .and_then(|seconds| seconds.parse().ok()))
     }
 
     /// Write `compressed` as a parentless commit holding only [`BLOB`].
@@ -948,6 +1003,17 @@ impl Remote {
             Err(err) => Err(err),
         }
     }
+}
+
+/// The pending refs a default-branch publish deletes, each with the object
+/// it was read at.
+#[derive(Default)]
+struct Pending {
+    /// Refs whose runs were folded into the candidate.
+    folded: Vec<(String, String)>,
+    /// Refs that could not fold and have outlived their time to live, each
+    /// with the warning to give once it is deleted.
+    expired: Vec<((String, String), String)>,
 }
 
 /// A snapshot written as a commit: the commit and the tree it holds.

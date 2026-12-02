@@ -14,7 +14,7 @@ physical server storage or immediate deletion.
 greenshift history cache-key --remote URL
 greenshift history restore --remote URL [--db PATH] [--cache-dir DIRECTORY]
 greenshift history publish --remote URL [--db PATH] [--cache-dir DIRECTORY]
-                           [--default-branch NAME]
+                           [--default-branch NAME] [--pending-ttl-days DAYS]
 greenshift history publish --pending --remote URL [--db PATH]
 greenshift run nextest --history-remote URL --history-artifact PATH
                       [--history-artifact-mode full|delta]
@@ -76,9 +76,17 @@ and the usual one retry lists and folds again. Any other pending ref (one
 that cannot be fetched or read, holds no run, another run or several, or would
 exclude its run for a partial report overlap, or conflicts with a run or
 report group history holds) is skipped with a warning
-naming it and left in place, and never fails the publish; so is a run
+naming it and never fails the publish; so is a run
 claiming the default branch, as the trust boundary below explains. A
-publish naming no default branch folds nothing in.
+skipped ref is left in place until its commit is `--pending-ttl-days` days
+old (14 unless given), counted from the commit's committer time, which a
+save stamps from the saving machine's clock; the first publish to skip it
+after that deletes it in the same atomic push, leased at the object that was
+read like a folded ref, and warns naming it once that push succeeds. A ref
+whose object is not a commit, or could not be fetched, has no time to count
+from and is always left in place. Only a default-branch publish expires
+refs, and only refs it skips. A publish naming no default branch folds nothing
+in and deletes nothing.
 
 `run` is opt-in: existing local runs are unchanged. Restore merges fetched history
 with an existing local store, preserving its destination runs and admitting
@@ -135,9 +143,9 @@ runs, among it their branch names, commits, source labels, test names and
 outcomes (which tests fail on an unmerged branch), paths, timestamps and
 durations. Folding a pending run in deletes its ref and keeps the run in
 canonical history, from which nothing removes it, so a pending ref can be
-withdrawn only until the next default-branch publish; nothing removes a
-ref that never folds in,
-even once its branch is deleted. To remove one by hand, list them with
+withdrawn only until the next default-branch publish; a ref that never
+folds in stays, even once its branch is deleted, until a default-branch
+publish finds it past its `--pending-ttl-days` (above). To remove one sooner by hand, list them with
 `git ls-remote "$REMOTE" 'refs/greenshift/pending/*'` and delete one with
 `git push "$REMOTE" --delete "refs/greenshift/pending/$HISTORY_ID"`, with
 `REMOTE` the history remote and `HISTORY_ID` the run's history id; that is
