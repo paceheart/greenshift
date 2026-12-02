@@ -46,8 +46,8 @@ holding none or several is a usage error, exit status 2, since it can never
 be saved; one that is missing or unreadable warns, like other storage trouble,
 and exits 0), and it goes, as its own parentless snapshot
 commit, to `refs/greenshift/pending/<history id>`, named by that run's
-history id. Canonical history is neither read nor changed, and `--cache-dir`
-and `--default-branch` are ignored with a warning. The ref is create-only: the push expects it
+history id. Canonical history is neither read nor changed, and `--cache-dir`,
+`--default-branch` and `--pending-ttl-days` are ignored with a warning. The ref is create-only: the push expects it
 absent, so it never replaces anything. A save prints its commit and names the
 ref on stderr. Until the run folds in, saving it again with the same greenshift release
 finds the same snapshot there, prints its commit and changes nothing ("the
