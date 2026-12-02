@@ -884,6 +884,16 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                 );
                 return Ok(ExitCode::from(2));
             }
+        } else if options.pending_ttl_days.is_some()
+            && options
+                .default_branch
+                .as_deref()
+                .filter(|branch| !branch.is_empty())
+                .is_none()
+        {
+            eprintln!(
+                "greenshift: ⚠ --pending-ttl-days expires pending refs only on a default-branch publish; ignored without --default-branch"
+            );
         }
     }
     let phase = control.phase();
