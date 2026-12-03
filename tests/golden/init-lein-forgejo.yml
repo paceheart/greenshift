@@ -44,19 +44,20 @@
 # So the tests, and everything they build and run, can write this
 # repository, refs/greenshift/history included, with the job's token.
 # The jobs below are kept apart as on GitHub, so that only the pinned,
-# checksummed greenshift publishes, and only for pushes to the default
-# branch; but that limits what greenshift does, not what test code can
-# do. No `permissions` are written: Forgejo ignores them, and they would
-# claim otherwise.
+# checksummed greenshift publishes, and only for branch pushes; but that
+# limits what greenshift does, not what test code can do. No
+# `permissions` are written: Forgejo ignores them, and they would claim
+# otherwise.
 #
 # The history, every run's test results by commit and branch, is kept
 # whole, never pruned, and published where anyone who can read this
 # repository can read it: anyone at all, if the repository is public.
+# Every branch's runs are published, unmerged branches' included.
 # To stop publishing it, remove this workflow, then delete
-# refs/greenshift/history and the greenshift-history-* caches: while
-# the workflow is here, the next push to the default branch publishes
-# the history again. Earlier copies stay with the forge until its
-# garbage collection and cache eviction remove them.
+# refs/greenshift/history, refs/greenshift/pending/* and the
+# greenshift-history-* caches: while the workflow is here, the next push
+# publishes the history again. Earlier copies stay with the forge until
+# its garbage collection and cache eviction remove them.
 #
 # Forgejo's artifact and cache actions differ from GitHub's: the artifact
 # steps use Forgejo's own forks, as stock v4 refuses to run here. Check a
@@ -173,6 +174,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/greenshift" run lein --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
+            --history-artifact-mode delta \
             --commit "$GITHUB_SHA"
       - name: Upload SQLite data only
         if: ${{ !cancelled() }}
@@ -189,10 +191,15 @@ jobs:
 
   publish:
     needs: test
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
     runs-on: 'docker'
+    # Default-branch publishes share one group for the whole repository,
+    # where none cancels the one running. A pending save from any other
+    # branch writes only a ref of its own, so each run's has a group of
+    # its own: in the shared one it could replace a default-branch publish
+    # waiting to start.
     concurrency:
-      group: greenshift-history-publish
+      group: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'greenshift-history-publish' || format('greenshift-history-pending-{0}', github.run_id) }}
       cancel-in-progress: false
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -235,6 +242,13 @@ jobs:
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            # Another branch: save its run as pending history, under a ref of
+            # its own, for the default branch's next publish to fold in.
+            "$RUNNER_TEMP/greenshift" history publish --pending --remote "$HISTORY_REMOTE" \
+              --db data/publish.sqlite
+            exit 0
+          fi
           oid=$("$RUNNER_TEMP/greenshift" history publish --remote "$HISTORY_REMOTE" \
             --db data/publish.sqlite --cache-dir .greenshift/cache --default-branch "$DEFAULT_BRANCH")
           if [[ "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then

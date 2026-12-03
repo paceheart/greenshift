@@ -278,6 +278,11 @@ pub struct HistoryPublishOptions {
     /// Ignored, with a warning, by --pending.
     #[arg(long)]
     pub default_branch: Option<String>,
+    /// How many days a pending ref that cannot fold in is kept, counted
+    /// from its commit, before a default-branch publish deletes it, with a
+    /// warning [default: 14]. Ignored, with a warning, by --pending.
+    #[arg(long, value_name = "DAYS")]
+    pub pending_ttl_days: Option<u32>,
     /// Save a delta artifact (`run --history-artifact-mode delta`), which
     /// must hold exactly one run, as pending history at
     /// refs/greenshift/pending/<run history id>, without touching canonical
@@ -859,6 +864,11 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                     "greenshift: ⚠ --default-branch governs canonical publishing only; ignored with --pending"
                 );
             }
+            if options.pending_ttl_days.is_some() {
+                eprintln!(
+                    "greenshift: ⚠ --pending-ttl-days governs canonical publishing only; ignored with --pending"
+                );
+            }
         } else if in_actions {
             let Some(branch) = options
                 .default_branch
@@ -874,6 +884,16 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                 );
                 return Ok(ExitCode::from(2));
             }
+        } else if options.pending_ttl_days.is_some()
+            && options
+                .default_branch
+                .as_deref()
+                .filter(|branch| !branch.is_empty())
+                .is_none()
+        {
+            eprintln!(
+                "greenshift: ⚠ --pending-ttl-days expires pending refs only on a default-branch publish; ignored without --default-branch"
+            );
         }
     }
     let phase = control.phase();
@@ -923,6 +943,13 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                         .default_branch
                         .as_deref()
                         .filter(|branch| !branch.is_empty()),
+                    std::time::Duration::from_secs(
+                        u64::from(
+                            options
+                                .pending_ttl_days
+                                .unwrap_or(crate::history::DEFAULT_PENDING_TTL_DAYS),
+                        ) * 86_400,
+                    ),
                 )?;
                 println!("{}", published.oid());
                 show_publish_report(published.report());

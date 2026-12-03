@@ -2,9 +2,9 @@
 //! `push` branch filter of the repository's own test workflow, when it has
 //! one, and otherwise the default branch alone, so that the whole-suite
 //! run goes to no more branches than the project's own CI. A copied
-//! filter gets the default branch added when it lacks it: the publisher
-//! runs only for pushes there. Only the branches are copied, not a
-//! `paths` or `paths-ignore` filter beside them.
+//! filter gets the default branch added when it lacks it, as only the
+//! publisher's runs there publish canonical history. Only the branches
+//! are copied, not a `paths` or `paths-ignore` filter beside them.
 //!
 //! The repository's workflows are read, never run or changed, by a small
 //! reader of the one shape a branch filter takes ([`push_branches`]):

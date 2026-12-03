@@ -55,6 +55,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/greenshift" run nextest --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
+            --history-artifact-mode delta \
             --commit "$GITHUB_SHA" -- --no-fail-fast
       - name: Upload SQLite data only
         if: ${{ !cancelled() }}
@@ -71,12 +72,17 @@ jobs:
         run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'
   publish:
     needs: test
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    # Default-branch publishes share one group for the whole repository,
+    # where none cancels the one running. A pending save from any other
+    # branch writes only a ref of its own, so each run's has a group of
+    # its own: in the shared one it could replace a default-branch publish
+    # waiting to start.
     concurrency:
-      group: greenshift-history-publish
+      group: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'greenshift-history-publish' || format('greenshift-history-pending-{0}', github.run_id) }}
       cancel-in-progress: false
     env:
       RELEASE: ${{ inputs.release }}
@@ -108,6 +114,13 @@ jobs:
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            # Another branch: save its run as pending history, under a ref of
+            # its own, for the default branch's next publish to fold in.
+            "$RUNNER_TEMP/greenshift" history publish --pending --remote "$HISTORY_REMOTE" \
+              --db data/publish.sqlite
+            exit 0
+          fi
           oid=$("$RUNNER_TEMP/greenshift" history publish --remote "$HISTORY_REMOTE" \
             --db data/publish.sqlite --cache-dir .greenshift/cache --default-branch "$DEFAULT_BRANCH")
           if [[ "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then

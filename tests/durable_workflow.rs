@@ -1,6 +1,9 @@
 //! Regression guards for the reference workflow's privilege/failure boundaries.
 use serde_json::Value;
 
+#[path = "common/publish_job.rs"]
+mod publish_job;
+
 fn workflow() -> Value {
     let output = std::process::Command::new("yq")
         .args(["-o=json", ".", "examples/durable-history.github.yml"])
@@ -16,7 +19,7 @@ fn workflow() -> Value {
 }
 
 #[test]
-fn only_fresh_default_branch_publisher_can_write_and_it_never_checks_out_test_code() {
+fn only_the_fresh_publisher_can_write_and_it_never_checks_out_test_code() {
     let workflow = workflow();
     let test = &workflow["jobs"]["test"];
     let publisher = &workflow["jobs"]["publish"];
@@ -25,7 +28,6 @@ fn only_fresh_default_branch_publisher_can_write_and_it_never_checks_out_test_co
     assert_eq!(publisher["needs"], "test");
     let condition = publisher["if"].as_str().unwrap();
     assert!(condition.contains("github.event_name == 'push'"));
-    assert!(condition.contains("github.event.repository.default_branch"));
     for step in publisher["steps"].as_array().unwrap() {
         assert!(!step["uses"].as_str().unwrap_or("").contains("checkout"));
         assert!(!step["run"].as_str().unwrap_or("").contains("cargo"));
@@ -108,4 +110,13 @@ fn checkout_token_and_cache_wiring_preserve_the_job_trust_boundary() {
         .unwrap_or("")
         .contains("steps.cache.outcome == 'failure'")
         && step["run"].as_str().unwrap_or("").contains("::warning::")));
+}
+
+/// #22: every branch push publishes, the default branch's into canonical
+/// history and every other branch's as pending history.
+#[test]
+fn every_branch_push_publishes_its_run_and_only_the_default_branch_canonically() {
+    let workflow = workflow();
+    publish_job::assert_publishes_every_branch_push(&workflow);
+    publish_job::assert_exports_a_delta(&workflow);
 }

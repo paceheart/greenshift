@@ -603,9 +603,11 @@ one step. Commit what it writes as is:
 
 - **The workflow**, `.github/workflows/greenshift.yml` or
   `.forgejo/workflows/greenshift.yml`: a test job that restores the
-  history, runs the tests and uploads the history as a data artifact, and
-  a separate publisher that publishes it for pushes to the default branch
-  only. `--ci` picks the forge; without it, the one of `.github` and
+  history, runs the tests and uploads the run it recorded as a data
+  artifact, and a separate publisher that runs for every branch push:
+  on the default branch it publishes the run, folding in the runs other
+  branches saved, and on any other branch it saves the run as pending
+  history. `--ci` picks the forge; without it, the one of `.github` and
   `.forgejo` the repository has. `--runs-on` names the runner label
   (default `ubuntu-latest` on GitHub, `docker` on Forgejo), which must be
   an x86_64 Linux runner: releases ship only for
@@ -713,7 +715,8 @@ and commit what it changes:
   it (not counting `latest`, `attest`, `contest`, `protest` or `detest`)
   or is `ci`; `init` copies its `on.push.branches` list when every
   such workflow that has one has the same, adding the default branch
-  when the list lacks it, as the publisher runs only on pushes there. The default branch is the
+  when the list lacks it, as only the publisher's runs there publish
+  canonical history. The default branch is the
   one `origin/HEAD` names, else the one of `origin/main` and
   `origin/master` the clone has, if it has just one, or else `main`, and
   then `init` says on stdout that it guessed. The workflow's
@@ -834,7 +837,10 @@ to its own create-only ref, `refs/greenshift/pending/<run id>`, rather than
 canonical history; pull requests are refused. A publish naming its
 `--default-branch` folds valid pending runs into canonical history and deletes
 their refs in the same atomic push; a pending run claiming the default branch,
-or one that cannot be read or folded, is skipped with a warning and left in place.
+or one that cannot be read or folded, is skipped with a warning and left in
+place until it is older than `--pending-ttl-days` (14 by default, counted from
+its commit), when that publish deletes it, with a warning; one it could not
+fetch, or that holds no commit, has no age and stays.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone
@@ -843,9 +849,10 @@ JUnit paths at `greenshift ingest` when absolute paths should not be published;
 `run nextest` records the absolute paths of its own JUnit files, in a
 fresh directory under `$TMPDIR` (or `/tmp`), so they carry a user name only
 if `$TMPDIR` does. With `--pending`, this reaches the history remote from every
-branch push, not just the default branch, and nothing removes a pending ref
-that never folds in, even when its branch is deleted; [the design notes](docs/design/durable-history.md)
-say how to remove one by hand, which works only until it folds in.
+branch push, not just the default branch, and a pending ref that never folds
+in stays there, even when its branch is deleted, until a default-branch publish
+finds it older than `--pending-ttl-days`; [the design notes](docs/design/durable-history.md)
+say how to remove one sooner by hand, which works only until it folds in.
 
 Ordinary history storage errors warn without failing tests; malformed history arguments
 or publish-policy refusals exit 2, and a pending ref that already holds something

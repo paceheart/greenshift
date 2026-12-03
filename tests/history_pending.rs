@@ -374,10 +374,12 @@ fn canonical_only_options_are_ignored_with_a_warning() {
         .arg("--cache-dir")
         .arg(&cache)
         .args(["--default-branch", "main"])
+        .args(["--pending-ttl-days", "3"])
         .assert()
         .success()
         .stderr(predicates::str::contains("--cache-dir"))
-        .stderr(predicates::str::contains("--default-branch"));
+        .stderr(predicates::str::contains("--default-branch"))
+        .stderr(predicates::str::contains("--pending-ttl-days"));
     assert!(!cache.exists());
     assert_eq!(greenshift_refs(&repo).len(), 1);
 }
@@ -864,12 +866,33 @@ fn publish_racing(
     times: usize,
     reference: &str,
 ) -> (String, usize) {
+    publish_racing_failing_fetch(repo, db, dir, times, reference, "")
+}
+
+/// [`publish_racing`], where once a push has been made every fetch naming
+/// `fail_fetch` fails, as a remote that stops serving an object would.
+#[cfg(unix)]
+fn publish_racing_failing_fetch(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+    fail_fetch: &str,
+) -> (String, usize) {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("bin");
     std::fs::create_dir(&wrapper).unwrap();
     std::fs::write(
         wrapper.join("git"),
         r#"#!/bin/sh
+if [ -n "$FAIL_FETCH" ] && [ -s "$PUSH_LOG" ]; then
+ fetching=
+ for arg in "$@"; do
+  [ "$arg" = fetch ] && fetching=1
+  [ -n "$fetching" ] && [ "$arg" = "$FAIL_FETCH" ] && exit 1
+ done
+fi
 for arg in "$@"; do
  if [ "$arg" = push ]; then
   echo push >> "$PUSH_LOG"
@@ -903,6 +926,7 @@ exec "$REAL_GIT" "$@"
             .env("PUSH_LOG", &log)
             .env("TIMES", times.to_string())
             .env("TARGET_REPO", repo)
+            .env("FAIL_FETCH", fail_fetch)
             .env("RACE_REF", reference)
             .env(
                 "RACE_TREE",
@@ -1353,4 +1377,222 @@ fn a_pending_run_replaying_part_of_a_report_group_is_warned_of() {
             "replays reports history already holds",
         ));
     assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+}
+
+/// Commit the tree at `reference` anew, as if saved on 2000-01-01, and
+/// point the ref at that commit; the new commit.
+fn backdate(repo: &Path, reference: &str) -> String {
+    let tree = object_at(repo, &format!("{reference}^{{tree}}"));
+    let output = Command::new("git")
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+        .env("GIT_AUTHOR_DATE", "2000-01-01T00:00:00Z")
+        .env("GIT_COMMITTER_DATE", "2000-01-01T00:00:00Z")
+        .arg("--git-dir")
+        .arg(repo)
+        .args(["commit-tree", &tree, "-m", "greenshift history"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let commit = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    git(repo, &["update-ref", reference, &commit]);
+    commit
+}
+
+/// Issue #81: a pending ref that never folds in is deleted, with a warning
+/// naming it, by the first default-branch publish after it has been saved
+/// for the time to live (14 days unless --pending-ttl-days says otherwise).
+/// A newer one, and one with no commit to date it by, are left in place.
+#[test]
+fn an_unfoldable_pending_ref_past_its_time_to_live_is_deleted_with_a_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let old = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "old", "main")
+    );
+    backdate(&repo, &old);
+    let fresh = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "fresh", "main")
+    );
+    let undated = format!("refs/greenshift/pending/{}", "a".repeat(32));
+    let blob = object_at(&repo, &format!("{fresh}:history.sqlite.gz"));
+    git(&repo, &["update-ref", &undated, &blob]);
+    let good = save_pending(&repo, dir.path(), "good", "feature");
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let assert = publish(&repo, &main).success();
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(
+        stderr.contains(&format!(
+            "⚠ pending history {old} was skipped and deleted, unfolded for more than 14 days"
+        )),
+        "{stderr}"
+    );
+    for kept in [&fresh, &undated] {
+        assert!(
+            stderr.contains(&format!(
+                "⚠ pending history {kept} was skipped and left in place"
+            )),
+            "{stderr}"
+        );
+    }
+    assert_eq!(
+        ref_names(&repo),
+        sorted(vec!["refs/greenshift/history".to_owned(), fresh, undated])
+    );
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), vec![good]].concat())
+    );
+}
+
+#[test]
+fn the_pending_time_to_live_is_set_in_days() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let old = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "old", "main")
+    );
+    backdate(&repo, &old);
+    let fresh = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "fresh", "main")
+    );
+    let first = dir.path().join("first.sqlite");
+    history_fixtures::record_on(&first, "first", "main");
+    publish_with(&repo, &first, |command| {
+        command.args(["--pending-ttl-days", "100000"]);
+    })
+    .success();
+    assert_eq!(
+        ref_names(&repo),
+        sorted(vec![
+            "refs/greenshift/history".to_owned(),
+            old.clone(),
+            fresh.clone()
+        ])
+    );
+    let second = dir.path().join("second.sqlite");
+    history_fixtures::record_on(&second, "second", "main");
+    publish_with(&repo, &second, |command| {
+        command.args(["--pending-ttl-days", "0"]);
+    })
+    .success()
+    .stderr(predicates::str::contains(format!(
+        "⚠ pending history {fresh} was skipped and deleted, unfolded for more than 0 days"
+    )));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+}
+
+/// Outside CI, a canonical publish naming no default branch (or an empty
+/// one) expires nothing, so --pending-ttl-days is ignored with a warning;
+/// naming one, it governs that publish and nothing is said of ignoring it.
+#[test]
+fn the_pending_time_to_live_is_ignored_with_a_warning_without_a_default_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let old = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "old", "main")
+    );
+    let commit = backdate(&repo, &old);
+    let local = |source: &str, default_branch: &[&str]| {
+        let db = dir.path().join(format!("{source}.sqlite"));
+        history_fixtures::record_on(&db, source, "main");
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("GITHUB_EVENT_NAME")
+            .env_remove("GITHUB_REF")
+            .args(["history", "publish", "--remote"])
+            .arg(&repo)
+            .arg("--db")
+            .arg(&db)
+            .args(default_branch)
+            .args(["--pending-ttl-days", "0"])
+            .assert()
+            .success()
+    };
+    let ignored = "--pending-ttl-days expires pending refs only on a default-branch publish; ignored without --default-branch";
+    for (source, default_branch) in [("none", &[][..]), ("empty", &["--default-branch", ""][..])] {
+        local(source, default_branch).stderr(predicates::str::contains(ignored));
+        assert_eq!(object_at(&repo, &old), commit, "{source}");
+    }
+    local("named", &["--default-branch", "main"])
+        .stderr(predicates::str::contains(ignored).not())
+        .stderr(predicates::str::contains(format!(
+            "⚠ pending history {old} was skipped and deleted"
+        )));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+}
+
+/// An expired pending ref that moves between being read and the push fails
+/// its lease; the publish retries, and what the ref now holds is newer.
+#[cfg(unix)]
+#[test]
+fn an_expired_pending_ref_moved_before_the_push_is_retried_and_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let old = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "old", "main")
+    );
+    backdate(&repo, &old);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 1, &old);
+    assert_eq!(pushes, 2);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(
+        ref_names(&repo),
+        vec!["refs/greenshift/history".to_owned(), old]
+    );
+}
+
+/// A pending ref whose object cannot be fetched has no time to count from
+/// and is left in place, even when a lost compare-and-swap left a copy of
+/// it, fetched by the first pass, in the publish's scratch repository.
+#[cfg(unix)]
+#[test]
+fn an_expired_pending_ref_the_retry_cannot_fetch_is_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let baseline = dir.path().join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let branch = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "branch", "feature")
+    );
+    let commit = backdate(&repo, &branch);
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    let (stdout, pushes) = publish_racing_failing_fetch(
+        &repo,
+        &main,
+        dir.path(),
+        1,
+        "refs/greenshift/history",
+        &commit,
+    );
+    assert_eq!(pushes, 2);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(
+        ref_names(&repo),
+        vec!["refs/greenshift/history".to_owned(), branch.clone()]
+    );
+    assert_eq!(object_at(&repo, &branch), commit);
 }

@@ -13,12 +13,14 @@
 #
 # - test: a read-only token. It restores the history (from the actions
 #   cache when there is an authenticated copy, else from the ref), runs
-#   the tests, and uploads the history, new run included, as a data
-#   artifact.
-# - publish: pushes to the default branch only, never pull requests. A
-#   job of its own with the only write token: it checks nothing out and
-#   runs no test code, only the pinned, checksummed greenshift, which
-#   validates the artifact, merges it into the ref and publishes it. The
+#   the tests, and uploads the run they recorded as a data artifact.
+# - publish: pushes to a branch only, never tags or pull requests. A job
+#   of its own with the only write token: it checks nothing out and runs
+#   no test code, only the pinned, checksummed greenshift, which
+#   validates the artifact. On the default branch it merges the run, and
+#   the runs other branches saved as pending, into the ref and publishes
+#   it; on any other branch it saves the run as pending history, under
+#   a ref of its own, for the default branch's next publish. The
 #   runner is fresh on GitHub's hosted runners and ephemeral self-hosted
 #   ones; on a self-hosted runner that is kept between jobs, what the
 #   tests leave on it is there when the publisher runs.
@@ -29,11 +31,12 @@
 # The history, every run's test results by commit and branch, is kept
 # whole, never pruned, and published where anyone who can read this
 # repository can read it: anyone at all, if the repository is public.
+# Every branch's runs are published, unmerged branches' included.
 # To stop publishing it, remove this workflow, then delete
-# refs/greenshift/history and the greenshift-history-* caches: while
-# the workflow is here, the next push to the default branch publishes
-# the history again. Earlier copies stay with the forge until its
-# garbage collection and cache eviction remove them.
+# refs/greenshift/history, refs/greenshift/pending/* and the
+# greenshift-history-* caches: while the workflow is here, the next push
+# publishes the history again. Earlier copies stay with the forge until
+# its garbage collection and cache eviction remove them.
 name: greenshift
 
 on: [push, pull_request]
@@ -99,6 +102,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/greenshift" run nextest --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
+            --history-artifact-mode delta \
             --commit "$GITHUB_SHA" -- --no-fail-fast
       - name: Upload SQLite data only
         if: ${{ !cancelled() }}
@@ -116,12 +120,17 @@ jobs:
 
   publish:
     needs: test
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
     runs-on: 'ubuntu-latest'
     permissions:
       contents: write
+    # Default-branch publishes share one group for the whole repository,
+    # where none cancels the one running. A pending save from any other
+    # branch writes only a ref of its own, so each run's has a group of
+    # its own: in the shared one it could replace a default-branch publish
+    # waiting to start.
     concurrency:
-      group: greenshift-history-publish
+      group: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && 'greenshift-history-publish' || format('greenshift-history-pending-{0}', github.run_id) }}
       cancel-in-progress: false
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -163,6 +172,13 @@ jobs:
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
         run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            # Another branch: save its run as pending history, under a ref of
+            # its own, for the default branch's next publish to fold in.
+            "$RUNNER_TEMP/greenshift" history publish --pending --remote "$HISTORY_REMOTE" \
+              --db data/publish.sqlite
+            exit 0
+          fi
           oid=$("$RUNNER_TEMP/greenshift" history publish --remote "$HISTORY_REMOTE" \
             --db data/publish.sqlite --cache-dir .greenshift/cache --default-branch "$DEFAULT_BRANCH")
           if [[ "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then

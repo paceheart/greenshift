@@ -21,6 +21,8 @@ use predicates::prelude::*;
 
 #[path = "common/action_pins.rs"]
 mod action_pins;
+#[path = "common/publish_job.rs"]
+mod publish_job;
 
 const RELEASE: &str = "v0.3.0";
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -2055,5 +2057,17 @@ fn a_copied_filter_without_the_default_branch_gets_it_added_so_the_publisher_run
             .success()
             .stdout(predicate::str::contains("nothing to change"));
         }
+    }
+}
+
+/// #22: every branch push publishes, the default branch's into canonical
+/// history and every other branch's as pending history.
+#[test]
+fn every_branch_push_publishes_its_run_and_only_the_default_branch_canonically() {
+    for forge in ["github", "forgejo"] {
+        let dir = project(VAELII);
+        let (workflow, _) = written(dir.path(), forge);
+        publish_job::assert_publishes_every_branch_push(&workflow);
+        publish_job::assert_exports_a_delta(&workflow);
     }
 }

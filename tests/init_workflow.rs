@@ -10,6 +10,8 @@ use serde_json::Value;
 
 #[path = "common/action_pins.rs"]
 mod action_pins;
+#[path = "common/publish_job.rs"]
+mod publish_job;
 
 const RELEASE: &str = "v0.2.0";
 
@@ -58,15 +60,13 @@ fn step<'w>(workflow: &'w Value, job: &str, name: &str) -> &'w Value {
 }
 
 /// The jobs and steps that make the reference's boundary, whatever the
-/// forge: the publisher needs the test job, runs only for pushes to the
-/// default branch, never checks out or builds test code, and only
+/// forge: the publisher needs the test job, runs only for pushes, never checks out or builds test code, and only
 /// greenshift steps see the history token.
 fn assert_publisher_separation(workflow: &Value) {
     let publisher = &workflow["jobs"]["publish"];
     assert_eq!(publisher["needs"], "test");
     let condition = publisher["if"].as_str().unwrap();
     assert!(condition.contains("github.event_name == 'push'"));
-    assert!(condition.contains("github.event.repository.default_branch"));
     for step in steps(workflow, "publish") {
         assert!(!step["uses"].as_str().unwrap_or("").contains("checkout"));
         assert!(!step["run"].as_str().unwrap_or("").contains("cargo"));
@@ -857,4 +857,15 @@ fn the_readme_names_the_releases_the_github_workflows_pin() {
         named += 1;
     }
     assert_eq!(named, 5);
+}
+
+/// #22: every branch push publishes, the default branch's into canonical
+/// history and every other branch's as pending history.
+#[test]
+fn every_branch_push_publishes_its_run_and_only_the_default_branch_canonically() {
+    for forge in forges() {
+        let workflow = generated(forge, &"a".repeat(64), &[]);
+        publish_job::assert_publishes_every_branch_push(&workflow);
+        publish_job::assert_exports_a_delta(&workflow);
+    }
 }
