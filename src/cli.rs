@@ -996,12 +996,13 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
 /// backoff. Release builds ignore it.
 fn publish_backoff() -> Result<crate::history::PublishBackoff, crate::history::HistoryError> {
     if cfg!(debug_assertions) {
-        if let Ok(millis) = std::env::var("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS") {
-            let millis = millis.parse().map_err(|_| {
-                crate::history::HistoryError::Usage(
+        if let Some(millis) = std::env::var_os("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS") {
+            let millis = millis
+                .to_str()
+                .and_then(|millis| millis.parse().ok())
+                .ok_or(crate::history::HistoryError::Usage(
                     "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS is not a count of milliseconds",
-                )
-            })?;
+                ))?;
             return Ok(crate::history::PublishBackoff::fixed(
                 std::time::Duration::from_millis(millis),
             ));
