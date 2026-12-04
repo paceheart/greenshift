@@ -285,3 +285,53 @@ fn test_a_malformed_table_records_nothing() {
         ));
     assert!(!db.exists());
 }
+
+#[test]
+fn test_commits_and_source_options_are_the_ones_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = dir.path().join("other_commits.csv");
+    // Job 61566686 is in no row of the dataset's commits table; this one
+    // gives it a commit, and no other job one.
+    std::fs::write(
+        &commits,
+        "tr_job_id,git_commit_id\n61566686,0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    let db = dir.path().join("history.sqlite");
+    greenshift()
+        .args(["import", "rtptorrent"])
+        .arg(project_dir())
+        .arg("--db")
+        .arg(&db)
+        .arg("--commits")
+        .arg(&commits)
+        .args(["--source", "elsewhere"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "greenshift: imported 8 runs (4 failing, 7 with no commit)",
+        ));
+    let conn = Connection::open(&db).unwrap();
+    let runs: Vec<(u64, Option<String>, String)> = conn
+        .prepare(
+            "SELECT f.path, u.commit_sha, u.source
+             FROM runs u JOIN run_files f ON f.run_id = u.id ORDER BY u.id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((job_of(&row.get::<_, Vec<u8>>(0)?), row.get(1)?, row.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(runs.len(), 8);
+    assert!(runs.iter().all(|run| run.2 == "elsewhere"));
+    let with_commit: Vec<(u64, &str)> = runs
+        .iter()
+        .filter_map(|run| run.1.as_deref().map(|sha| (run.0, sha)))
+        .collect();
+    assert_eq!(
+        with_commit,
+        [(61566686, "0123456789abcdef0123456789abcdef01234567")]
+    );
+}
