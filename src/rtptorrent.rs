@@ -267,7 +267,7 @@ fn parse_row(line: &str) -> Result<(u64, TestCase), &'static str> {
         return Err("expected 8 fields");
     };
     let number = |text: &str| text.parse::<u64>().map_err(|_| "expected a whole number");
-    let id = number(job)?;
+    let id = job_id(job.as_bytes()).ok_or("expected a whole number")?;
     if test.is_empty() {
         return Err("empty testName");
     }
@@ -296,6 +296,17 @@ fn parse_row(line: &str) -> Result<(u64, TestCase), &'static str> {
             Some(duration_ms),
         ),
     ))
+}
+
+/// A job id: ASCII digits with no sign and no leading zero, as Travis
+/// writes them, so that one job has one spelling.
+fn job_id(text: &[u8]) -> Option<u64> {
+    let leading_zero = text.len() > 1 && text[0] == b'0';
+    if text.is_empty() || leading_zero || !text.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    // Digits only, so UTF-8; what parse can still refuse is past u64.
+    std::str::from_utf8(text).ok()?.parse().ok()
 }
 
 /// The commits table's commits for `jobs`, by job, in its order. Rows of
@@ -349,10 +360,7 @@ fn read_commits(
             return Err(bad("expected 2 fields"));
         };
         let (job, sha) = (&bytes[..comma], &bytes[comma + 1..]);
-        let job: u64 = std::str::from_utf8(job)
-            .ok()
-            .and_then(|job| job.parse().ok())
-            .ok_or_else(|| bad("expected a whole number"))?;
+        let job = job_id(job).ok_or_else(|| bad("expected a whole number"))?;
         if !jobs.contains_key(&job) {
             continue;
         }
@@ -564,6 +572,39 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn test_a_job_id_must_be_plain_digits_with_no_leading_zero() {
+        let whole = |l| (l, "expected a whole number");
+        for id in ["+1", "01", "00", " 1", "1 ", "\u{0661}"] {
+            let table = format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n{id},a.B,0,1,1,0,0,0\n");
+            match project(&table, "tr_job_id,git_commit_id\n") {
+                Err(RtptorrentError::Row { line, why, .. }) => {
+                    assert_eq!((line, why), whole(3), "{id:?}")
+                }
+                other => panic!("{id:?}: {other:?}"),
+            }
+            // In the commits table, a row of the project's job or any other.
+            let table = format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n");
+            for other in [id.to_owned(), format!("{id}999")] {
+                let commits = format!("tr_job_id,git_commit_id\n1,abcdef0\n{other},abcdef0\n");
+                match project(&table, &commits) {
+                    Err(RtptorrentError::Row { line, why, .. }) => {
+                        assert_eq!((line, why), whole(3), "{other:?}")
+                    }
+                    other => panic!("{id:?}: {other:?}"),
+                }
+            }
+        }
+        // 0 itself is a plain number.
+        let table = format!("{HEADER}\n0,a.B,0,1,1,0,0,0\n");
+        let project = project(&table, "tr_job_id,git_commit_id\n0,abcdef0\n").unwrap();
+        assert_eq!(project.jobs()[0].id(), 0);
+        assert_eq!(
+            project.jobs()[0].commit().map(CommitId::as_str),
+            Some("abcdef0")
+        );
     }
 
     #[test]
