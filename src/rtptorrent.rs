@@ -1,0 +1,483 @@
+//! Reading one project of the RTPTorrent dataset (Mattis et al., MSR 2020,
+//! <https://zenodo.org/records/3712290>) as greenshift runs: what
+//! `greenshift import rtptorrent` records.
+//!
+//! A project directory `<user>@<project>` holds the job table
+//! `<user>@<project>.csv`, with one row per test class per Travis CI job:
+//!
+//! ```text
+//! travisJobId,testName,index,duration,count,failures,errors,skipped
+//! ```
+//!
+//! The dataset's readme says `testName` is the "Java class name of the
+//! test case" and `count` the "Total number of test methods executed", so
+//! a row is a test class, not a method. The jobs' commits are in
+//! `tr_all_built_commits.csv` (`tr_job_id,git_commit_id`), one row per
+//! commit a job built, at the dataset's root, beside the project
+//! directories.
+//!
+//! Each job becomes one [`Job`]:
+//!
+//! - **Tests.** A row is the test with suite `testName` and name
+//!   [`CLASS_NAME`]: the whole class, whose methods the dataset does not
+//!   name.
+//! - **Verdict.** `failures` above 0 is failed, else `errors` above 0 is
+//!   error, else every method skipped (or none run) is skipped, else
+//!   passed. A class can have several rows in one job (one per build of
+//!   the project in the job, say); the store combines them as it
+//!   combines a repeated test: the most severe outcome, durations summed.
+//! - **Duration.** `duration`, in seconds, rounded to whole milliseconds.
+//! - **Commit.** The job's commit when it built exactly one. A job that
+//!   built several (a push of several commits) has none: the dataset does
+//!   not say which of them the job tested. Neither does it give a job's
+//!   branch or start time, so runs have neither.
+//! - **Order.** Jobs in ascending `travisJobId`, Travis's job ids being
+//!   one increasing sequence, whatever order the table lists them in.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+
+use crate::junit::{seconds_to_ms, Outcome, TestCase};
+use crate::store::CommitId;
+use crate::tainted::Tainted;
+
+/// The test name every row gets: the row is the whole class.
+pub const CLASS_NAME: &str = "*";
+
+/// The name of the commits table, at the dataset's root.
+pub const COMMITS_FILE: &str = "tr_all_built_commits.csv";
+
+/// The job table's header, exactly.
+const JOB_HEADER: &str = "travisJobId,testName,index,duration,count,failures,errors,skipped";
+
+/// The commits table's header, exactly.
+const COMMITS_HEADER: &str = "tr_job_id,git_commit_id";
+
+/// What every job's identity starts with, before the project and the job.
+const KEY_PREFIX: &str = "greenshift rtptorrent job v1\n";
+
+/// Why a project could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum RtptorrentError {
+    #[error("{path} does not end in a directory name")]
+    NoProjectName { path: Tainted },
+    #[error("could not read {path}")]
+    Io {
+        path: Tainted,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path}: not UTF-8")]
+    NotUtf8 { path: Tainted },
+    #[error("{path}: first line is \"{found}\", expected \"{expected}\"")]
+    Header {
+        path: Tainted,
+        found: Tainted,
+        expected: &'static str,
+    },
+    #[error("{path} line {line}: {why}: \"{text}\"")]
+    Row {
+        path: Tainted,
+        line: usize,
+        why: &'static str,
+        text: Tainted,
+    },
+    #[error("{path}: no jobs")]
+    Empty { path: Tainted },
+}
+
+/// One Travis CI job of the project, as a run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    id: u64,
+    commit: Option<CommitId>,
+    commits_built: usize,
+    cases: Vec<TestCase>,
+    rows: Vec<String>,
+}
+
+impl Job {
+    /// `travisJobId`.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    /// The commit the job built, when it built exactly one.
+    pub fn commit(&self) -> Option<&CommitId> {
+        self.commit.as_ref()
+    }
+    /// How many commits the commits table lists for the job.
+    pub fn commits_built(&self) -> usize {
+        self.commits_built
+    }
+    /// One test case per row, in the table's order; a class with several
+    /// rows has several cases.
+    pub fn cases(&self) -> &[TestCase] {
+        &self.cases
+    }
+    /// Whether any row failed or errored.
+    pub fn failed(&self) -> bool {
+        self.cases
+            .iter()
+            .any(|c| matches!(c.outcome(), Outcome::Failed | Outcome::Error))
+    }
+    /// The bytes that identify the job's results in `project`: the
+    /// project, the job id and the job's rows as the table has them, in
+    /// its order, each ended by a newline.
+    pub fn key_bytes(&self, project: &str) -> Vec<u8> {
+        let mut bytes = format!("{KEY_PREFIX}{project}\n{}\n", self.id).into_bytes();
+        for row in &self.rows {
+            bytes.extend_from_slice(row.as_bytes());
+            bytes.push(b'\n');
+        }
+        bytes
+    }
+}
+
+/// One project's jobs, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    name: String,
+    table: PathBuf,
+    jobs: Vec<Job>,
+}
+
+impl Project {
+    /// `<user>@<project>`, the directory's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    /// The job table read.
+    pub fn table(&self) -> &Path {
+        &self.table
+    }
+    /// The jobs, in ascending job id.
+    pub fn jobs(&self) -> &[Job] {
+        &self.jobs
+    }
+}
+
+/// The commits table for the project at `dir` when none is given: the
+/// dataset's root, the directory above it.
+pub fn default_commits(dir: &Path) -> PathBuf {
+    dir.join("..").join(COMMITS_FILE)
+}
+
+/// Read the project at `dir`, with the jobs' commits from `commits`.
+pub fn read_project(dir: &Path, commits: &Path) -> Result<Project, RtptorrentError> {
+    let name = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| RtptorrentError::NoProjectName {
+            path: Tainted::from(dir),
+        })?
+        .to_owned();
+    let table = dir.join(format!("{name}.csv"));
+    let text = std::fs::read(&table).map_err(|source| RtptorrentError::Io {
+        path: Tainted::from(table.as_path()),
+        source,
+    })?;
+    let text = String::from_utf8(text).map_err(|_| RtptorrentError::NotUtf8 {
+        path: Tainted::from(table.as_path()),
+    })?;
+    let mut jobs = read_jobs(&text, &table)?;
+    let built = read_commits(commits, &jobs)?;
+    for (id, job) in &mut jobs {
+        let listed = built.get(id).map_or(&[][..], Vec::as_slice);
+        job.commits_built = listed.len();
+        job.commit = match listed {
+            [only] => Some(only.clone()),
+            _ => None,
+        };
+    }
+    Ok(Project {
+        name,
+        table,
+        jobs: jobs.into_values().collect(),
+    })
+}
+
+/// The job table's rows, by job.
+fn read_jobs(text: &str, path: &Path) -> Result<BTreeMap<u64, Job>, RtptorrentError> {
+    let shown = || Tainted::from(path);
+    let mut lines = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
+    let header = lines.next().unwrap_or_default();
+    if header != JOB_HEADER {
+        return Err(RtptorrentError::Header {
+            path: shown(),
+            found: Tainted::raw(header),
+            expected: JOB_HEADER,
+        });
+    }
+    let mut jobs: BTreeMap<u64, Job> = BTreeMap::new();
+    for (number, line) in lines.enumerate().map(|(i, l)| (i + 2, l)) {
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |why| RtptorrentError::Row {
+            path: shown(),
+            line: number,
+            why,
+            text: Tainted::raw(line),
+        };
+        let (id, case) = parse_row(line).map_err(bad)?;
+        let job = jobs.entry(id).or_insert_with(|| Job {
+            id,
+            commit: None,
+            commits_built: 0,
+            cases: Vec::new(),
+            rows: Vec::new(),
+        });
+        job.cases.push(case);
+        job.rows.push(line.to_owned());
+    }
+    if jobs.is_empty() {
+        return Err(RtptorrentError::Empty { path: shown() });
+    }
+    Ok(jobs)
+}
+
+/// One row of the job table: its job and its test case.
+fn parse_row(line: &str) -> Result<(u64, TestCase), &'static str> {
+    if line.contains('"') {
+        return Err("quoted fields are not supported");
+    }
+    let fields: Vec<&str> = line.split(',').collect();
+    let [job, test, _index, duration, count, failures, errors, skipped] = fields[..] else {
+        return Err("expected 8 fields");
+    };
+    let number = |text: &str| text.parse::<u64>().map_err(|_| "expected a whole number");
+    let id = number(job)?;
+    if test.is_empty() {
+        return Err("empty testName");
+    }
+    let duration_ms = seconds_to_ms(duration).ok_or("duration is not a number of seconds")?;
+    let (count, failures, errors, skipped) = (
+        number(count)?,
+        number(failures)?,
+        number(errors)?,
+        number(skipped)?,
+    );
+    let outcome = if failures > 0 {
+        Outcome::Failed
+    } else if errors > 0 {
+        Outcome::Error
+    } else if skipped >= count {
+        Outcome::Skipped
+    } else {
+        Outcome::Passed
+    };
+    Ok((
+        id,
+        TestCase::new(
+            Tainted::raw(test),
+            Tainted::raw(CLASS_NAME),
+            outcome,
+            Some(duration_ms),
+        ),
+    ))
+}
+
+/// The commits table's commits for `jobs`, by job, in its order. Rows of
+/// other jobs are skipped unread beyond their job id, as the table covers
+/// every project of the dataset.
+fn read_commits(
+    path: &Path,
+    jobs: &BTreeMap<u64, Job>,
+) -> Result<HashMap<u64, Vec<CommitId>>, RtptorrentError> {
+    let shown = || Tainted::from(path);
+    let io = |source| RtptorrentError::Io {
+        path: shown(),
+        source,
+    };
+    let file = std::fs::File::open(path).map_err(io)?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut built: HashMap<u64, Vec<CommitId>> = HashMap::new();
+    let mut line = Vec::new();
+    let mut number = 0;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line).map_err(io)? == 0 {
+            break;
+        }
+        number += 1;
+        let text =
+            std::str::from_utf8(&line).map_err(|_| RtptorrentError::NotUtf8 { path: shown() })?;
+        let text = text.strip_suffix('\n').unwrap_or(text);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        if number == 1 {
+            if text != COMMITS_HEADER {
+                return Err(RtptorrentError::Header {
+                    path: shown(),
+                    found: Tainted::raw(text),
+                    expected: COMMITS_HEADER,
+                });
+            }
+            continue;
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let bad = |why| RtptorrentError::Row {
+            path: shown(),
+            line: number,
+            why,
+            text: Tainted::raw(text),
+        };
+        let Some((job, sha)) = text.split_once(',') else {
+            return Err(bad("expected 2 fields"));
+        };
+        let job: u64 = job.parse().map_err(|_| bad("expected a whole number"))?;
+        if !jobs.contains_key(&job) {
+            continue;
+        }
+        let sha: CommitId = sha.parse().map_err(|_| bad("not a commit id"))?;
+        let listed = built.entry(job).or_default();
+        if !listed.contains(&sha) {
+            listed.push(sha);
+        }
+    }
+    Ok(built)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HEADER: &str = "travisJobId,testName,index,duration,count,failures,errors,skipped";
+
+    fn project(table: &str, commits: &str) -> Result<Project, RtptorrentError> {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("someone@gadget");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("someone@gadget.csv"), table).unwrap();
+        std::fs::write(root.path().join(COMMITS_FILE), commits).unwrap();
+        read_project(&dir, &default_commits(&dir))
+    }
+
+    fn outcomes(job: &Job) -> Vec<(&str, Outcome, Option<i64>)> {
+        job.cases()
+            .iter()
+            .map(|c| (c.suite().as_raw(), c.outcome(), c.duration_ms()))
+            .collect()
+    }
+
+    #[test]
+    fn test_rows_become_class_cases_with_verdicts_and_jobs_sort_by_id() {
+        let table = format!(
+            "{HEADER}\r\n\
+             20,org.example.Gears,0,1.5,3,0,0,0\r\n\
+             10,org.example.Gears,0,0.0004,3,1,2,0\r\n\
+             10,org.example.Levers,1,2,2,0,1,0\r\n\
+             10,org.example.Springs,2,0,4,0,0,4\r\n\
+             10,org.example.Empty,3,0,0,0,0,0\r\n\
+             10,org.example.Pulleys,4,0.25,4,0,0,1\r\n"
+        );
+        let commits = "tr_job_id,git_commit_id\n10,ABCDEF0\n99,1234567\n";
+        let project = project(&table, commits).unwrap();
+        assert_eq!(project.name(), "someone@gadget");
+        let ids: Vec<u64> = project.jobs().iter().map(Job::id).collect();
+        assert_eq!(ids, [10, 20]);
+        let first = &project.jobs()[0];
+        assert_eq!(
+            outcomes(first),
+            [
+                ("org.example.Gears", Outcome::Failed, Some(0)),
+                ("org.example.Levers", Outcome::Error, Some(2000)),
+                ("org.example.Springs", Outcome::Skipped, Some(0)),
+                ("org.example.Empty", Outcome::Skipped, Some(0)),
+                ("org.example.Pulleys", Outcome::Passed, Some(250)),
+            ]
+        );
+        assert!(first
+            .cases()
+            .iter()
+            .all(|c| c.name().as_raw() == CLASS_NAME));
+        assert!(first.failed());
+        assert_eq!(first.commit().map(CommitId::as_str), Some("abcdef0"));
+        let second = &project.jobs()[1];
+        assert!(!second.failed());
+        assert_eq!(second.commit(), None);
+        assert_eq!(second.commits_built(), 0);
+    }
+
+    #[test]
+    fn test_a_job_that_built_several_commits_has_none() {
+        let table = format!("{HEADER}\n7,org.example.Gears,0,1,1,0,0,0\n");
+        let commits = "tr_job_id,git_commit_id\n7,1111111\n7,2222222\n7,1111111\n";
+        let project = project(&table, commits).unwrap();
+        let job = &project.jobs()[0];
+        assert_eq!(job.commit(), None);
+        assert_eq!(job.commits_built(), 2);
+    }
+
+    #[test]
+    fn test_key_bytes_name_project_job_and_rows_in_table_order() {
+        let table = format!(
+            "{HEADER}\r\n5,org.example.B,0,1,1,0,0,0\r\n6,org.example.C,0,1,1,0,0,0\r\n5,org.example.A,1,1,1,0,0,0\r\n"
+        );
+        let project = project(&table, "tr_job_id,git_commit_id\n").unwrap();
+        assert_eq!(
+            project.jobs()[0].key_bytes(project.name()),
+            format!(
+                "{KEY_PREFIX}someone@gadget\n5\n5,org.example.B,0,1,1,0,0,0\n5,org.example.A,1,1,1,0,0,0\n"
+            )
+            .into_bytes()
+        );
+    }
+
+    #[test]
+    fn test_malformed_tables_are_refused_with_the_line() {
+        for (table, line, why) in [
+            (
+                format!("{HEADER}\n1,a.B,0,1,1,0,0\n"),
+                2,
+                "expected 8 fields",
+            ),
+            (
+                format!("{HEADER}\n1,a.B,0,1,1,0,0,0\nx,a.B,0,1,1,0,0,0\n"),
+                3,
+                "expected a whole number",
+            ),
+            (
+                format!("{HEADER}\n1,a.B,0,-1,1,0,0,0\n"),
+                2,
+                "duration is not a number of seconds",
+            ),
+            (format!("{HEADER}\n1,,0,1,1,0,0,0\n"), 2, "empty testName"),
+            (
+                format!("{HEADER}\n1,\"a,B\",0,1,1,0,0,0\n"),
+                2,
+                "quoted fields are not supported",
+            ),
+        ] {
+            match project(&table, "tr_job_id,git_commit_id\n") {
+                Err(RtptorrentError::Row {
+                    line: l, why: w, ..
+                }) => assert_eq!((l, w), (line, why)),
+                other => panic!("{table:?}: {other:?}"),
+            }
+        }
+        assert!(matches!(
+            project("job,test\n", "tr_job_id,git_commit_id\n"),
+            Err(RtptorrentError::Header { .. })
+        ));
+        assert!(matches!(
+            project(&format!("{HEADER}\n"), "tr_job_id,git_commit_id\n"),
+            Err(RtptorrentError::Empty { .. })
+        ));
+        let table = format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n");
+        assert!(matches!(
+            project(&table, "tr_job_id,git_commit_id\n1,HEAD\n"),
+            Err(RtptorrentError::Row {
+                line: 2,
+                why: "not a commit id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            project(&table, "job,sha\n"),
+            Err(RtptorrentError::Header { .. })
+        ));
+    }
+}
