@@ -1077,6 +1077,9 @@ fn a_publish_losing_every_attempt_fails_naming_its_run() {
         .code(1)
         .stdout("")
         .stderr(predicates::str::contains(format!("run {run}")))
+        .stderr(predicates::str::contains(format!(
+            "on each of {ATTEMPTS} attempts"
+        )))
         .stderr(predicates::str::contains("re-run this job to publish it"))
         .stderr(predicates::str::contains(&baseline[0]).not());
     assert_eq!(pushes, ATTEMPTS);
