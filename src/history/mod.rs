@@ -133,7 +133,7 @@ fn unpublished_runs(runs: &[String]) -> String {
 /// compare-and-swap: one fewer than its attempts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishBackoff {
-    delays: Box<[Duration]>,
+    delays: [Duration; PUBLISH_ATTEMPTS - 1],
     jitter: bool,
 }
 
@@ -143,7 +143,7 @@ impl Default for PublishBackoff {
     /// attempts in all, as [`PUBLISH_ATTEMPTS`] says.
     fn default() -> Self {
         Self {
-            delays: PUBLISH_DELAY_SECS.map(Duration::from_secs).into(),
+            delays: PUBLISH_DELAY_SECS.map(Duration::from_secs),
             jitter: true,
         }
     }
@@ -153,14 +153,9 @@ impl PublishBackoff {
     /// [`PUBLISH_ATTEMPTS`] attempts, `delay` apart exactly.
     pub fn fixed(delay: Duration) -> Self {
         Self {
-            delays: vec![delay; PUBLISH_ATTEMPTS - 1].into(),
+            delays: [delay; PUBLISH_ATTEMPTS - 1],
             jitter: false,
         }
-    }
-
-    /// How many attempts a publish makes.
-    pub fn attempts(&self) -> usize {
-        self.delays.len() + 1
     }
 
     /// The wait after losing attempt `attempt` (counted from 1), or `None`
@@ -1464,7 +1459,6 @@ mod tests {
     #[test]
     fn test_publish_backoff_waits_about_one_two_and_four_seconds_jittered() {
         let backoff = PublishBackoff::default();
-        assert_eq!(backoff.attempts(), PUBLISH_ATTEMPTS);
         let seconds = |fraction| {
             (1..=PUBLISH_ATTEMPTS)
                 .map(|attempt| backoff.delay(attempt, fraction))
@@ -1481,9 +1475,10 @@ mod tests {
         );
         assert!(seconds(0.999_999)[2].unwrap() < ms(6000));
         assert_eq!(backoff.delay(0, 0.5), None);
-        let fixed = PublishBackoff::fixed(Duration::ZERO);
-        assert_eq!(fixed.attempts(), PUBLISH_ATTEMPTS);
-        assert_eq!(fixed.delay(1, 0.9), Some(Duration::ZERO));
+        // A fixed wait is not jittered: 0.9 would stretch 100 ms to 140 ms.
+        let fixed = PublishBackoff::fixed(ms(100));
+        assert_eq!(fixed.delay(1, 0.9), Some(ms(100)));
+        assert_eq!(fixed.delay(PUBLISH_ATTEMPTS - 1, 0.0), Some(ms(100)));
         assert_eq!(fixed.delay(PUBLISH_ATTEMPTS, 0.9), None);
         for _ in 0..100 {
             assert!((0.0..1.0).contains(&jitter_fraction()));
