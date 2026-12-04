@@ -186,12 +186,15 @@ greenshift import rtptorrent MSR2/brettwooldridge@HikariCP \
   which one it tested is not known. The dataset gives no branch or start
   time, so runs have neither.
 - **Again.** Each job is keyed as `ingest` keys a report, by its commit
-  and its rows' bytes, so importing a project again records only jobs not
-  already in the store. A job already recorded keeps the source it was
-  first recorded from: importing it under another `--source` warns, as
-  `ingest` does, and changes nothing. The table is read in full before anything is
-  recorded, so a malformed one records nothing; each job is then recorded
-  on its own, so an interrupted import is finished by running it again.
+  and its rows' bytes. Importing a project again skips a job already
+  recorded with the same commit and the same rows, but records again a
+  job whose commit changed (another commits table that gives it another
+  commit, or none): the key is not the job id alone. A job skipped keeps
+  the source it was first recorded from: importing it under another
+  `--source` warns, as `ingest` does, and changes nothing. The table is
+  read in full before anything is recorded, so a malformed one records
+  nothing; each job is then recorded on its own, so an interrupted
+  import is finished by running it again.
 
 The output says how many runs were recorded, how many of them failed and
 had no commit, and how many jobs were already recorded:

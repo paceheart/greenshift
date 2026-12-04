@@ -103,8 +103,9 @@ pub enum Command {
     /// Import all-new JUnit reports as one aggregate run; all-seen replays
     /// no-op, and mixing seen/unseen reports fails without recording.
     Ingest(IngestArgs),
-    /// Import test results recorded elsewhere as runs, one per CI job;
-    /// jobs already imported are skipped.
+    /// Import test results recorded elsewhere as runs, one per CI job; a
+    /// job already imported with the same commit and rows is skipped, and
+    /// one whose commit changed is recorded again.
     Import(ImportArgs),
     /// Print which tests to run first (rich) and after (poor), from history.
     Select(SelectArgs),
@@ -1212,8 +1213,8 @@ fn warn_if_metadata_retained(metadata_retained: bool) {
 }
 
 /// Import one RTPTorrent project, one run per job in ascending job id,
-/// each keyed as an import is by its rows (see [`crate::rtptorrent`]), so
-/// a job already recorded is skipped, keeping its first source (with
+/// each keyed by its commit and rows (see [`crate::rtptorrent`]), so a
+/// job already recorded with both is skipped, keeping its first source (with
 /// `ingest`'s warning when `--source` differs). The whole project is read first, so
 /// a malformed table leaves the store untouched; each job is then
 /// recorded in a transaction of its own, so an interrupted import is

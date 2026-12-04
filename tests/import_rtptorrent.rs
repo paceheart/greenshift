@@ -381,3 +381,36 @@ fn test_the_project_dir_may_be_given_as_dot() {
             "greenshift: imported 8 runs (4 failing, 2 with no commit)",
         ));
 }
+
+/// A job's key is its commit and its rows, so a job imported again with
+/// another commit (or none) is another report and is recorded again. This
+/// pins that; changing the key model has to change it on purpose.
+#[test]
+fn test_importing_again_with_a_changed_commit_records_the_job_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    import(&db).success();
+    assert_eq!(table_counts(&db)[0], 8);
+    // Gives job 61566686, with no commit before, a commit, and takes away
+    // the commit of the six jobs that had one: seven changed, one not.
+    let commits = dir.path().join("one_commit.csv");
+    std::fs::write(
+        &commits,
+        "tr_job_id,git_commit_id\n61566686,0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    greenshift()
+        .args(["import", "rtptorrent"])
+        .arg(project_dir())
+        .arg("--db")
+        .arg(&db)
+        .arg("--commits")
+        .arg(&commits)
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "greenshift: imported 7 runs (4 failing, 6 with no commit)",
+        ))
+        .stdout(predicate::str::contains("; 1 job already recorded\n"));
+    assert_eq!(table_counts(&db)[0], 15);
+}
