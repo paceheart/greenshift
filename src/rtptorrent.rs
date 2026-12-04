@@ -166,14 +166,23 @@ pub fn default_commits(dir: &Path) -> PathBuf {
 }
 
 /// Read the project at `dir`, with the jobs' commits from `commits`. The
-/// project's name is the last component of `dir` made canonical, so `.`
-/// or `<dir>/sub/..` name the directory they lead to.
+/// project's name is the last component of `dir` as spelled (a symlink
+/// keeps its own name); only a path ending in `.` or `..` is made
+/// canonical first, so `.` or `<dir>/sub/..` name the directory they lead
+/// to.
 pub fn read_project(dir: &Path, commits: &Path) -> Result<Project, RtptorrentError> {
-    let canonical = dir.canonicalize().map_err(|source| RtptorrentError::Io {
-        path: Tainted::from(dir),
-        source,
-    })?;
-    let name = canonical
+    let canonical;
+    let named = match dir.components().next_back() {
+        Some(std::path::Component::Normal(_)) => dir,
+        _ => {
+            canonical = dir.canonicalize().map_err(|source| RtptorrentError::Io {
+                path: Tainted::from(dir),
+                source,
+            })?;
+            canonical.as_path()
+        }
+    };
+    let name = named
         .file_name()
         .ok_or_else(|| RtptorrentError::NoProjectName {
             path: Tainted::from(dir),
@@ -471,6 +480,32 @@ mod tests {
             let project = read_project(&spelling, &default_commits(&spelling))
                 .unwrap_or_else(|e| panic!("{spelling:?}: {e}"));
             assert_eq!(project.name(), "someone@gadget");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_symlink_to_a_differently_named_directory_is_named_as_spelled() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("store").join("x");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join("someone@gadget.csv"),
+            format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n"),
+        )
+        .unwrap();
+        let data = root.path().join("ds2");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join(COMMITS_FILE), "tr_job_id,git_commit_id\n").unwrap();
+        let link = data.join("someone@gadget");
+        std::os::unix::fs::symlink(Path::new("..").join("store").join("x"), &link).unwrap();
+        let mut slashed = link.clone().into_os_string();
+        slashed.push("/");
+        for spelling in [link.clone(), link.join("."), PathBuf::from(slashed)] {
+            let project = read_project(&spelling, &data.join(COMMITS_FILE))
+                .unwrap_or_else(|e| panic!("{spelling:?}: {e}"));
+            assert_eq!(project.name(), "someone@gadget");
+            assert_eq!(project.table(), spelling.join("someone@gadget.csv"));
         }
     }
 
