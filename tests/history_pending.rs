@@ -930,7 +930,7 @@ fi
 for arg in "$@"; do
  if [ "$arg" = push ]; then
   echo push >> "$PUSH_LOG"
-  pushes=$(wc -l < "$PUSH_LOG")
+  pushes=$(($(wc -l < "$PUSH_LOG")))
   : > "$PUSH_LOG.$pushes"
   if [ "$pushes" -le "$TIMES" ]; then
    moved=$(echo "competitor $pushes" | GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid "$REAL_GIT" --git-dir="$TARGET_REPO" commit-tree "$RACE_TREE") || exit 98
