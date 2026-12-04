@@ -1101,6 +1101,45 @@ fn re_running_a_lost_publish_publishes_its_run_once() {
     }
 }
 
+/// A stale lock on a pending ref the publish folds in fails the whole
+/// atomic push, every ref reported `(atomic transaction failed)`, while
+/// nothing has moved: that is storage trouble, not a lost race, so the
+/// publish warns and exits 0 without retrying, and leaves everything in
+/// place.
+#[cfg(unix)]
+#[test]
+fn a_stale_pending_ref_lock_with_nothing_moved_warns_without_retrying() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let before = greenshift_refs(&repo);
+    std::fs::write(
+        repo.join(format!("refs/greenshift/pending/{branch_run}.lock")),
+        "",
+    )
+    .unwrap();
+    let (assert, pushes) = race(&repo, &main, dir.path(), 0, "refs/greenshift/history", "");
+    assert
+        .success()
+        .stdout("")
+        .stderr(predicates::str::contains("git operation failed"));
+    assert_eq!(pushes, 1);
+    assert_eq!(greenshift_refs(&repo), before);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+    assert_eq!(
+        runs_at(
+            &repo,
+            &format!("refs/greenshift/pending/{branch_run}"),
+            dir.path()
+        ),
+        vec![branch_run]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_retried_compare_and_swap_still_folds_pending_runs() {

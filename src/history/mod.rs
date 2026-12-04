@@ -900,7 +900,7 @@ impl Remote {
                         ..
                     },
                 ) => {
-                    if self.head()? == old && deleted.is_empty() {
+                    if !self.moved(old.as_deref(), &deleted)? {
                         return Err(err);
                     }
                     let Some(delay) = backoff.delay(attempt, jitter_fraction()) else {
@@ -919,6 +919,21 @@ impl Remote {
                 Err(err) => return Err(err),
             }
         }
+    }
+
+    /// Whether the history ref has moved off `old`, or a pending ref in
+    /// `leased` off the object it was leased at: a rejected push lost a race
+    /// only then, and otherwise met storage trouble.
+    fn moved(&self, old: Option<&str>, leased: &[&(String, String)]) -> Result<bool, HistoryError> {
+        if self.head()?.as_deref() != old {
+            return Ok(true);
+        }
+        for (reference, pending) in leased {
+            if self.ref_oid(reference)?.as_deref() != Some(pending.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Wait `delay`, unless cancelled first.

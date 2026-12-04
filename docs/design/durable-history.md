@@ -299,9 +299,10 @@ deletion of any pending refs folded in. It makes four attempts: after each
 rejection but the last it waits about 1, 2, then 4 seconds (each jittered to
 between half and one and a half times that, so publishers that collided part),
 then refetches and remerges before trying again, never pushing the stale
-candidate. A rejection of a push that deletes no pending ref, while the history
-ref still holds what was read, is not a lost race: it is storage trouble, a
-warning with exit status 0, as before, and not retried. When all four
+candidate. A rejection while the history ref and every pending ref the push
+deletes still hold what was read (a stale lock on one, say) is not a lost
+race: it is storage trouble, a warning with exit status 0, and not retried.
+When all four
 attempts lose, the publish fails with exit status 1 and prints no identity; its
 error names the runs history did not hold (the first three, and how many more)
 and says to re-run the job. It writes no pending ref: a pending entry claiming
