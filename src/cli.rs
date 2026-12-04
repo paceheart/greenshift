@@ -1174,9 +1174,7 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
                     "greenshift: reports already recorded in {}; no new observation",
                     Tainted::from(args.db.as_path())
                 );
-                if metadata_retained {
-                    eprintln!("greenshift: warning: existing metadata retained, including source, partial coverage and branch/tag");
-                }
+                warn_if_metadata_retained(metadata_retained);
                 if grouping == ReplayGrouping::MembershipOnly {
                     eprintln!("greenshift: warning: existing grouping retained; report membership is already present, subset aggregate equivalence is not independently verified");
                 }
@@ -1205,9 +1203,18 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
     Ok(Some(recorded.history_id))
 }
 
+/// Say that an import already recorded kept its first metadata rather
+/// than the metadata given now.
+fn warn_if_metadata_retained(metadata_retained: bool) {
+    if metadata_retained {
+        eprintln!("greenshift: warning: existing metadata retained, including source, partial coverage and branch/tag");
+    }
+}
+
 /// Import one RTPTorrent project, one run per job in ascending job id,
 /// each keyed as an import is by its rows (see [`crate::rtptorrent`]), so
-/// a job already recorded is skipped. The whole project is read first, so
+/// a job already recorded is skipped, keeping its first source (with
+/// `ingest`'s warning when `--source` differs). The whole project is read first, so
 /// a malformed table leaves the store untouched; each job is then
 /// recorded in a transaction of its own, so an interrupted import is
 /// finished by importing again.
@@ -1226,6 +1233,7 @@ pub fn import_rtptorrent(args: &RtptorrentArgs) -> anyhow::Result<()> {
         .unwrap_or_default();
     let (mut recorded, mut failing, mut results, mut present) = (0usize, 0usize, 0usize, 0usize);
     let mut no_commit = 0usize;
+    let mut retained = false;
     for job in project.jobs() {
         let keys = ReportKeySet::new([ReportKey::from_bytes(
             job.commit(),
@@ -1251,9 +1259,15 @@ pub fn import_rtptorrent(args: &RtptorrentArgs) -> anyhow::Result<()> {
                 failing += usize::from(job.failed());
                 no_commit += usize::from(job.commit().is_none());
             }
-            ImportAcknowledgement::AlreadyPresent { .. } => present += 1,
+            ImportAcknowledgement::AlreadyPresent {
+                metadata_retained, ..
+            } => {
+                present += 1;
+                retained |= metadata_retained;
+            }
         }
     }
+    warn_if_metadata_retained(retained);
     let plural = |n: usize| if n == 1 { "" } else { "s" };
     println!(
         "greenshift: imported {recorded} run{} ({failing} failing, {no_commit} with no commit) \

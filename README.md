@@ -184,7 +184,9 @@ greenshift import rtptorrent MSR2/brettwooldridge@HikariCP \
   time, so runs have neither.
 - **Again.** Each job is keyed as `ingest` keys a report, by its commit
   and its rows' bytes, so importing a project again records only jobs not
-  already in the store. The table is read in full before anything is
+  already in the store. A job already recorded keeps the source it was
+  first recorded from: importing it under another `--source` warns, as
+  `ingest` does, and changes nothing. The table is read in full before anything is
   recorded, so a malformed one records nothing; each job is then recorded
   on its own, so an interrupted import is finished by running it again.
 

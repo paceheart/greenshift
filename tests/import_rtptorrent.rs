@@ -335,3 +335,33 @@ fn test_commits_and_source_options_are_the_ones_recorded() {
         [(61566686, "0123456789abcdef0123456789abcdef01234567")]
     );
 }
+
+#[test]
+fn test_importing_again_under_another_source_warns_and_keeps_the_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    import(&db).success();
+    // The same source again: nothing to warn of.
+    import(&db).success().stderr("");
+    greenshift()
+        .args(["import", "rtptorrent"])
+        .arg(project_dir())
+        .arg("--db")
+        .arg(&db)
+        .args(["--source", "elsewhere"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("; 8 jobs already recorded\n"))
+        .stderr(predicate::str::contains(
+            "greenshift: warning: existing metadata retained, including source",
+        ));
+    let conn = Connection::open(&db).unwrap();
+    let sources: Vec<String> = conn
+        .prepare("SELECT DISTINCT source FROM runs")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(sources, ["rtptorrent"]);
+}
