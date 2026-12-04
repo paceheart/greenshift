@@ -898,6 +898,22 @@ fn race(
     reference: &str,
     fail_fetch: &str,
 ) -> (assert_cmd::assert::Assert, usize) {
+    race_with(repo, db, dir, times, reference, fail_fetch, |_| {})
+}
+
+/// [`race`], with `adjust` applied to the command before it runs. Each
+/// push also leaves a file `push.log.<n>` in `dir`, made as push `n`
+/// starts, so a test can tell how far apart the pushes were.
+#[cfg(unix)]
+fn race_with(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+    fail_fetch: &str,
+    adjust: impl FnOnce(&mut assert_cmd::Command),
+) -> (assert_cmd::assert::Assert, usize) {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("bin");
     std::fs::create_dir(&wrapper).unwrap();
@@ -915,6 +931,7 @@ for arg in "$@"; do
  if [ "$arg" = push ]; then
   echo push >> "$PUSH_LOG"
   pushes=$(wc -l < "$PUSH_LOG")
+  : > "$PUSH_LOG.$pushes"
   if [ "$pushes" -le "$TIMES" ]; then
    moved=$(echo "competitor $pushes" | GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid "$REAL_GIT" --git-dir="$TARGET_REPO" commit-tree "$RACE_TREE") || exit 98
    "$REAL_GIT" --git-dir="$TARGET_REPO" update-ref "$RACE_REF" "$moved" || exit 98
@@ -950,6 +967,7 @@ exec "$REAL_GIT" "$@"
                 "RACE_TREE",
                 object_at(repo, &format!("{reference}^{{tree}}")),
             );
+        adjust(command);
     });
     let pushes = std::fs::read_to_string(&log).unwrap().lines().count();
     (assert, pushes)
@@ -1067,6 +1085,46 @@ fn a_publish_losing_every_attempt_fails_naming_its_run() {
         runs_at(&repo, "refs/greenshift/history", dir.path()),
         baseline
     );
+}
+
+/// A publish that loses a compare-and-swap waits out its backoff before
+/// it tries again: each push starts at least the backoff's delay after
+/// the one before it.
+#[cfg(unix)]
+#[test]
+fn a_lost_publish_waits_out_its_backoff_before_each_retry() {
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (_, main) = baseline_and_main(&repo, dir.path());
+    let (assert, pushes) = race_with(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+        |command| {
+            command.env(
+                "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS",
+                DELAY.as_millis().to_string(),
+            );
+        },
+    );
+    assert.code(1);
+    assert_eq!(pushes, ATTEMPTS);
+    let started: Vec<_> = (1..=ATTEMPTS)
+        .map(|push| {
+            std::fs::metadata(dir.path().join(format!("push.log.{push}")))
+                .unwrap()
+                .modified()
+                .unwrap()
+        })
+        .collect();
+    for pair in started.windows(2) {
+        let gap = pair[1].duration_since(pair[0]).unwrap();
+        assert!(gap >= DELAY, "pushes only {gap:?} apart");
+    }
 }
 
 /// Re-running a publish that lost every attempt publishes its run, once;
