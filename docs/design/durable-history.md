@@ -307,7 +307,7 @@ attempts lose, the publish fails with exit status 1 and prints no identity; its
 error names the runs it would have added (the first three, and how many more;
 not one the merge left out, which a re-run would leave out again) and says to
 re-run the job. It writes no pending ref: a pending entry claiming
-the default branch is never folded in (see the trust boundary below), so the
+the default branch is never folded in (see the trust boundary above), so the
 failed job itself is the record. Re-running that job publishes the same
 artifact; durable run identities make the merge idempotent, so a run publishes
 exactly once however often the job is re-run. The red job is the delivery
