@@ -1127,6 +1127,34 @@ fn a_lost_publish_waits_out_its_backoff_before_each_retry() {
     }
 }
 
+/// A publish whose every attempt loses because a pending ref it folds in
+/// moved, while the history ref stayed put, says so: its error does not
+/// blame the history ref alone.
+#[cfg(unix)]
+#[test]
+fn a_publish_losing_every_attempt_to_a_moved_pending_ref_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let branch = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "branch", "feature")
+    );
+    let history = object_at(&repo, "refs/greenshift/history");
+    let (assert, pushes) = race(&repo, &main, dir.path(), ATTEMPTS, &branch, "");
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains("or a pending ref"))
+        .stderr(predicates::str::contains("re-run this job to publish it"));
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(object_at(&repo, "refs/greenshift/history"), history);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+}
+
 /// Re-running a publish that lost every attempt publishes its run, once;
 /// re-running it again adds nothing.
 #[cfg(unix)]

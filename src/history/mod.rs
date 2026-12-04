@@ -102,7 +102,7 @@ pub enum HistoryError {
         lease_rejected: bool,
     },
     #[error(
-        "history: another publish moved {HISTORY_REF} first on each of {attempts} attempts, so {} not published; re-run this job to publish it",
+        "history: another update moved {HISTORY_REF}, or a pending ref this publish would delete, first on each of {attempts} attempts, so {} not published; re-run this job to publish it",
         unpublished_runs(.unpublished)
     )]
     Contended {
@@ -1522,7 +1522,7 @@ mod tests {
         assert_eq!(
             shown(vec![run(1)]),
             format!(
-                "history: another publish moved refs/greenshift/history first on each of 4 attempts, so run {} was not published; re-run this job to publish it",
+                "history: another update moved refs/greenshift/history, or a pending ref this publish would delete, first on each of 4 attempts, so run {} was not published; re-run this job to publish it",
                 run(1)
             )
         );
