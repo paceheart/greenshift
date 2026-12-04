@@ -42,7 +42,9 @@
 #   tests leave on it is there when the publisher runs.
 #
 # A missing history, cache or artifact warns and never fails the job;
-# only the tests decide that.
+# only the tests decide that. A default-branch publish that loses the
+# race to update the history every time fails the publish job: re-run
+# it to publish that run.
 #
 # The history, every run's test results by commit and branch, is kept
 # whole, never pruned, and published where anyone who can read this
@@ -238,6 +240,8 @@ jobs:
               --db data/publish.sqlite
             exit 0
           fi
+          # When another publish wins every attempt to update the history, this
+          # fails, naming the run: re-run the job to publish it.
           oid=$("$RUNNER_TEMP/greenshift" history publish --remote "$HISTORY_REMOTE" \
             --db data/publish.sqlite --cache-dir .greenshift/cache --default-branch "$DEFAULT_BRANCH")
           if [[ "$oid" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then

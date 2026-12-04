@@ -72,7 +72,7 @@ warning when its source, partial flag, branch, tag or grouping differ from histo
 the pending refs folded in, each leased at the object that was read, as
 one `git push --atomic` (the history remote must accept atomic pushes, as
 GitHub and Forgejo do): if any lease fails nothing is updated or deleted,
-and the usual one retry lists and folds again. Any other pending ref (one
+and the next attempt (see below) lists and folds again. Any other pending ref (one
 that cannot be fetched or read, holds no run, another run or several, or would
 exclude its run for a partial report overlap, or conflicts with a run or
 report group history holds) is skipped with a warning
@@ -94,8 +94,10 @@ nonconflicting incoming observations under the membership rules below. It happen
 listing; unavailable canonical history runs all tests as rich. Recording remains
 best-effort and the artifact is written after recording even when tests fail.
 Storage errors emit `⚠` and preserve the test result. Explicit history commands
-also warn and return zero on storage failure. Invalid arguments/configuration or
-publication-policy refusals exit 2; cancellation exits 130. Successful publish
+also warn and return zero on storage failure, except that a canonical publish
+losing every compare-and-swap attempt exits 1 (see below). Invalid
+arguments/configuration or publication-policy refusals exit 2; cancellation
+exits 130. Successful publish
 prints the new commit identity even if its optional cache copy cannot be saved;
 a failed publish prints no identity.
 
@@ -293,14 +295,28 @@ do not merge independent run identities.
 Each publish fetches and validates current history, checks shared durable
 identities and then merges by report membership as described below,
 and uses an exact `--force-with-lease` compare-and-swap, atomic with the
-deletion of any pending refs folded in. Rejection refetches,
-remerges and retries once. A second rejection warns. Workflow concurrency reduces
-collisions but is not the correctness lock, and pending workflow cancellation is
-not a promise that every pushed commit receives a run. Newly produced results
-that lose both attempts are best-effort: no later publisher automatically reads
-the failed run's artifact. It can be replayed manually only while retained (one
-day in the reference workflow). Durable pending delivery/replay is separate work;
-already-published canonical history remains protected by CAS.
+deletion of any pending refs folded in. It makes four attempts: after each
+rejection but the last it waits about 1, 2, then 4 seconds (each jittered to
+between half and one and a half times that, so publishers that collided part),
+then refetches and remerges before trying again, never pushing the stale
+candidate. A rejection while the history ref and every pending ref the push
+deletes still hold what was read (a stale lock on one, say) is not a lost
+race: it is storage trouble, a warning with exit status 0, and not retried.
+When all four
+attempts lose, the publish fails with exit status 1 and prints no identity; its
+error names the runs it would have added (the first three, and how many more;
+not one the merge left out, which a re-run would leave out again) and says to
+re-run the job. It writes no pending ref: a pending entry claiming
+the default branch is never folded in (see the trust boundary above), so the
+failed job itself is the record. Re-running that job publishes the same
+artifact; durable run identities make the merge idempotent, so a run publishes
+exactly once however often the job is re-run. The red job is the delivery
+path, not a manual replay of a retained artifact, but it is only as durable as
+the artifact: a re-run after the artifact's retention (one day in the reference
+workflow) has nothing to publish. Workflow concurrency reduces collisions but is
+not the correctness lock, and pending workflow cancellation is not a promise
+that every pushed commit receives a run. Already-published canonical history
+remains protected by CAS.
 
 ## Schema 5 report memberships
 
@@ -354,8 +370,8 @@ Restore warns that excluded groups were **not restored locally** and remain in
 the incoming source. It also identifies retained local groups that can be
 excluded when publishing back: successful restore did not reconcile them. No
 warning dumps suites, test names, paths or raw report contents. This is not a
-durable pending-delivery guarantee; eventual recovery is separate work in
-[#30](https://github.com/paceheart/greenshift/issues/30).
+durable pending-delivery guarantee: a re-run of a failed publish leaves an
+excluded group out again, and its eventual recovery is separate work.
 
 Every writer-opened store and exported snapshot uses schema 5, even for unkeyed
 executions. Read-only opens and export do not migrate their input. Upgrade all

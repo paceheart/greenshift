@@ -856,8 +856,12 @@ say how to remove one sooner by hand, which works only until it folds in.
 
 Ordinary history storage errors warn without failing tests; malformed history arguments
 or publish-policy refusals exit 2, and a pending ref that already holds something
-other than the run being saved exits 1. A second CAS rejection does not automatically
-recover that run's new results; durable delivery remains separate work. Ctrl-C
+other than the run being saved exits 1. A publish that loses the compare-and-swap
+on `refs/greenshift/history` to another publish tries four times in all, waiting
+about 1, 2 and 4 seconds (jittered) and re-merging before each retry; if every
+attempt loses it exits 1, naming the runs it could not publish, and saves them
+nowhere else, so the publish job fails: re-run it to publish them (a run is
+published once however often it is re-run). Ctrl-C
 during history transport terminates its Git helpers and returns 130.
 
 **Resource policy:** greenshift imposes no fixed row, byte, field-length or

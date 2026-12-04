@@ -30,6 +30,12 @@ pub const DEFAULT_PENDING_TTL_DAYS: u32 = 14;
 /// [`DEFAULT_PENDING_TTL_DAYS`] as a duration.
 pub const DEFAULT_PENDING_TTL: Duration =
     Duration::from_secs(DEFAULT_PENDING_TTL_DAYS as u64 * 86_400);
+/// How many times a canonical publish tries its compare-and-swap before it
+/// fails, leaving its runs for a re-run of the job to publish (issue #30).
+pub const PUBLISH_ATTEMPTS: usize = 4;
+/// The waits in seconds before each attempt but the first, as
+/// [`PublishBackoff::default`] takes them before jitter.
+const PUBLISH_DELAY_SECS: [u64; PUBLISH_ATTEMPTS - 1] = [1, 2, 4];
 const BLOB: &str = "history.sqlite.gz";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -95,6 +101,82 @@ pub enum HistoryError {
         status: ExitStatus,
         lease_rejected: bool,
     },
+    #[error(
+        "history: another update moved {HISTORY_REF}, or a pending ref this publish would delete, first on each of {attempts} attempts, so {} not published; re-run this job to publish it",
+        unpublished_runs(.unpublished)
+    )]
+    Contended {
+        attempts: usize,
+        /// The artifact's runs the last attempt would have added to
+        /// history as it was last read.
+        unpublished: Box<[String]>,
+    },
+}
+
+/// `runs`, history ids, named for [`HistoryError::Contended`]: the first
+/// few, and how many more.
+fn unpublished_runs(runs: &[String]) -> String {
+    const SHOWN: usize = 3;
+    match runs {
+        [] => "this publish's update was".to_owned(),
+        [run] => format!("run {run} was"),
+        _ if runs.len() <= SHOWN => format!("runs {} were", runs.join(", ")),
+        _ => format!(
+            "runs {} and {} more were",
+            runs[..SHOWN].join(", "),
+            runs.len() - SHOWN
+        ),
+    }
+}
+
+/// The waits before a canonical publish's second and later attempts at its
+/// compare-and-swap: one fewer than its attempts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishBackoff {
+    delays: [Duration; PUBLISH_ATTEMPTS - 1],
+    jitter: bool,
+}
+
+impl Default for PublishBackoff {
+    /// About 1, 2 and 4 seconds, each jittered to between half and one and
+    /// a half times that, so publishers that lost together part: four
+    /// attempts in all, as [`PUBLISH_ATTEMPTS`] says.
+    fn default() -> Self {
+        Self {
+            delays: PUBLISH_DELAY_SECS.map(Duration::from_secs),
+            jitter: true,
+        }
+    }
+}
+
+impl PublishBackoff {
+    /// [`PUBLISH_ATTEMPTS`] attempts, `delay` apart exactly.
+    pub fn fixed(delay: Duration) -> Self {
+        Self {
+            delays: [delay; PUBLISH_ATTEMPTS - 1],
+            jitter: false,
+        }
+    }
+
+    /// The wait after losing attempt `attempt` (counted from 1), or `None`
+    /// after the last one. `fraction`, in `[0, 1)`, places a jittered wait
+    /// between half and one and a half times its delay.
+    fn delay(&self, attempt: usize, fraction: f64) -> Option<Duration> {
+        let delay = *self.delays.get(attempt.checked_sub(1)?)?;
+        Some(if self.jitter {
+            delay / 2 + delay.mul_f64(fraction)
+        } else {
+            delay
+        })
+    }
+}
+
+/// A fraction in `[0, 1)` that differs from one process to another, for
+/// jitter: no cryptographic strength is wanted.
+fn jitter_fraction() -> f64 {
+    use std::hash::BuildHasher;
+    let bits = std::collections::hash_map::RandomState::new().hash_one(Instant::now());
+    (bits >> 11) as f64 / (1u64 << 53) as f64
 }
 
 impl HistoryError {
@@ -113,6 +195,11 @@ impl HistoryError {
     /// storage nor a usage mistake, and never overwritten.
     pub fn is_conflict(&self) -> bool {
         matches!(self, Self::Conflict { .. })
+    }
+    /// Every attempt at a canonical publish lost its compare-and-swap: the
+    /// publish failed, and its runs are nowhere else to be folded in later.
+    pub fn is_contended(&self) -> bool {
+        matches!(self, Self::Contended { .. })
     }
 }
 
@@ -706,17 +793,26 @@ impl Remote {
         }
     }
 
-    /// Publish validated data, comparing the expected old identity. One rejected
-    /// update refetches and merges; a second rejection is returned as a warning
-    /// by the CLI. Neither concurrent saves nor caching serialize this operation.
-    /// The outcome identifies whole incoming groups excluded by report overlap;
-    /// committing the candidate does not promise those source groups are durable.
+    /// Publish validated data, comparing the expected old identity. A rejected
+    /// update waits out [`PublishBackoff::default`]'s next delay, then
+    /// refetches and merges again; once every attempt is rejected the
+    /// publish fails with [`HistoryError::Contended`], naming the runs it
+    /// could not publish, and saves them nowhere else. Neither concurrent
+    /// saves nor caching serialize this operation. The outcome identifies
+    /// whole incoming groups excluded by report overlap; committing the
+    /// candidate does not promise those source groups are durable.
     pub fn publish(
         &self,
         artifact: &Path,
         cache: Option<&Path>,
     ) -> Result<PublishOutcome, HistoryError> {
-        self.publish_folding(artifact, cache, None, DEFAULT_PENDING_TTL)
+        self.publish_folding(
+            artifact,
+            cache,
+            None,
+            DEFAULT_PENDING_TTL,
+            &PublishBackoff::default(),
+        )
     }
 
     /// [`Self::publish`], also folding in the runs saved as pending history
@@ -730,18 +826,21 @@ impl Remote {
     /// deletes none. Any other pending ref is skipped with a warning; it is
     /// deleted in that same push, leased the same way, once its commit was
     /// committed `pending_ttl` or longer ago, and otherwise left in place.
+    /// `backoff` sets the waits between the [`PUBLISH_ATTEMPTS`]
+    /// compare-and-swap attempts.
     pub fn publish_folding(
         &self,
         artifact: &Path,
         cache: Option<&Path>,
         default_branch: Option<&str>,
         pending_ttl: Duration,
+        backoff: &PublishBackoff,
     ) -> Result<PublishOutcome, HistoryError> {
         snapshot::validate(artifact).map_err(error)?;
         let current = self.scratch.path().join("current.sqlite");
         let candidate = self.scratch.path().join("candidate.sqlite");
         let mut old = self.head()?;
-        let mut retried = false;
+        let mut attempt = 1;
         loop {
             let report = if let Some(oid) = &old {
                 self.read(oid, &current)?;
@@ -801,16 +900,62 @@ impl Remote {
                         lease_rejected: true,
                         ..
                     },
-                ) if !retried => {
-                    let head = self.head()?;
-                    if head == old && deleted.is_empty() {
+                ) => {
+                    if !self.moved(old.as_deref(), &deleted)? {
                         return Err(err);
                     }
-                    retried = true;
-                    old = head;
+                    let Some(delay) = backoff.delay(attempt, jitter_fraction()) else {
+                        // Naming the runs is best-effort: failing to read
+                        // them must not turn this failed publish into a
+                        // storage warning that exits 0.
+                        let unpublished = runs_left_unpublished(
+                            artifact,
+                            &candidate,
+                            old.is_some().then_some(current.as_path()),
+                        )
+                        .unwrap_or_else(|err| {
+                            eprintln!("greenshift: ⚠ could not name the unpublished runs: {err}");
+                            Box::default()
+                        });
+                        return Err(HistoryError::Contended {
+                            attempts: attempt,
+                            unpublished,
+                        });
+                    };
+                    self.pause(delay)?;
+                    attempt += 1;
+                    old = self.head()?;
                 }
                 Err(err) => return Err(err),
             }
+        }
+    }
+
+    /// Whether the history ref has moved off `old`, or a pending ref in
+    /// `leased` off the object it was leased at: a rejected push lost a race
+    /// only then, and otherwise met storage trouble.
+    fn moved(&self, old: Option<&str>, leased: &[&(String, String)]) -> Result<bool, HistoryError> {
+        if self.head()?.as_deref() != old {
+            return Ok(true);
+        }
+        for (reference, pending) in leased {
+            if self.ref_oid(reference)?.as_deref() != Some(pending.as_str()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Wait `delay`, unless cancelled first.
+    fn pause(&self, delay: Duration) -> Result<(), HistoryError> {
+        let until = Instant::now() + delay;
+        loop {
+            self.check_cancelled()?;
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(Duration::from_millis(20)));
         }
     }
 
@@ -1014,6 +1159,32 @@ impl Remote {
             Err(err) => Err(err),
         }
     }
+}
+
+/// The history ids of the runs in `artifact` that the merged snapshot at
+/// `candidate` would have added to the one at `current` (to nothing, when
+/// there is no `current`). A run the merge left out, excluded for a report
+/// group overlap or taken as a replay of reports history holds, is not
+/// among them: a re-run would not publish it either.
+fn runs_left_unpublished(
+    artifact: &Path,
+    candidate: &Path,
+    current: Option<&Path>,
+) -> Result<Box<[String]>, HistoryError> {
+    let mut runs = snapshot::history_ids(artifact).map_err(error)?;
+    let added: std::collections::HashSet<_> = snapshot::history_ids(candidate)
+        .map_err(error)?
+        .into_iter()
+        .collect();
+    runs.retain(|run| added.contains(run));
+    if let Some(current) = current {
+        let held: std::collections::HashSet<_> = snapshot::history_ids(current)
+            .map_err(error)?
+            .into_iter()
+            .collect();
+        runs.retain(|run| !held.contains(run));
+    }
+    Ok(runs.into())
 }
 
 /// The pending refs a default-branch publish deletes, each with the object
@@ -1285,6 +1456,96 @@ mod tests {
     #[test]
     fn test_snapshot_transaction_cancellation_keeps_history_cancellation_semantics() {
         assert!(HistoryError::from(snapshot::SnapshotError::Cancelled).is_cancelled());
+    }
+
+    #[test]
+    fn test_publish_backoff_waits_about_one_two_and_four_seconds_jittered() {
+        let backoff = PublishBackoff::default();
+        let seconds = |fraction| {
+            (1..=PUBLISH_ATTEMPTS)
+                .map(|attempt| backoff.delay(attempt, fraction))
+                .collect::<Vec<_>>()
+        };
+        let ms = Duration::from_millis;
+        assert_eq!(
+            seconds(0.0),
+            [Some(ms(500)), Some(ms(1000)), Some(ms(2000)), None]
+        );
+        assert_eq!(
+            seconds(0.5),
+            [Some(ms(1000)), Some(ms(2000)), Some(ms(4000)), None]
+        );
+        assert!(seconds(0.999_999)[2].unwrap() < ms(6000));
+        assert_eq!(backoff.delay(0, 0.5), None);
+        // A fixed wait is not jittered: 0.9 would stretch 100 ms to 140 ms.
+        let fixed = PublishBackoff::fixed(ms(100));
+        assert_eq!(fixed.delay(1, 0.9), Some(ms(100)));
+        assert_eq!(fixed.delay(PUBLISH_ATTEMPTS - 1, 0.0), Some(ms(100)));
+        assert_eq!(fixed.delay(PUBLISH_ATTEMPTS, 0.9), None);
+        for _ in 0..100 {
+            assert!((0.0..1.0).contains(&jitter_fraction()));
+        }
+    }
+
+    #[test]
+    fn test_pause_cancelled_during_the_wait_returns_cancelled_promptly() {
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let remote = Remote {
+            scratch: tempfile::tempdir().unwrap(),
+            url: String::new(),
+            token: None,
+            ca_config: Vec::new(),
+            timeout: TIMEOUT,
+            cancellation: Arc::clone(&cancellation),
+        };
+        let wait = Duration::from_secs(30);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancellation.store(true, Ordering::SeqCst);
+            });
+            assert!(remote.pause(wait).unwrap_err().is_cancelled());
+        });
+        assert!(started.elapsed() < wait / 3);
+        assert!(remote.pause(Duration::ZERO).unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn test_contended_error_names_the_runs_left_unpublished() {
+        let run = |n: u8| format!("{n:032x}");
+        let shown = |runs: Vec<String>| {
+            HistoryError::Contended {
+                attempts: 4,
+                unpublished: runs.into(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            shown(vec![run(1)]),
+            format!(
+                "history: another update moved refs/greenshift/history, or a pending ref this publish would delete, first on each of 4 attempts, so run {} was not published; re-run this job to publish it",
+                run(1)
+            )
+        );
+        assert!(shown(vec![run(1), run(2)]).contains(&format!(
+            "so runs {}, {} were not published",
+            run(1),
+            run(2)
+        )));
+        assert!(shown((1..=3).map(run).collect()).contains(&format!(
+            "so runs {}, {}, {} were not published",
+            run(1),
+            run(2),
+            run(3)
+        )));
+        assert!(shown((1..=5).map(run).collect()).contains(&format!(
+            "so runs {}, {}, {} and 2 more were not published",
+            run(1),
+            run(2),
+            run(3)
+        )));
+        assert!(shown(Vec::new()).contains("so this publish's update was not published"));
     }
 
     #[test]

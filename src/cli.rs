@@ -950,6 +950,7 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                                 .unwrap_or(crate::history::DEFAULT_PENDING_TTL_DAYS),
                         ) * 86_400,
                     ),
+                    &publish_backoff()?,
                 )?;
                 println!("{}", published.oid());
                 show_publish_report(published.report());
@@ -973,7 +974,7 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                 eprintln!("greenshift: usage error: {err:#}");
                 return Ok(ExitCode::from(2));
             }
-            Some(error) if error.is_conflict() => {
+            Some(error) if error.is_conflict() || error.is_contended() => {
                 show_error(&err);
                 return Ok(ExitCode::FAILURE);
             }
@@ -981,8 +982,33 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
         }
     }
     // Unavailable history storage must never turn a successful test job into
-    // a failed one; only a pending ref occupied by something else exits 1.
+    // a failed one. Only a pending ref occupied by something else exits 1,
+    // and a canonical publish that lost every compare-and-swap: its runs are
+    // saved nowhere else, so its job fails, for a re-run to publish them.
     Ok(ExitCode::SUCCESS)
+}
+
+/// The backoff between a canonical publish's attempts. Debug builds, which
+/// the tests run, take a fixed wait in milliseconds from
+/// `GREENSHIFT_TEST_PUBLISH_BACKOFF_MS`, so that a test of a lost
+/// compare-and-swap does not sleep; a value set there that is not a count
+/// of milliseconds is a usage error, never a silent fall back to the real
+/// backoff. Release builds ignore it.
+fn publish_backoff() -> Result<crate::history::PublishBackoff, crate::history::HistoryError> {
+    if cfg!(debug_assertions) {
+        if let Some(millis) = std::env::var_os("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS") {
+            let millis = millis
+                .to_str()
+                .and_then(|millis| millis.parse().ok())
+                .ok_or(crate::history::HistoryError::Usage(
+                    "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS is not a count of milliseconds",
+                ))?;
+            return Ok(crate::history::PublishBackoff::fixed(
+                std::time::Duration::from_millis(millis),
+            ));
+        }
+    }
+    Ok(crate::history::PublishBackoff::default())
 }
 
 fn show_publish_report(report: &crate::history::MergeReport) {

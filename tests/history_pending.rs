@@ -638,6 +638,8 @@ fn publish_with(
         .env("GITHUB_ACTIONS", "true")
         .env("GITHUB_EVENT_NAME", "push")
         .env("GITHUB_REF", "refs/heads/main")
+        // Retry a lost compare-and-swap at once, not after a real backoff.
+        .env("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS", "0")
         .args(["history", "publish", "--default-branch", "main", "--remote"])
         .arg(repo)
         .arg("--db")
@@ -880,6 +882,38 @@ fn publish_racing_failing_fetch(
     reference: &str,
     fail_fetch: &str,
 ) -> (String, usize) {
+    let (assert, pushes) = race(repo, db, dir, times, reference, fail_fetch);
+    let output = assert.success().get_output().clone();
+    (String::from_utf8(output.stdout).unwrap(), pushes)
+}
+
+/// The publish [`publish_racing_failing_fetch`] makes, however it ends,
+/// and how many pushes it made.
+#[cfg(unix)]
+fn race(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+    fail_fetch: &str,
+) -> (assert_cmd::assert::Assert, usize) {
+    race_with(repo, db, dir, times, reference, fail_fetch, |_| {})
+}
+
+/// [`race`], with `adjust` applied to the command before it runs. Each
+/// push also leaves a file `push.log.<n>` in `dir`, made as push `n`
+/// starts, so a test can tell how far apart the pushes were.
+#[cfg(unix)]
+fn race_with(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+    fail_fetch: &str,
+    adjust: impl FnOnce(&mut assert_cmd::Command),
+) -> (assert_cmd::assert::Assert, usize) {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("bin");
     std::fs::create_dir(&wrapper).unwrap();
@@ -896,7 +930,8 @@ fi
 for arg in "$@"; do
  if [ "$arg" = push ]; then
   echo push >> "$PUSH_LOG"
-  pushes=$(wc -l < "$PUSH_LOG")
+  pushes=$(($(wc -l < "$PUSH_LOG")))
+  : > "$PUSH_LOG.$pushes"
   if [ "$pushes" -le "$TIMES" ]; then
    moved=$(echo "competitor $pushes" | GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid "$REAL_GIT" --git-dir="$TARGET_REPO" commit-tree "$RACE_TREE") || exit 98
    "$REAL_GIT" --git-dir="$TARGET_REPO" update-ref "$RACE_REF" "$moved" || exit 98
@@ -916,7 +951,7 @@ exec "$REAL_GIT" "$@"
     assert!(real.status.success());
     let real_git = String::from_utf8(real.stdout).unwrap();
     let log = dir.join("push.log");
-    let output = publish_with(repo, db, |command| {
+    let assert = publish_with(repo, db, |command| {
         command
             .env(
                 "PATH",
@@ -932,12 +967,10 @@ exec "$REAL_GIT" "$@"
                 "RACE_TREE",
                 object_at(repo, &format!("{reference}^{{tree}}")),
             );
-    })
-    .success()
-    .get_output()
-    .clone();
+        adjust(command);
+    });
     let pushes = std::fs::read_to_string(&log).unwrap().lines().count();
-    (String::from_utf8(output.stdout).unwrap(), pushes)
+    (assert, pushes)
 }
 
 #[cfg(unix)]
@@ -961,14 +994,379 @@ fn a_lost_compare_and_swap_deletes_no_pending_ref() {
     assert_eq!(pending_before.len(), 2);
     let main = dir.path().join("main.sqlite");
     history_fixtures::record_on(&main, "main", "main");
-    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 2, "refs/greenshift/history");
-    assert_eq!((stdout.as_str(), pushes), ("", 2));
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert.code(1).stdout("");
+    assert_eq!(pushes, ATTEMPTS);
     let refs = greenshift_refs(&repo);
     assert_eq!(&refs[1..], pending_before.as_slice());
     // Canonical history is where the competitor left it.
     assert_eq!(
         runs_at(&repo, "refs/greenshift/history", dir.path()),
         history_ids(&baseline)
+    );
+}
+
+/// How many times a canonical publish tries its compare-and-swap.
+const ATTEMPTS: usize = greenshift::history::PUBLISH_ATTEMPTS;
+
+/// A canonical history ref with one baseline run in it, and a one-run
+/// store recorded on `main` to publish over it: the baseline's run ids,
+/// and the store's path.
+fn baseline_and_main(repo: &Path, dir: &Path) -> (Vec<String>, std::path::PathBuf) {
+    repository(repo);
+    let baseline = dir.join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let main = dir.join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    (history_ids(&baseline), main)
+}
+
+/// A publish that loses all but its last compare-and-swap publishes.
+#[cfg(unix)]
+#[test]
+fn a_publish_losing_all_but_its_last_attempt_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let (stdout, pushes) = publish_racing(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS - 1,
+        "refs/greenshift/history",
+    );
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([baseline, history_ids(&main)].concat())
+    );
+}
+
+/// A default-branch publish that loses every compare-and-swap fails,
+/// naming its run and saying to re-run the job, and saves it nowhere
+/// else: no pending ref, and canonical history as the competitor left it.
+#[cfg(unix)]
+#[test]
+fn a_publish_losing_every_attempt_fails_naming_its_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let [run] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS + 2,
+        "refs/greenshift/history",
+        "",
+    );
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains(format!("run {run}")))
+        .stderr(predicates::str::contains(format!(
+            "on each of {ATTEMPTS} attempts"
+        )))
+        .stderr(predicates::str::contains("re-run this job to publish it"))
+        .stderr(predicates::str::contains(&baseline[0]).not());
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+}
+
+/// A publish that loses a compare-and-swap waits out its backoff before
+/// it tries again: each push starts at least the backoff's delay after
+/// the one before it.
+#[cfg(unix)]
+#[test]
+fn a_lost_publish_waits_out_its_backoff_before_each_retry() {
+    const DELAY: std::time::Duration = std::time::Duration::from_millis(1000);
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (_, main) = baseline_and_main(&repo, dir.path());
+    let (assert, pushes) = race_with(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+        |command| {
+            command.env(
+                "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS",
+                DELAY.as_millis().to_string(),
+            );
+        },
+    );
+    assert.code(1);
+    assert_eq!(pushes, ATTEMPTS);
+    let started: Vec<_> = (1..=ATTEMPTS)
+        .map(|push| {
+            std::fs::metadata(dir.path().join(format!("push.log.{push}")))
+                .unwrap()
+                .modified()
+                .unwrap()
+        })
+        .collect();
+    for pair in started.windows(2) {
+        let gap = pair[1].duration_since(pair[0]).unwrap();
+        assert!(gap >= DELAY, "pushes only {gap:?} apart");
+    }
+}
+
+/// A test backoff that is not a count of milliseconds is a usage error,
+/// not a silent fall back to the real one: the publish exits 2 and
+/// pushes nothing.
+#[test]
+fn a_malformed_test_backoff_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    publish_with(&repo, &main, |command| {
+        command.env("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS", "1s");
+    })
+    .code(2)
+    .stdout("")
+    .stderr(predicates::str::contains("usage error"))
+    .stderr(predicates::str::contains(
+        "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS",
+    ));
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+}
+
+/// A test backoff that is not even UTF-8 is a usage error too, not taken
+/// for an unset one.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_test_backoff_is_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    publish_with(&repo, &main, |command| {
+        command.env(
+            "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS",
+            std::ffi::OsStr::from_bytes(b"1\xff"),
+        );
+    })
+    .code(2)
+    .stdout("")
+    .stderr(predicates::str::contains(
+        "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS",
+    ));
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+}
+
+/// A publish whose every attempt loses because a pending ref it folds in
+/// moved, while the history ref stayed put, lost a race each time: it
+/// retries every attempt, then fails red, with the history ref where it
+/// was. (The error's text is the same for a moved history ref.)
+#[cfg(unix)]
+#[test]
+fn a_publish_losing_every_attempt_to_a_moved_pending_ref_fails_red() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let branch = format!(
+        "refs/greenshift/pending/{}",
+        save_pending(&repo, dir.path(), "branch", "feature")
+    );
+    let history = object_at(&repo, "refs/greenshift/history");
+    let (assert, pushes) = race(&repo, &main, dir.path(), ATTEMPTS, &branch, "");
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains("re-run this job to publish it"));
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(object_at(&repo, "refs/greenshift/history"), history);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+}
+
+/// Re-running a publish that lost every attempt publishes its run, once;
+/// re-running it again adds nothing.
+#[cfg(unix)]
+#[test]
+fn re_running_a_lost_publish_publishes_its_run_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let (assert, _) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert.code(1);
+    let published = sorted([baseline, history_ids(&main)].concat());
+    for _ in 0..2 {
+        let stdout = publish(&repo, &main).success().get_output().stdout.clone();
+        assert_eq!(
+            String::from_utf8(stdout).unwrap().trim(),
+            object_at(&repo, "refs/greenshift/history")
+        );
+        assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+        assert_eq!(
+            runs_at(&repo, "refs/greenshift/history", dir.path()),
+            published
+        );
+    }
+}
+
+/// A publish of a run history already holds that loses every attempt
+/// names no run: history held it when last read, so a re-run has nothing
+/// to add for it.
+#[cfg(unix)]
+#[test]
+fn a_lost_publish_names_no_run_history_already_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    publish(&repo, &main).success();
+    let [run] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    let published = sorted([baseline, vec![run.clone()]].concat());
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains(&run).not())
+        .stderr(predicates::str::contains(
+            "this publish's update was not published",
+        ));
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        published
+    );
+}
+
+/// A run whose reports history already holds under another run is taken
+/// as a replay of them and never added, so a publish that loses every
+/// attempt does not name it: a re-run would not publish it either.
+#[cfg(unix)]
+#[test]
+fn a_lost_publish_does_not_name_a_run_the_merge_would_not_have_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let report = dir.path().join("a.xml");
+    std::fs::write(
+        &report,
+        r#"<testsuite name="gears"><testcase name="a" time="0.025"/></testsuite>"#,
+    )
+    .unwrap();
+    let ingest = |db: &Path, source: &str| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", source, "--branch", "main",
+            ])
+            .arg(&report)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, "baseline");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let main = dir.path().join("main.sqlite");
+    ingest(&main, "main");
+    let [replay] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains(&replay).not())
+        .stderr(predicates::str::contains(
+            "this publish's update was not published",
+        ));
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&baseline)
+    );
+}
+
+/// A stale lock on a pending ref the publish folds in fails the whole
+/// atomic push, every ref reported `(atomic transaction failed)`, while
+/// nothing has moved: that is storage trouble, not a lost race, so the
+/// publish warns and exits 0 without retrying, and leaves everything in
+/// place.
+#[cfg(unix)]
+#[test]
+fn a_stale_pending_ref_lock_with_nothing_moved_warns_without_retrying() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let branch_run = save_pending(&repo, dir.path(), "branch", "feature");
+    let before = greenshift_refs(&repo);
+    std::fs::write(
+        repo.join(format!("refs/greenshift/pending/{branch_run}.lock")),
+        "",
+    )
+    .unwrap();
+    let (assert, pushes) = race(&repo, &main, dir.path(), 0, "refs/greenshift/history", "");
+    assert
+        .success()
+        .stdout("")
+        .stderr(predicates::str::contains("git operation failed"));
+    assert_eq!(pushes, 1);
+    assert_eq!(greenshift_refs(&repo), before);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+    assert_eq!(
+        runs_at(
+            &repo,
+            &format!("refs/greenshift/pending/{branch_run}"),
+            dir.path()
+        ),
+        vec![branch_run]
     );
 }
 
