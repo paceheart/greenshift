@@ -1101,6 +1101,98 @@ fn re_running_a_lost_publish_publishes_its_run_once() {
     }
 }
 
+/// A publish of a run history already holds that loses every attempt
+/// names no run: history held it when last read, so a re-run has nothing
+/// to add for it.
+#[cfg(unix)]
+#[test]
+fn a_lost_publish_names_no_run_history_already_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    publish(&repo, &main).success();
+    let [run] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    let published = sorted([baseline, vec![run.clone()]].concat());
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains(&run).not())
+        .stderr(predicates::str::contains(
+            "this publish's update was not published",
+        ));
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        published
+    );
+}
+
+/// A run whose reports history already holds under another run is taken
+/// as a replay of them and never added, so a publish that loses every
+/// attempt does not name it: a re-run would not publish it either.
+#[cfg(unix)]
+#[test]
+fn a_lost_publish_does_not_name_a_run_the_merge_would_not_have_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let report = dir.path().join("a.xml");
+    std::fs::write(
+        &report,
+        r#"<testsuite name="gears"><testcase name="a" time="0.025"/></testsuite>"#,
+    )
+    .unwrap();
+    let ingest = |db: &Path, source: &str| {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .args(["ingest", "--db"])
+            .arg(db)
+            .args([
+                "--commit", "abcdef1", "--source", source, "--branch", "main",
+            ])
+            .arg(&report)
+            .assert()
+            .success();
+    };
+    let baseline = dir.path().join("baseline.sqlite");
+    ingest(&baseline, "baseline");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let main = dir.path().join("main.sqlite");
+    ingest(&main, "main");
+    let [replay] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains(&replay).not())
+        .stderr(predicates::str::contains(
+            "this publish's update was not published",
+        ));
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&baseline)
+    );
+}
+
 /// A stale lock on a pending ref the publish folds in fails the whole
 /// atomic push, every ref reported `(atomic transaction failed)`, while
 /// nothing has moved: that is storage trouble, not a lost race, so the

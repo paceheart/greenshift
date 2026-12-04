@@ -304,8 +304,9 @@ deletes still hold what was read (a stale lock on one, say) is not a lost
 race: it is storage trouble, a warning with exit status 0, and not retried.
 When all four
 attempts lose, the publish fails with exit status 1 and prints no identity; its
-error names the runs history did not hold (the first three, and how many more)
-and says to re-run the job. It writes no pending ref: a pending entry claiming
+error names the runs it would have added (the first three, and how many more;
+not one the merge left out, which a re-run would leave out again) and says to
+re-run the job. It writes no pending ref: a pending entry claiming
 the default branch is never folded in (see the trust boundary below), so the
 failed job itself is the record. Re-running that job publishes the same
 artifact; durable run identities make the merge idempotent, so a run publishes

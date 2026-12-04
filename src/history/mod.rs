@@ -107,7 +107,8 @@ pub enum HistoryError {
     )]
     Contended {
         attempts: usize,
-        /// The artifact's runs history did not hold when last read.
+        /// The artifact's runs the last attempt would have added to
+        /// history as it was last read.
         unpublished: Box<[String]>,
     },
 }
@@ -910,14 +911,15 @@ impl Remote {
                         // Naming the runs is best-effort: failing to read
                         // them must not turn this failed publish into a
                         // storage warning that exits 0.
-                        let unpublished =
-                            unpublished(artifact, old.is_some().then_some(current.as_path()))
-                                .unwrap_or_else(|err| {
-                                    eprintln!(
-                                        "greenshift: ⚠ could not name the unpublished runs: {err}"
-                                    );
-                                    Box::default()
-                                });
+                        let unpublished = runs_left_unpublished(
+                            artifact,
+                            &candidate,
+                            old.is_some().then_some(current.as_path()),
+                        )
+                        .unwrap_or_else(|err| {
+                            eprintln!("greenshift: ⚠ could not name the unpublished runs: {err}");
+                            Box::default()
+                        });
                         return Err(HistoryError::Contended {
                             attempts: attempt,
                             unpublished,
@@ -1162,10 +1164,22 @@ impl Remote {
     }
 }
 
-/// The history ids of the runs in `artifact` that the snapshot at `current`
-/// does not hold: all of them when there is no `current`.
-fn unpublished(artifact: &Path, current: Option<&Path>) -> Result<Box<[String]>, HistoryError> {
+/// The history ids of the runs in `artifact` that the merged snapshot at
+/// `candidate` would have added to the one at `current` (to nothing, when
+/// there is no `current`). A run the merge left out, excluded for a report
+/// group overlap or taken as a replay of reports history holds, is not
+/// among them: a re-run would not publish it either.
+fn runs_left_unpublished(
+    artifact: &Path,
+    candidate: &Path,
+    current: Option<&Path>,
+) -> Result<Box<[String]>, HistoryError> {
     let mut runs = snapshot::history_ids(artifact).map_err(error)?;
+    let added: std::collections::HashSet<_> = snapshot::history_ids(candidate)
+        .map_err(error)?
+        .into_iter()
+        .collect();
+    runs.retain(|run| added.contains(run));
     if let Some(current) = current {
         let held: std::collections::HashSet<_> = snapshot::history_ids(current)
             .map_err(error)?
