@@ -153,7 +153,8 @@ greenshift import rtptorrent <PROJECT_DIR> [--db PATH] [--commits FILE]
 [RTPTorrent](https://zenodo.org/records/3712290) (Mattis et al., MSR
 2020), a dataset of Travis CI test results of Java projects, as history,
 so that `select` reads it as it reads any other. `PROJECT_DIR` is one of
-the dataset's `<user>@<project>` directories:
+the dataset's `<user>@<project>` directories, by any path to it (`.`
+included): the project is named after the directory the path leads to.
 
 ```
 greenshift import rtptorrent MSR2/brettwooldridge@HikariCP \

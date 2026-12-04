@@ -365,3 +365,19 @@ fn test_importing_again_under_another_source_warns_and_keeps_the_first() {
         .unwrap();
     assert_eq!(sources, ["rtptorrent"]);
 }
+
+#[test]
+fn test_the_project_dir_may_be_given_as_dot() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    greenshift()
+        .current_dir(project_dir())
+        .args(["import", "rtptorrent", "."])
+        .arg("--db")
+        .arg(&db)
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(
+            "greenshift: imported 8 runs (4 failing, 2 with no commit)",
+        ));
+}

@@ -62,6 +62,8 @@ const KEY_PREFIX: &str = "greenshift rtptorrent job v1\n";
 pub enum RtptorrentError {
     #[error("{path} does not end in a directory name")]
     NoProjectName { path: Tainted },
+    #[error("{path}: directory name is not UTF-8")]
+    ProjectNameNotUtf8 { path: Tainted },
     #[error("could not read {path}")]
     Io {
         path: Tainted,
@@ -163,12 +165,21 @@ pub fn default_commits(dir: &Path) -> PathBuf {
     dir.join("..").join(COMMITS_FILE)
 }
 
-/// Read the project at `dir`, with the jobs' commits from `commits`.
+/// Read the project at `dir`, with the jobs' commits from `commits`. The
+/// project's name is the last component of `dir` made canonical, so `.`
+/// or `<dir>/sub/..` name the directory they lead to.
 pub fn read_project(dir: &Path, commits: &Path) -> Result<Project, RtptorrentError> {
-    let name = dir
+    let canonical = dir.canonicalize().map_err(|source| RtptorrentError::Io {
+        path: Tainted::from(dir),
+        source,
+    })?;
+    let name = canonical
         .file_name()
-        .and_then(|name| name.to_str())
         .ok_or_else(|| RtptorrentError::NoProjectName {
+            path: Tainted::from(dir),
+        })?
+        .to_str()
+        .ok_or_else(|| RtptorrentError::ProjectNameNotUtf8 {
             path: Tainted::from(dir),
         })?
         .to_owned();
@@ -430,6 +441,50 @@ mod tests {
                 "{KEY_PREFIX}someone@gadget\n5\n5,org.example.B,0,1,1,0,0,0\n5,org.example.A,1,1,1,0,0,0\n"
             )
             .into_bytes()
+        );
+    }
+
+    #[test]
+    fn test_the_project_name_is_the_directory_s_whatever_the_path_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("someone@gadget");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(
+            dir.join("someone@gadget.csv"),
+            format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n"),
+        )
+        .unwrap();
+        std::fs::write(root.path().join(COMMITS_FILE), "tr_job_id,git_commit_id\n").unwrap();
+        let mut slashed = dir.clone().into_os_string();
+        slashed.push("/");
+        for spelling in [
+            dir.join("."),
+            dir.join("sub").join(".."),
+            PathBuf::from(slashed),
+        ] {
+            let project = read_project(&spelling, &default_commits(&spelling))
+                .unwrap_or_else(|e| panic!("{spelling:?}: {e}"));
+            assert_eq!(project.name(), "someone@gadget");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_directory_name_that_is_not_utf8_is_named_as_such() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"someone@gad\xffget"));
+        std::fs::create_dir(&dir).unwrap();
+        let err = read_project(&dir, &default_commits(&dir)).unwrap_err();
+        assert!(
+            matches!(err, RtptorrentError::ProjectNameNotUtf8 { .. }),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().ends_with(": directory name is not UTF-8"),
+            "{err}"
         );
     }
 
