@@ -57,6 +57,8 @@ exec "$REAL_GIT" "$@"
         .env_remove("GITHUB_EVENT_NAME")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("GREENSHIFT_HISTORY_TOKEN")
+        // Retry the lost compare-and-swap at once, not after a real backoff.
+        .env("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS", "0")
         .args(["history", "publish", "--remote"])
         .arg(target_repo)
         .arg("--db")

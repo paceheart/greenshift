@@ -638,6 +638,8 @@ fn publish_with(
         .env("GITHUB_ACTIONS", "true")
         .env("GITHUB_EVENT_NAME", "push")
         .env("GITHUB_REF", "refs/heads/main")
+        // Retry a lost compare-and-swap at once, not after a real backoff.
+        .env("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS", "0")
         .args(["history", "publish", "--default-branch", "main", "--remote"])
         .arg(repo)
         .arg("--db")
@@ -880,6 +882,22 @@ fn publish_racing_failing_fetch(
     reference: &str,
     fail_fetch: &str,
 ) -> (String, usize) {
+    let (assert, pushes) = race(repo, db, dir, times, reference, fail_fetch);
+    let output = assert.success().get_output().clone();
+    (String::from_utf8(output.stdout).unwrap(), pushes)
+}
+
+/// The publish [`publish_racing_failing_fetch`] makes, however it ends,
+/// and how many pushes it made.
+#[cfg(unix)]
+fn race(
+    repo: &Path,
+    db: &Path,
+    dir: &Path,
+    times: usize,
+    reference: &str,
+    fail_fetch: &str,
+) -> (assert_cmd::assert::Assert, usize) {
     use std::os::unix::fs::PermissionsExt;
     let wrapper = dir.join("bin");
     std::fs::create_dir(&wrapper).unwrap();
@@ -916,7 +934,7 @@ exec "$REAL_GIT" "$@"
     assert!(real.status.success());
     let real_git = String::from_utf8(real.stdout).unwrap();
     let log = dir.join("push.log");
-    let output = publish_with(repo, db, |command| {
+    let assert = publish_with(repo, db, |command| {
         command
             .env(
                 "PATH",
@@ -932,12 +950,9 @@ exec "$REAL_GIT" "$@"
                 "RACE_TREE",
                 object_at(repo, &format!("{reference}^{{tree}}")),
             );
-    })
-    .success()
-    .get_output()
-    .clone();
+    });
     let pushes = std::fs::read_to_string(&log).unwrap().lines().count();
-    (String::from_utf8(output.stdout).unwrap(), pushes)
+    (assert, pushes)
 }
 
 #[cfg(unix)]
@@ -961,8 +976,16 @@ fn a_lost_compare_and_swap_deletes_no_pending_ref() {
     assert_eq!(pending_before.len(), 2);
     let main = dir.path().join("main.sqlite");
     history_fixtures::record_on(&main, "main", "main");
-    let (stdout, pushes) = publish_racing(&repo, &main, dir.path(), 2, "refs/greenshift/history");
-    assert_eq!((stdout.as_str(), pushes), ("", 2));
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert.code(1).stdout("");
+    assert_eq!(pushes, ATTEMPTS);
     let refs = greenshift_refs(&repo);
     assert_eq!(&refs[1..], pending_before.as_slice());
     // Canonical history is where the competitor left it.
@@ -970,6 +993,112 @@ fn a_lost_compare_and_swap_deletes_no_pending_ref() {
         runs_at(&repo, "refs/greenshift/history", dir.path()),
         history_ids(&baseline)
     );
+}
+
+/// How many times a canonical publish tries its compare-and-swap.
+const ATTEMPTS: usize = greenshift::history::PUBLISH_ATTEMPTS;
+
+/// A canonical history ref with one baseline run in it, and a one-run
+/// store recorded on `main` to publish over it: the baseline's run ids,
+/// and the store's path.
+fn baseline_and_main(repo: &Path, dir: &Path) -> (Vec<String>, std::path::PathBuf) {
+    repository(repo);
+    let baseline = dir.join("baseline.sqlite");
+    history_fixtures::record_on(&baseline, "baseline", "main");
+    Remote::new(repo.to_str().unwrap())
+        .unwrap()
+        .publish(&baseline, None)
+        .unwrap();
+    let main = dir.join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    (history_ids(&baseline), main)
+}
+
+/// A publish that loses all but its last compare-and-swap publishes.
+#[cfg(unix)]
+#[test]
+fn a_publish_losing_all_but_its_last_attempt_publishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let (stdout, pushes) = publish_racing(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS - 1,
+        "refs/greenshift/history",
+    );
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(stdout.trim(), object_at(&repo, "refs/greenshift/history"));
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([baseline, history_ids(&main)].concat())
+    );
+}
+
+/// A default-branch publish that loses every compare-and-swap fails,
+/// naming its run and saying to re-run the job, and saves it nowhere
+/// else: no pending ref, and canonical history as the competitor left it.
+#[cfg(unix)]
+#[test]
+fn a_publish_losing_every_attempt_fails_naming_its_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let [run] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    let (assert, pushes) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS + 2,
+        "refs/greenshift/history",
+        "",
+    );
+    assert
+        .code(1)
+        .stdout("")
+        .stderr(predicates::str::contains(format!("run {run}")))
+        .stderr(predicates::str::contains("re-run this job to publish it"))
+        .stderr(predicates::str::contains(&baseline[0]).not());
+    assert_eq!(pushes, ATTEMPTS);
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+}
+
+/// Re-running a publish that lost every attempt publishes its run, once;
+/// re-running it again adds nothing.
+#[cfg(unix)]
+#[test]
+fn re_running_a_lost_publish_publishes_its_run_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    let (assert, _) = race(
+        &repo,
+        &main,
+        dir.path(),
+        ATTEMPTS,
+        "refs/greenshift/history",
+        "",
+    );
+    assert.code(1);
+    let published = sorted([baseline, history_ids(&main)].concat());
+    for _ in 0..2 {
+        let stdout = publish(&repo, &main).success().get_output().stdout.clone();
+        assert_eq!(
+            String::from_utf8(stdout).unwrap().trim(),
+            object_at(&repo, "refs/greenshift/history")
+        );
+        assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+        assert_eq!(
+            runs_at(&repo, "refs/greenshift/history", dir.path()),
+            published
+        );
+    }
 }
 
 #[cfg(unix)]
