@@ -33,6 +33,9 @@ pub const DEFAULT_PENDING_TTL: Duration =
 /// How many times a canonical publish tries its compare-and-swap before it
 /// fails, leaving its runs for a re-run of the job to publish (issue #30).
 pub const PUBLISH_ATTEMPTS: usize = 4;
+/// The waits in seconds before each attempt but the first, as
+/// [`PublishBackoff::default`] takes them before jitter.
+const PUBLISH_DELAY_SECS: [u64; PUBLISH_ATTEMPTS - 1] = [1, 2, 4];
 const BLOB: &str = "history.sqlite.gz";
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -139,7 +142,7 @@ impl Default for PublishBackoff {
     /// attempts in all, as [`PUBLISH_ATTEMPTS`] says.
     fn default() -> Self {
         Self {
-            delays: [1, 2, 4].map(Duration::from_secs).into(),
+            delays: PUBLISH_DELAY_SECS.map(Duration::from_secs).into(),
             jitter: true,
         }
     }
@@ -904,12 +907,20 @@ impl Remote {
                         return Err(err);
                     }
                     let Some(delay) = backoff.delay(attempt, jitter_fraction()) else {
+                        // Naming the runs is best-effort: failing to read
+                        // them must not turn this failed publish into a
+                        // storage warning that exits 0.
+                        let unpublished =
+                            unpublished(artifact, old.is_some().then_some(current.as_path()))
+                                .unwrap_or_else(|err| {
+                                    eprintln!(
+                                        "greenshift: ⚠ could not name the unpublished runs: {err}"
+                                    );
+                                    Box::default()
+                                });
                         return Err(HistoryError::Contended {
                             attempts: attempt,
-                            unpublished: unpublished(
-                                artifact,
-                                old.is_some().then_some(current.as_path()),
-                            )?,
+                            unpublished,
                         });
                     };
                     self.pause(delay)?;
@@ -1466,6 +1477,30 @@ mod tests {
     }
 
     #[test]
+    fn test_pause_cancelled_during_the_wait_returns_cancelled_promptly() {
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let remote = Remote {
+            scratch: tempfile::tempdir().unwrap(),
+            url: String::new(),
+            token: None,
+            ca_config: Vec::new(),
+            timeout: TIMEOUT,
+            cancellation: Arc::clone(&cancellation),
+        };
+        let wait = Duration::from_secs(30);
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                cancellation.store(true, Ordering::SeqCst);
+            });
+            assert!(remote.pause(wait).unwrap_err().is_cancelled());
+        });
+        assert!(started.elapsed() < wait / 3);
+        assert!(remote.pause(Duration::ZERO).unwrap_err().is_cancelled());
+    }
+
+    #[test]
     fn test_contended_error_names_the_runs_left_unpublished() {
         let run = |n: u8| format!("{n:032x}");
         let shown = |runs: Vec<String>| {
@@ -1486,6 +1521,12 @@ mod tests {
             "so runs {}, {} were not published",
             run(1),
             run(2)
+        )));
+        assert!(shown((1..=3).map(run).collect()).contains(&format!(
+            "so runs {}, {}, {} were not published",
+            run(1),
+            run(2),
+            run(3)
         )));
         assert!(shown((1..=5).map(run).collect()).contains(&format!(
             "so runs {}, {}, {} and 2 more were not published",
