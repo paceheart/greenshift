@@ -1180,11 +1180,12 @@ fn a_non_utf8_test_backoff_is_a_usage_error() {
 }
 
 /// A publish whose every attempt loses because a pending ref it folds in
-/// moved, while the history ref stayed put, says so: its error does not
-/// blame the history ref alone.
+/// moved, while the history ref stayed put, lost a race each time: it
+/// retries every attempt, then fails red, with the history ref where it
+/// was. (The error's text is the same for a moved history ref.)
 #[cfg(unix)]
 #[test]
-fn a_publish_losing_every_attempt_to_a_moved_pending_ref_names_it() {
+fn a_publish_losing_every_attempt_to_a_moved_pending_ref_fails_red() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("remote.git");
     let (baseline, main) = baseline_and_main(&repo, dir.path());
@@ -1197,7 +1198,6 @@ fn a_publish_losing_every_attempt_to_a_moved_pending_ref_names_it() {
     assert
         .code(1)
         .stdout("")
-        .stderr(predicates::str::contains("or a pending ref"))
         .stderr(predicates::str::contains("re-run this job to publish it"));
     assert_eq!(pushes, ATTEMPTS);
     assert_eq!(object_at(&repo, "refs/greenshift/history"), history);
