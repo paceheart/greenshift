@@ -950,7 +950,7 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                                 .unwrap_or(crate::history::DEFAULT_PENDING_TTL_DAYS),
                         ) * 86_400,
                     ),
-                    &publish_backoff(),
+                    &publish_backoff()?,
                 )?;
                 println!("{}", published.oid());
                 show_publish_report(published.report());
@@ -991,17 +991,23 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
 /// The backoff between a canonical publish's attempts. Debug builds, which
 /// the tests run, take a fixed wait in milliseconds from
 /// `GREENSHIFT_TEST_PUBLISH_BACKOFF_MS`, so that a test of a lost
-/// compare-and-swap does not sleep; release builds ignore it.
-fn publish_backoff() -> crate::history::PublishBackoff {
+/// compare-and-swap does not sleep; a value set there that is not a count
+/// of milliseconds is a usage error, never a silent fall back to the real
+/// backoff. Release builds ignore it.
+fn publish_backoff() -> Result<crate::history::PublishBackoff, crate::history::HistoryError> {
     if cfg!(debug_assertions) {
-        if let Some(millis) = std::env::var("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS")
-            .ok()
-            .and_then(|millis| millis.parse().ok())
-        {
-            return crate::history::PublishBackoff::fixed(std::time::Duration::from_millis(millis));
+        if let Ok(millis) = std::env::var("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS") {
+            let millis = millis.parse().map_err(|_| {
+                crate::history::HistoryError::Usage(
+                    "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS is not a count of milliseconds",
+                )
+            })?;
+            return Ok(crate::history::PublishBackoff::fixed(
+                std::time::Duration::from_millis(millis),
+            ));
         }
     }
-    crate::history::PublishBackoff::default()
+    Ok(crate::history::PublishBackoff::default())
 }
 
 fn show_publish_report(report: &crate::history::MergeReport) {

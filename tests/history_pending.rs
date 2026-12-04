@@ -1127,6 +1127,29 @@ fn a_lost_publish_waits_out_its_backoff_before_each_retry() {
     }
 }
 
+/// A test backoff that is not a count of milliseconds is a usage error,
+/// not a silent fall back to the real one: the publish exits 2 and
+/// pushes nothing.
+#[test]
+fn a_malformed_test_backoff_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    let (baseline, main) = baseline_and_main(&repo, dir.path());
+    publish_with(&repo, &main, |command| {
+        command.env("GREENSHIFT_TEST_PUBLISH_BACKOFF_MS", "1s");
+    })
+    .code(2)
+    .stdout("")
+    .stderr(predicates::str::contains("usage error"))
+    .stderr(predicates::str::contains(
+        "GREENSHIFT_TEST_PUBLISH_BACKOFF_MS",
+    ));
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        baseline
+    );
+}
+
 /// A publish whose every attempt loses because a pending ref it folds in
 /// moved, while the history ref stayed put, says so: its error does not
 /// blame the history ref alone.
