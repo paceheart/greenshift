@@ -337,6 +337,13 @@ fn read_commits(
             listed.push(sha);
         }
     }
+    if number == 0 {
+        return Err(RtptorrentError::Header {
+            path: shown(),
+            found: Tainted::raw(""),
+            expected: COMMITS_HEADER,
+        });
+    }
     Ok(built)
 }
 
@@ -478,6 +485,13 @@ mod tests {
         assert!(matches!(
             project(&table, "job,sha\n"),
             Err(RtptorrentError::Header { .. })
+        ));
+        assert!(matches!(
+            project(&table, ""),
+            Err(RtptorrentError::Header {
+                expected: COMMITS_HEADER,
+                ..
+            })
         ));
     }
 }
