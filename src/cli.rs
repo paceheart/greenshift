@@ -1214,11 +1214,11 @@ fn warn_if_metadata_retained(metadata_retained: bool) {
 
 /// Import one RTPTorrent project, one run per job in ascending job id,
 /// each keyed by its commit and rows (see [`crate::rtptorrent`]), so a
-/// job already recorded with both is skipped, keeping its first source (with
-/// `ingest`'s warning when `--source` differs). The whole project is read first, so
-/// a malformed table leaves the store untouched; each job is then
-/// recorded in a transaction of its own, so an interrupted import is
-/// finished by importing again.
+/// job already recorded with both is skipped, keeping its first source
+/// (with `ingest`'s warning when `--source` differs). The whole project
+/// is read first, so a malformed table leaves the store untouched; each
+/// job is then recorded in a transaction of its own, so an interrupted
+/// import is finished by importing again.
 pub fn import_rtptorrent(args: &RtptorrentArgs) -> anyhow::Result<()> {
     use crate::rtptorrent;
     let commits = args
