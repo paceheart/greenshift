@@ -154,8 +154,9 @@ pub struct RtptorrentArgs {
           default_value = store::DEFAULT_PATH)]
     pub db: PathBuf,
 
-    /// The dataset's commits table. Default:
-    /// PROJECT_DIR/../tr_all_built_commits.csv.
+    /// The dataset's commits table. Default: tr_all_built_commits.csv in
+    /// the directory above PROJECT_DIR as written (`.` for a bare name),
+    /// even when PROJECT_DIR is a symlink.
     #[arg(long, value_name = "FILE")]
     pub commits: Option<PathBuf>,
 

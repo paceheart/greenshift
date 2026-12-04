@@ -160,9 +160,13 @@ impl Project {
 }
 
 /// The commits table for the project at `dir` when none is given: the
-/// dataset's root, the directory above it.
+/// dataset's root, the directory above `dir` as spelled (`.` for a bare
+/// name), never `<dir>/..`, which leads above a symlink's target.
 pub fn default_commits(dir: &Path) -> PathBuf {
-    dir.join("..").join(COMMITS_FILE)
+    match dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(COMMITS_FILE),
+        _ => Path::new(".").join(COMMITS_FILE),
+    }
 }
 
 /// Read the project at `dir`, with the jobs' commits from `commits`. The
@@ -534,6 +538,65 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{spelling:?}: {e}"));
             assert_eq!(project.name(), "someone@gadget");
             assert_eq!(project.table(), spelling.join("someone@gadget.csv"));
+        }
+    }
+
+    #[test]
+    fn test_the_default_commits_table_is_in_the_parent_as_spelled() {
+        let at = |dir: &str| default_commits(Path::new(dir));
+        assert_eq!(at("someone@gadget"), Path::new(".").join(COMMITS_FILE));
+        assert_eq!(at("ds/someone@gadget"), Path::new("ds").join(COMMITS_FILE));
+        assert_eq!(at("ds/someone@gadget/"), Path::new("ds").join(COMMITS_FILE));
+        assert_eq!(
+            at("ds/someone@gadget/."),
+            Path::new("ds").join(COMMITS_FILE)
+        );
+        assert_eq!(at("/someone@gadget"), Path::new("/").join(COMMITS_FILE));
+    }
+
+    /// The kernel resolves `<link>/..` to the link's target's parent; the
+    /// default commits table is the spelled parent's, whether or not the
+    /// target's parent holds one too.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_symlinked_project_takes_its_commits_from_the_spelled_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("store").join("x");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(
+            target.join("someone@gadget.csv"),
+            format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n"),
+        )
+        .unwrap();
+        let data = root.path().join("ds");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(
+            data.join(COMMITS_FILE),
+            "tr_job_id,git_commit_id\n1,2222222\n",
+        )
+        .unwrap();
+        let link = data.join("someone@gadget");
+        std::os::unix::fs::symlink(Path::new("..").join("store").join("x"), &link).unwrap();
+        let mut slashed = link.clone().into_os_string();
+        slashed.push("/");
+        let spellings = [link.clone(), link.join("."), PathBuf::from(slashed)];
+        for target_parent_has_one in [false, true] {
+            if target_parent_has_one {
+                std::fs::write(
+                    root.path().join("store").join(COMMITS_FILE),
+                    "tr_job_id,git_commit_id\n1,1111111\n",
+                )
+                .unwrap();
+            }
+            for spelling in &spellings {
+                let project = read_project(spelling, &default_commits(spelling))
+                    .unwrap_or_else(|e| panic!("{spelling:?}, {target_parent_has_one}: {e}"));
+                assert_eq!(
+                    project.jobs()[0].commit().map(CommitId::as_str),
+                    Some("2222222"),
+                    "{spelling:?}, {target_parent_has_one}"
+                );
+            }
         }
     }
 

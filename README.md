@@ -179,12 +179,13 @@ greenshift import rtptorrent MSR2/brettwooldridge@HikariCP \
   else passed. A class with several rows in one job is one result: the
   most severe outcome, the durations summed, as for a test repeated in
   JUnit.
-- **Commit.** From the dataset's commits table, by default
-  `tr_all_built_commits.csv` in the directory above `PROJECT_DIR`
-  (`--commits` names another), when it lists exactly one commit for the
-  job. A job that built several commits, or none listed, has no commit:
-  which one it tested is not known. The dataset gives no branch or start
-  time, so runs have neither.
+- **Commit.** From the dataset's commits table, when it lists exactly
+  one commit for the job. `--commits` names the table; by default it is
+  `tr_all_built_commits.csv` in the directory above `PROJECT_DIR` as
+  written (`ds` for `ds/<user>@<project>`, `.` for a bare name), even
+  when `PROJECT_DIR` is a symlink. A job that built several commits, or
+  none listed, has no commit: which one it tested is not known. The
+  dataset gives no branch or start time, so runs have neither.
 - **Again.** Each job is keyed as `ingest` keys a report, by its commit
   and its rows' bytes. Importing a project again skips a job already
   recorded with the same commit and the same rows, but records again a
