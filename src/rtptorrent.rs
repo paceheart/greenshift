@@ -312,11 +312,11 @@ fn read_commits(
             break;
         }
         number += 1;
-        let text =
-            std::str::from_utf8(&line).map_err(|_| RtptorrentError::NotUtf8 { path: shown() })?;
-        let text = text.strip_suffix('\n').unwrap_or(text);
-        let text = text.strip_suffix('\r').unwrap_or(text);
+        let bytes = line.strip_suffix(b"\n").unwrap_or(&line);
+        let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
         if number == 1 {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|_| RtptorrentError::NotUtf8 { path: shown() })?;
             if text != COMMITS_HEADER {
                 return Err(RtptorrentError::Header {
                     path: shown(),
@@ -326,22 +326,28 @@ fn read_commits(
             }
             continue;
         }
-        if text.is_empty() {
+        if bytes.is_empty() {
             continue;
         }
         let bad = |why| RtptorrentError::Row {
             path: shown(),
             line: number,
             why,
-            text: Tainted::raw(text),
+            text: Tainted::raw(String::from_utf8_lossy(bytes)),
         };
-        let Some((job, sha)) = text.split_once(',') else {
+        // Only the job id is read before the job is known to be ours.
+        let Some(comma) = bytes.iter().position(|&b| b == b',') else {
             return Err(bad("expected 2 fields"));
         };
-        let job: u64 = job.parse().map_err(|_| bad("expected a whole number"))?;
+        let (job, sha) = (&bytes[..comma], &bytes[comma + 1..]);
+        let job: u64 = std::str::from_utf8(job)
+            .ok()
+            .and_then(|job| job.parse().ok())
+            .ok_or_else(|| bad("expected a whole number"))?;
         if !jobs.contains_key(&job) {
             continue;
         }
+        let sha = std::str::from_utf8(sha).map_err(|_| bad("not UTF-8"))?;
         let sha: CommitId = sha.parse().map_err(|_| bad("not a commit id"))?;
         let listed = built.entry(job).or_default();
         if !listed.contains(&sha) {
@@ -486,6 +492,43 @@ mod tests {
             err.to_string().ends_with(": directory name is not UTF-8"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn test_bytes_that_are_not_utf8_in_another_job_s_commit_row_are_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("someone@gadget");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("someone@gadget.csv"),
+            format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n"),
+        )
+        .unwrap();
+        let commits = root.path().join(COMMITS_FILE);
+        std::fs::write(
+            &commits,
+            b"tr_job_id,git_commit_id\n999,\xff\xff\n1,abcdef0\n",
+        )
+        .unwrap();
+        let project = read_project(&dir, &commits).unwrap();
+        assert_eq!(
+            project.jobs()[0].commit().map(CommitId::as_str),
+            Some("abcdef0")
+        );
+        // In a row the project uses, they are refused with the line.
+        std::fs::write(
+            &commits,
+            b"tr_job_id,git_commit_id\n999,abcdef0\n1,\xff\xff\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            read_project(&dir, &commits),
+            Err(RtptorrentError::Row {
+                line: 3,
+                why: "not UTF-8",
+                ..
+            })
+        ));
     }
 
     #[test]
