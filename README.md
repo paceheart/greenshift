@@ -155,7 +155,8 @@ greenshift import rtptorrent <PROJECT_DIR> [--db PATH] [--commits FILE]
 so that `select` reads it as it reads any other. `PROJECT_DIR` is one of
 the dataset's `<user>@<project>` directories, by a path to it that ends
 in its name: the project is named after that name as written (a symlink
-by its own name, not its target's). A path ending in `.` or `..` is
+by its own name, not its target's). A trailing `/` or `/.` is ignored;
+a path with no name at the end, such as `.`, `<dir>/..` or `/`, is
 refused.
 
 ```
