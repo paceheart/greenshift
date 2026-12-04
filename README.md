@@ -153,10 +153,10 @@ greenshift import rtptorrent <PROJECT_DIR> [--db PATH] [--commits FILE]
 [RTPTorrent](https://zenodo.org/records/3712290) (Mattis et al., MSR
 2020), a dataset of Travis CI test results of Java projects, as history,
 so that `select` reads it as it reads any other. `PROJECT_DIR` is one of
-the dataset's `<user>@<project>` directories, by any path to it: the
-project is named after the path's last name as given (a symlink by its
-own name), or, for a path ending in `.` or `..`, after the directory the
-path leads to.
+the dataset's `<user>@<project>` directories, by a path to it that ends
+in its name: the project is named after that name as written (a symlink
+by its own name, not its target's). A path ending in `.` or `..` is
+refused.
 
 ```
 greenshift import rtptorrent MSR2/brettwooldridge@HikariCP \

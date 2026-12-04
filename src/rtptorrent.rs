@@ -60,7 +60,7 @@ const KEY_PREFIX: &str = "greenshift rtptorrent job v1\n";
 /// Why a project could not be read.
 #[derive(Debug, thiserror::Error)]
 pub enum RtptorrentError {
-    #[error("{path} does not end in a directory name")]
+    #[error("{path}: give the project directory by its name, e.g. ../<user>@<project>")]
     NoProjectName { path: Tainted },
     #[error("{path}: directory name is not UTF-8")]
     ProjectNameNotUtf8 { path: Tainted },
@@ -167,26 +167,17 @@ pub fn default_commits(dir: &Path) -> PathBuf {
 
 /// Read the project at `dir`, with the jobs' commits from `commits`. The
 /// project's name is the last component of `dir` as spelled (a symlink
-/// keeps its own name); only a path ending in `.` or `..` is made
-/// canonical first, so `.` or `<dir>/sub/..` name the directory they lead
-/// to.
+/// keeps its own name; a trailing `/` or `/.` is no component). A path
+/// that does not end in a name, such as `.`, `<dir>/..` or `/`, is
+/// refused: where it leads (through a symlink, say) is not how it is
+/// spelled.
 pub fn read_project(dir: &Path, commits: &Path) -> Result<Project, RtptorrentError> {
-    let canonical;
-    let named = match dir.components().next_back() {
-        Some(std::path::Component::Normal(_)) => dir,
-        _ => {
-            canonical = dir.canonicalize().map_err(|source| RtptorrentError::Io {
-                path: Tainted::from(dir),
-                source,
-            })?;
-            canonical.as_path()
-        }
-    };
-    let name = named
-        .file_name()
-        .ok_or_else(|| RtptorrentError::NoProjectName {
+    let Some(std::path::Component::Normal(name)) = dir.components().next_back() else {
+        return Err(RtptorrentError::NoProjectName {
             path: Tainted::from(dir),
-        })?
+        });
+    };
+    let name = name
         .to_str()
         .ok_or_else(|| RtptorrentError::ProjectNameNotUtf8 {
             path: Tainted::from(dir),
@@ -468,7 +459,27 @@ mod tests {
     }
 
     #[test]
-    fn test_the_project_name_is_the_directory_s_whatever_the_path_spelling() {
+    fn test_a_trailing_slash_or_dot_keeps_the_directory_s_name() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("someone@gadget");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(
+            dir.join("someone@gadget.csv"),
+            format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n"),
+        )
+        .unwrap();
+        std::fs::write(root.path().join(COMMITS_FILE), "tr_job_id,git_commit_id\n").unwrap();
+        let mut slashed = dir.clone().into_os_string();
+        slashed.push("/");
+        for spelling in [dir.join("."), PathBuf::from(slashed)] {
+            let project = read_project(&spelling, &default_commits(&spelling))
+                .unwrap_or_else(|e| panic!("{spelling:?}: {e}"));
+            assert_eq!(project.name(), "someone@gadget");
+        }
+    }
+
+    #[test]
+    fn test_a_path_ending_in_dot_dot_or_root_is_refused() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("someone@gadget");
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -478,16 +489,25 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.path().join(COMMITS_FILE), "tr_job_id,git_commit_id\n").unwrap();
-        let mut slashed = dir.clone().into_os_string();
-        slashed.push("/");
         for spelling in [
-            dir.join("."),
+            PathBuf::from("."),
+            PathBuf::from("./"),
+            PathBuf::from(".."),
             dir.join("sub").join(".."),
-            PathBuf::from(slashed),
+            PathBuf::from("/"),
         ] {
-            let project = read_project(&spelling, &default_commits(&spelling))
-                .unwrap_or_else(|e| panic!("{spelling:?}: {e}"));
-            assert_eq!(project.name(), "someone@gadget");
+            let err = read_project(&spelling, &default_commits(&spelling)).unwrap_err();
+            assert!(
+                matches!(err, RtptorrentError::NoProjectName { .. }),
+                "{spelling:?}: {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{}: give the project directory by its name, e.g. ../<user>@<project>",
+                    Tainted::from(spelling.as_path())
+                )
+            );
         }
     }
 

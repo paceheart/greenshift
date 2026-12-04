@@ -367,7 +367,7 @@ fn test_importing_again_under_another_source_warns_and_keeps_the_first() {
 }
 
 #[test]
-fn test_the_project_dir_may_be_given_as_dot() {
+fn test_the_project_dir_given_as_dot_is_refused_with_how_to_name_it() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.sqlite");
     greenshift()
@@ -376,10 +376,53 @@ fn test_the_project_dir_may_be_given_as_dot() {
         .arg("--db")
         .arg(&db)
         .assert()
-        .success()
-        .stdout(predicate::str::starts_with(
-            "greenshift: imported 8 runs (4 failing, 2 with no commit)",
-        ));
+        .failure()
+        .stderr(
+            "greenshift: error: .: give the project directory by its name, \
+             e.g. ../<user>@<project>\n",
+        );
+    assert!(!db.exists());
+}
+
+/// Inside a symlinked project directory, `.` and `..` lead where the
+/// kernel says, the link's target, not the name as spelled; both are
+/// refused rather than read under the target's name.
+#[cfg(unix)]
+#[test]
+fn test_dot_and_dot_dot_through_a_symlinked_project_dir_are_refused() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("store").join("x");
+    std::fs::create_dir_all(target.join("sub")).unwrap();
+    std::fs::copy(
+        project_dir().join(format!("{PROJECT}.csv")),
+        target.join("someone@gadget.csv"),
+    )
+    .unwrap();
+    let data = root.path().join("ds");
+    std::fs::create_dir(&data).unwrap();
+    std::os::unix::fs::symlink(
+        Path::new("..").join("store").join("x"),
+        data.join("someone@gadget"),
+    )
+    .unwrap();
+    let db = root.path().join("history.sqlite");
+    for (cwd, spelling) in [
+        (data.join("someone@gadget"), "."),
+        (root.path().to_path_buf(), "ds/someone@gadget/sub/.."),
+    ] {
+        greenshift()
+            .current_dir(&cwd)
+            .args(["import", "rtptorrent", spelling])
+            .arg("--db")
+            .arg(&db)
+            .assert()
+            .failure()
+            .stderr(format!(
+                "greenshift: error: {spelling}: give the project directory by its name, \
+                 e.g. ../<user>@<project>\n"
+            ));
+    }
+    assert!(!db.exists());
 }
 
 /// A job's key is its commit and its rows, so a job imported again with

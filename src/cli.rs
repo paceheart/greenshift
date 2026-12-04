@@ -143,7 +143,9 @@ pub enum ImportDataset {
 #[derive(Debug, Args)]
 pub struct RtptorrentArgs {
     /// The project's directory, `<user>@<project>`, holding the job
-    /// table `<user>@<project>.csv`.
+    /// table `<user>@<project>.csv`. The project is named after the
+    /// path's last name as written; a path ending in `.` or `..` is
+    /// refused.
     #[arg(value_name = "PROJECT_DIR")]
     pub project_dir: PathBuf,
 
