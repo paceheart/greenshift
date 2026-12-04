@@ -473,6 +473,17 @@ mod tests {
             project(&format!("{HEADER}\n"), "tr_job_id,git_commit_id\n"),
             Err(RtptorrentError::Empty { .. })
         ));
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("someone@gadget");
+        std::fs::create_dir(&dir).unwrap();
+        let mut table = format!("{HEADER}\n1,a.").into_bytes();
+        table.extend_from_slice(b"\xff,0,1,1,0,0,0\n");
+        std::fs::write(dir.join("someone@gadget.csv"), table).unwrap();
+        std::fs::write(root.path().join(COMMITS_FILE), "tr_job_id,git_commit_id\n").unwrap();
+        assert!(matches!(
+            read_project(&dir, &default_commits(&dir)),
+            Err(RtptorrentError::NotUtf8 { .. })
+        ));
         let table = format!("{HEADER}\n1,a.B,0,1,1,0,0,0\n");
         assert!(matches!(
             project(&table, "tr_job_id,git_commit_id\n1,HEAD\n"),
