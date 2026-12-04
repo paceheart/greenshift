@@ -1,0 +1,18 @@
+The files under this directory are cut from RTPTorrent v1:
+
+  Toni Mattis, Patrick Rein, Falco Dürsch and Robert Hirschfeld.
+  RTPTorrent: An Open-source Dataset for Evaluating Regression Test
+  Prioritization. 17th International Conference on Mining Software
+  Repositories (MSR '20). ACM, 2020. doi:10.1145/3379597.3387458
+  Dataset: https://zenodo.org/records/3712290
+
+licensed under the Creative Commons Attribution 4.0 International
+license (CC BY 4.0): https://creativecommons.org/licenses/by/4.0/
+
+Changes: only rows were removed. brettwooldridge@HikariCP/
+brettwooldridge@HikariCP.csv keeps the header and the rows of 8 of the
+project's Travis CI jobs (16923567, 56899821, 61566686, 61623607,
+61635356, 61885623, 62022699 and 62022774), in the original order, with
+the original CRLF line ends; tr_all_built_commits.csv keeps the header
+and those jobs' rows. The layout (a project directory beside the commits
+table) is the dataset's own.

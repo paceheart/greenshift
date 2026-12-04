@@ -10,7 +10,8 @@ rich and poor groups of the current tests (`greenshift plan`).
 `greenshift run nextest` does the whole cycle with cargo-nextest: list,
 plan, run and record, and `greenshift init nextest` sets a repository up
 to do it in CI. `greenshift run lein` and `greenshift init lein` do the
-same for Leiningen projects.
+same for Leiningen projects. `greenshift import rtptorrent` records test
+history from the RTPTorrent dataset.
 
 ## Ingest
 
@@ -140,6 +141,73 @@ greenshift ingest target/nextest/default/junit.xml \
 Known producers: cargo-nextest, vaelii's test runner and `greenshift run
 lein`'s reporter. Anything that writes
 the common `<testsuites>/<testsuite>/<testcase>` shape should work.
+
+## Import RTPTorrent
+
+```
+greenshift import rtptorrent <PROJECT_DIR> [--db PATH] [--commits FILE]
+                             [--source NAME]
+```
+
+`import rtptorrent` records one project of
+[RTPTorrent](https://zenodo.org/records/3712290) (Mattis et al., MSR
+2020), a dataset of Travis CI test results of Java projects, as history,
+so that `select` reads it as it reads any other. `PROJECT_DIR` is one of
+the dataset's `<user>@<project>` directories, by a path to it that ends
+in its name: the project is named after that name as written (a symlink
+by its own name, not its target's). A trailing `/` or `/.` is ignored;
+a path with no name at the end, such as `.`, `<dir>/..` or `/`, is
+refused.
+
+```
+greenshift import rtptorrent MSR2/brettwooldridge@HikariCP \
+    --db hikaricp.sqlite
+```
+
+- **Runs.** Each Travis CI job in the project's job table,
+  `<user>@<project>.csv`, is one run, from `--source` (default
+  `rtptorrent`), recorded in ascending job id: Travis numbers its jobs
+  in the order they were made, whatever order the table lists them in.
+  `--history` is another name for `--db`.
+- **Tests.** A row of the table is a test class, not a method: the
+  dataset's readme gives `testName` as the "Java class name of the test
+  case". Each is recorded as the test with that suite and the name `*`.
+  The run's file entry says so: it is the table's name, the job and the
+  granularity, as in
+  `brettwooldridge@HikariCP.csv#travisJobId=40783956&granularity=class`.
+- **Verdict.** A class failed when it has failures, else errored when it
+  has errors, else was skipped when every method was (or none ran),
+  else passed. A class with several rows in one job is one result: the
+  most severe outcome, the durations summed, as for a test repeated in
+  JUnit.
+- **Commit.** From the dataset's commits table, when it lists exactly
+  one commit for the job. `--commits` names the table; by default it is
+  `tr_all_built_commits.csv` in the directory above `PROJECT_DIR` as
+  written (`ds` for `ds/<user>@<project>`, `.` for a bare name), even
+  when `PROJECT_DIR` is a symlink. A job that built several commits, or
+  none listed, has no commit: which one it tested is not known. The
+  dataset gives no branch or start time, so runs have neither.
+- **Again.** Each job is keyed as `ingest` keys a report, by its commit
+  and its rows' bytes. Importing a project again skips a job already
+  recorded with the same commit and the same rows, but records again a
+  job whose commit changed (another commits table that gives it another
+  commit, or none): the key is not the job id alone. A job skipped keeps
+  the source it was first recorded from: importing it under another
+  `--source` warns, as `ingest` does, and changes nothing. The table is
+  read in full before anything is recorded, so a malformed one records
+  nothing; each job is then recorded on its own, so an interrupted
+  import is finished by running it again.
+
+The output says how many runs were recorded, how many of them failed and
+had no commit, and how many jobs were already recorded:
+
+```
+greenshift: imported 1662 runs (132 failing, 201 with no commit) with 23693 results from MSR2/brettwooldridge@HikariCP/brettwooldridge@HikariCP.csv into hikaricp.sqlite; 0 jobs already recorded
+```
+
+RTPTorrent is licensed CC BY 4.0. The few HikariCP jobs in
+`fixtures/rtptorrent`, which the tests import, are cut from it; see
+`fixtures/rtptorrent/ATTRIBUTION`.
 
 ## Select
 

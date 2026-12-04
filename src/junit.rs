@@ -273,7 +273,7 @@ fn start_case(
 
 /// Seconds (e.g. `"0.012"`, `"3"`, `"1e-3"`) to whole milliseconds, rounding
 /// to nearest. `None` for anything that is not a finite, non-negative number.
-fn seconds_to_ms(text: &str) -> Option<i64> {
+pub(crate) fn seconds_to_ms(text: &str) -> Option<i64> {
     let secs: f64 = text.trim().parse().ok()?;
     if !secs.is_finite() || secs < 0.0 {
         return None;

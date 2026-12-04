@@ -103,6 +103,10 @@ pub enum Command {
     /// Import all-new JUnit reports as one aggregate run; all-seen replays
     /// no-op, and mixing seen/unseen reports fails without recording.
     Ingest(IngestArgs),
+    /// Import test results recorded elsewhere as runs, one per CI job; a
+    /// job already imported with the same commit and rows is skipped, and
+    /// one whose commit changed is recorded again.
+    Import(ImportArgs),
     /// Print which tests to run first (rich) and after (poor), from history.
     Select(SelectArgs),
     /// Print select's choice as a cargo-nextest filterset (`-E`).
@@ -120,6 +124,47 @@ pub enum Command {
     /// .greenshift/ to .gitignore. Changes nothing that exists unless
     /// --force is given, but for adding that line.
     Init(InitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ImportArgs {
+    #[command(subcommand)]
+    pub dataset: ImportDataset,
+}
+
+/// The datasets `import` reads.
+#[derive(Debug, Subcommand)]
+pub enum ImportDataset {
+    /// Import one project of the RTPTorrent dataset (MSR 2020): one run
+    /// per Travis CI job, one result per test class.
+    Rtptorrent(RtptorrentArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RtptorrentArgs {
+    /// The project's directory, `<user>@<project>`, holding the job
+    /// table `<user>@<project>.csv`. The project is named after the
+    /// path's last name as written (a trailing `/` or `/.` is ignored);
+    /// a path with no name at the end, such as `.`, `<dir>/..` or `/`,
+    /// is refused.
+    #[arg(value_name = "PROJECT_DIR")]
+    pub project_dir: PathBuf,
+
+    /// History store to write to (created if missing).
+    #[arg(long, visible_alias = "history", value_name = "PATH",
+          default_value = store::DEFAULT_PATH)]
+    pub db: PathBuf,
+
+    /// The dataset's commits table. Default: tr_all_built_commits.csv in
+    /// the directory above PROJECT_DIR as written (`.` for a bare name),
+    /// even when PROJECT_DIR is a symlink.
+    #[arg(long, value_name = "FILE")]
+    pub commits: Option<PathBuf>,
+
+    /// The source to record the runs as from.
+    #[arg(long, value_name = "NAME", default_value = "rtptorrent",
+          value_parser = NonEmptyStringValueParser::new())]
+    pub source: String,
 }
 
 #[derive(Debug, Args)]
@@ -649,6 +694,9 @@ pub fn run_with_control(control: &TransportControl) -> anyhow::Result<ExitCode> 
     let cli = parse(std::env::args_os()).unwrap_or_else(|err| err.exit());
     match cli.command {
         Command::Ingest(args) => ingest(&args).map(|()| ExitCode::SUCCESS),
+        Command::Import(args) => match args.dataset {
+            ImportDataset::Rtptorrent(args) => import_rtptorrent(&args).map(|()| ExitCode::SUCCESS),
+        },
         Command::Select(args) => select(&args),
         Command::NextestFilter(args) => nextest_filter(&args),
         Command::Plan(args) => plan(&args),
@@ -1131,9 +1179,7 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
                     "greenshift: reports already recorded in {}; no new observation",
                     Tainted::from(args.db.as_path())
                 );
-                if metadata_retained {
-                    eprintln!("greenshift: warning: existing metadata retained, including source, partial coverage and branch/tag");
-                }
+                warn_if_metadata_retained(metadata_retained);
                 if grouping == ReplayGrouping::MembershipOnly {
                     eprintln!("greenshift: warning: existing grouping retained; report membership is already present, subset aggregate equivalence is not independently verified");
                 }
@@ -1160,6 +1206,84 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
         }
     );
     Ok(Some(recorded.history_id))
+}
+
+/// Say that an import already recorded kept its first metadata rather
+/// than the metadata given now.
+fn warn_if_metadata_retained(metadata_retained: bool) {
+    if metadata_retained {
+        eprintln!("greenshift: warning: existing metadata retained, including source, partial coverage and branch/tag");
+    }
+}
+
+/// Import one RTPTorrent project, one run per job in ascending job id,
+/// each keyed by its commit and rows (see [`crate::rtptorrent`]), so a
+/// job already recorded with both is skipped, keeping its first source
+/// (with `ingest`'s warning when `--source` differs). The whole project
+/// is read first, so a malformed table leaves the store untouched; each
+/// job is then recorded in a transaction of its own, so an interrupted
+/// import is finished by importing again.
+pub fn import_rtptorrent(args: &RtptorrentArgs) -> anyhow::Result<()> {
+    use crate::rtptorrent;
+    let commits = args
+        .commits
+        .clone()
+        .unwrap_or_else(|| rtptorrent::default_commits(&args.project_dir));
+    let project = rtptorrent::read_project(&args.project_dir, &commits)?;
+    let mut store = Store::open(&args.db)?;
+    let table = project
+        .table()
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (mut recorded, mut failing, mut results, mut present) = (0usize, 0usize, 0usize, 0usize);
+    let mut no_commit = 0usize;
+    let mut retained = false;
+    for job in project.jobs() {
+        let keys = ReportKeySet::new([ReportKey::from_bytes(
+            job.commit(),
+            &job.key_bytes(project.name()),
+        )])?;
+        // The job and what a row is, for whoever reads the run back.
+        let files = [PathBuf::from(format!(
+            "{table}#travisJobId={}&granularity=class",
+            job.id()
+        ))];
+        let run = NewRun {
+            commit: job.commit(),
+            source: &args.source,
+            files: &files,
+            partial: false,
+            branch: None,
+            tag: None,
+        };
+        match store.record_import(&run, &keys, job.cases())? {
+            ImportAcknowledgement::Recorded(run) => {
+                recorded += 1;
+                results += run.results;
+                failing += usize::from(job.failed());
+                no_commit += usize::from(job.commit().is_none());
+            }
+            ImportAcknowledgement::AlreadyPresent {
+                metadata_retained, ..
+            } => {
+                present += 1;
+                retained |= metadata_retained;
+            }
+        }
+    }
+    warn_if_metadata_retained(retained);
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    println!(
+        "greenshift: imported {recorded} run{} ({failing} failing, {no_commit} with no commit) \
+         with {results} result{} from {} into {}; {present} job{} already recorded",
+        plural(recorded),
+        plural(results),
+        Tainted::from(project.table()),
+        Tainted::from(args.db.as_path()),
+        plural(present),
+    );
+    Ok(())
 }
 
 /// On a pull request, GitHub Actions sets this to the PR's branch.
