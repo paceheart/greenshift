@@ -380,7 +380,7 @@ mod tests {
              10,org.example.Empty,3,0,0,0,0,0\r\n\
              10,org.example.Pulleys,4,0.25,4,0,0,1\r\n"
         );
-        let commits = "tr_job_id,git_commit_id\n10,ABCDEF0\n99,1234567\n";
+        let commits = "tr_job_id,git_commit_id\n10,ABCDEF0\n99,HEAD\n";
         let project = project(&table, commits).unwrap();
         assert_eq!(project.name(), "someone@gadget");
         let ids: Vec<u64> = project.jobs().iter().map(Job::id).collect();
