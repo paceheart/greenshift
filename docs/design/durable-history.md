@@ -370,8 +370,8 @@ Restore warns that excluded groups were **not restored locally** and remain in
 the incoming source. It also identifies retained local groups that can be
 excluded when publishing back: successful restore did not reconcile them. No
 warning dumps suites, test names, paths or raw report contents. This is not a
-durable pending-delivery guarantee; eventual recovery is separate work in
-[#30](https://github.com/paceheart/greenshift/issues/30).
+durable pending-delivery guarantee: a re-run of a failed publish leaves an
+excluded group out again, and its eventual recovery is separate work.
 
 Every writer-opened store and exported snapshot uses schema 5, even for unkeyed
 executions. Read-only opens and export do not migrate their input. Upgrade all
