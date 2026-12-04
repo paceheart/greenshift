@@ -794,13 +794,13 @@ impl Remote {
     }
 
     /// Publish validated data, comparing the expected old identity. A rejected
-    /// update waits out `backoff`'s next delay, then refetches and merges
-    /// again; once every attempt is rejected the publish fails with
-    /// [`HistoryError::Contended`], naming the runs it could not publish, and
-    /// saves them nowhere else. Neither concurrent saves nor caching serialize
-    /// this operation. The outcome identifies whole incoming groups excluded
-    /// by report overlap; committing the candidate does not promise those
-    /// source groups are durable.
+    /// update waits out [`PublishBackoff::default`]'s next delay, then
+    /// refetches and merges again; once every attempt is rejected the
+    /// publish fails with [`HistoryError::Contended`], naming the runs it
+    /// could not publish, and saves them nowhere else. Neither concurrent
+    /// saves nor caching serialize this operation. The outcome identifies
+    /// whole incoming groups excluded by report overlap; committing the
+    /// candidate does not promise those source groups are durable.
     pub fn publish(
         &self,
         artifact: &Path,
@@ -826,6 +826,8 @@ impl Remote {
     /// deletes none. Any other pending ref is skipped with a warning; it is
     /// deleted in that same push, leased the same way, once its commit was
     /// committed `pending_ttl` or longer ago, and otherwise left in place.
+    /// `backoff` sets the waits between the [`PUBLISH_ATTEMPTS`]
+    /// compare-and-swap attempts.
     pub fn publish_folding(
         &self,
         artifact: &Path,
