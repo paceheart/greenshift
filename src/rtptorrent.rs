@@ -483,6 +483,14 @@ mod tests {
             })
         ));
         assert!(matches!(
+            project(&table, "tr_job_id,git_commit_id\nnotanumber,abcdef0\n"),
+            Err(RtptorrentError::Row {
+                line: 2,
+                why: "expected a whole number",
+                ..
+            })
+        ));
+        assert!(matches!(
             project(&table, "job,sha\n"),
             Err(RtptorrentError::Header { .. })
         ));
