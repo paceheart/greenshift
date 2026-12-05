@@ -346,6 +346,14 @@ fn every_invisible_character_is_escaped_and_reads_back() {
 }
 
 #[test]
+fn a_combining_mark_is_not_invisible_on_every_toolchain() {
+    // U+0308 (combining diaeresis, as in "u\u{308}" for "ü") prints on
+    // the character before it, so the plan writes it raw on every
+    // toolchain, whatever the standard library's `escape_debug` says.
+    assert!(!invisible('\u{308}'));
+}
+
+#[test]
 fn a_repeated_member_takes_its_last_value() {
     let text = r#"{"suite":"s","name":"first","name":"last","suite":"t"}"#;
     assert_eq!(parse_inventory(text).unwrap().as_slice(), [id("t", "last")]);
