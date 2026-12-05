@@ -128,7 +128,19 @@ fn json_string(text: &str) -> String {
 /// combining mark such as U+0301 is not one: it prints on the character
 /// before it, so the plan writes it raw. [`Tainted`]'s display, which
 /// escapes each character alone, escapes combining marks too.
+///
+/// Combining marks (Unicode general category Mn, Mc or Me) are decided
+/// by their category from `unicode-properties`, whose tables the crate
+/// version pins. `escape_debug` reads the standard library's own tables,
+/// which differ between toolchains, so asking it about a mark would make
+/// the plan's output depend on the compiler that built greenshift.
 fn invisible(c: char) -> bool {
+    use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
+    if c.general_category_group() == GeneralCategoryGroup::Mark {
+        return false;
+    }
+
     // `str::escape_debug` escapes a combining mark only first in the
     // text, so `c` follows another character.
     let text: String = ['a', c].into_iter().collect();
