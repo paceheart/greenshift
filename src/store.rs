@@ -1005,7 +1005,7 @@ fn path_bytes(path: &Path) -> &[u8] {
 
 /// How much an outcome says about the test; the higher one wins when a test
 /// appears twice in a run.
-fn severity(outcome: Outcome) -> u8 {
+pub(crate) fn severity(outcome: Outcome) -> u8 {
     match outcome {
         Outcome::Skipped => 0,
         Outcome::Passed => 1,

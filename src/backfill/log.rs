@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 
 use crate::junit::{Outcome, TestCase};
+use crate::store::severity;
 use crate::tainted::Tainted;
 
 pub mod lein;
@@ -174,15 +175,6 @@ impl Verdicts {
                 )
             })
             .collect()
-    }
-}
-
-fn severity(outcome: Outcome) -> u8 {
-    match outcome {
-        Outcome::Skipped => 0,
-        Outcome::Passed => 1,
-        Outcome::Error => 2,
-        Outcome::Failed => 3,
     }
 }
 
