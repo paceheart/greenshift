@@ -64,6 +64,7 @@ use crate::store::{ImportAcknowledgement, NewRun, Store};
 use crate::tainted::Tainted;
 
 pub mod forge;
+pub mod forgejo;
 pub mod github;
 pub mod log;
 pub mod zip;

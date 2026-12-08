@@ -1,6 +1,7 @@
 //! What backfill needs from a forge's CI: its runs, each run's jobs and
 //! artifacts, and a job's log or an artifact's archive. GitHub Actions is
-//! [`super::github`]; another forge's Actions implements [`Forge`] too.
+//! [`super::github`] and Forgejo Actions [`super::forgejo`]; another
+//! forge's Actions implements [`Forge`] too.
 
 use crate::store::CommitId;
 use crate::tainted::Tainted;
