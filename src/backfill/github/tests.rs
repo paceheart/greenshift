@@ -139,6 +139,32 @@ fn listings_are_read_page_by_page_until_a_short_page() {
 }
 
 #[test]
+fn test_runs_for_a_pull_request_are_marked_by_their_event() {
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?per_page=100&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":1,"event":"push"},
+            {"id":2,"event":"pull_request"},
+            {"id":3,"event":"pull_request_target"},
+            {"id":4,"event":"schedule"},
+            {"id":5}
+        ]}"#),
+    );
+    let forge = GitHub::new(fake, "acme/widgets".parse().unwrap(), "github.com");
+    let pull_requests: Vec<(u64, bool)> = forge
+        .runs()
+        .unwrap()
+        .iter()
+        .map(|run| (run.id, run.pull_request))
+        .collect();
+    assert_eq!(
+        pull_requests,
+        [(1, false), (2, true), (3, true), (4, false), (5, false)]
+    );
+}
+
+#[test]
 fn a_refused_listing_is_an_error_naming_the_status() {
     let mut fake = Fake::default();
     fake.answers.insert(

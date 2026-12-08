@@ -183,6 +183,10 @@ impl<T: Transport> Forge for GitHub<T> {
                     workflow: Tainted::raw(text(run, "name").unwrap_or_default()),
                     commit: text(run, "head_sha").and_then(|sha| sha.parse::<CommitId>().ok()),
                     branch: text(run, "head_branch").filter(|branch| !branch.is_empty()),
+                    pull_request: matches!(
+                        text(run, "event").as_deref(),
+                        Some("pull_request" | "pull_request_target")
+                    ),
                     completed: text(run, "status").as_deref() == Some("completed"),
                     created_at: text(run, "created_at").unwrap_or_default(),
                     updated_at: text(run, "updated_at").unwrap_or_default(),

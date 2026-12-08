@@ -916,6 +916,9 @@ GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-ru
 
 - Each run read is recorded as one run with source `backfill`, its commit
   and branch, and as files the jobs or artifact files it came from.
+- A run for a pull request (`pull_request` or `pull_request_target`, from
+  a fork or not) is skipped unread: history takes no pull request's
+  results, as `history publish` refuses them.
 - clojure.test names only failing tests, so a run read from `lein test`
   logs holds its failures and errors, and is partial; a green one names no
   test and is skipped. nextest names every test it ran.

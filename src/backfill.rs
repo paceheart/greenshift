@@ -3,8 +3,10 @@
 //!
 //! Every run the forge still lists is read, as far back as it keeps them;
 //! nothing shortens that, as greenshift does better with more history.
-//! Nothing is re-run: the results are what each run left behind. For each
-//! completed run, in the order the runs were created:
+//! Nothing is re-run: the results are what each run left behind. A run
+//! for a pull request is not read: history takes no pull request's
+//! results, as `history publish` refuses them. For each other completed
+//! run, in the order the runs were created:
 //!
 //! 1. its artifacts, for JUnit XML files in them, read as `ingest` reads
 //!    them; and if they hold no test,
@@ -66,6 +68,8 @@ const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
 pub enum Skip {
     /// It was still running when listed.
     NotCompleted,
+    /// It ran for a pull request, whose results history does not take.
+    PullRequest,
     /// The store already holds it.
     AlreadyRecorded,
     /// The store holds a native run recorded inside it.
@@ -88,6 +92,7 @@ impl Skip {
     pub fn describe(self) -> &'static str {
         match self {
             Skip::NotCompleted => "not completed",
+            Skip::PullRequest => "for a pull request, whose results history does not take",
             Skip::AlreadyRecorded => "already recorded",
             Skip::RecordedNatively => "already recorded natively",
             Skip::NotBeforeNative => {
@@ -179,6 +184,10 @@ pub fn backfill(
         summary.found += 1;
         if !run.completed {
             summary.skip(Skip::NotCompleted);
+            continue;
+        }
+        if run.pull_request {
+            summary.skip(Skip::PullRequest);
             continue;
         }
         let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&forge.run_identity(run)));
@@ -447,6 +456,7 @@ mod tests {
             workflow: Tainted::raw("test"),
             commit: None,
             branch: None,
+            pull_request: false,
             completed: true,
             created_at: format!("2026-10-0{id}T00:00:00Z"),
             updated_at: format!("2026-10-0{id}T00:10:00Z"),
@@ -554,6 +564,19 @@ mod tests {
         ] {
             assert_eq!(utc_second(time), second, "{time}");
         }
+    }
+
+    #[test]
+    fn test_backfill_pull_request_run_is_skipped_unread() {
+        let pull_request = Run {
+            pull_request: true,
+            ..run(2, 1)
+        };
+        let forge = Listed(vec![run(1, 1), pull_request]);
+        let summary = backfill(&forge, None, false, |_| {}).unwrap();
+        assert_eq!(summary.found, 2);
+        assert_eq!(summary.skipped.get(&Skip::PullRequest), Some(&1));
+        assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
     }
 
     #[test]
