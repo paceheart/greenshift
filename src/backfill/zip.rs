@@ -203,7 +203,7 @@ fn method(archive: &[u8], at: u64) -> Result<u16, ZipError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const DIRECTORY_ENTRY: u32 = 0x0201_4b50;
@@ -238,7 +238,7 @@ mod tests {
 
     /// An archive of `(name, method, data, recorded size)` entries, the
     /// data as it is stored in the archive.
-    fn archive(files: &[(&str, u16, &[u8], u32)]) -> Vec<u8> {
+    pub(in crate::backfill) fn archive(files: &[(&str, u16, &[u8], u32)]) -> Vec<u8> {
         let mut archive = Vec::new();
         let mut directory = Vec::new();
         for &(name, method, data, size) in files {

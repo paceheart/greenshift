@@ -942,11 +942,12 @@ greenshift backfill --repo OWNER/REPO [--ci github|forgejo] [--db PATH] [--dry-r
 Records the test results that past GitHub Actions or Forgejo Actions runs
 left behind, from before greenshift was there, as history runs. Nothing is
 re-run: for each completed pushed run, oldest first, it reads the JUnit XML
-files in the run's artifacts, as `ingest` reads them, or, when they hold no
-test, each job's log, for `lein test` (clojure.test) or `cargo nextest run`
-output. It reads every run the forge still lists, as far back as its logs
-and artifacts are kept (90 days by default on GitHub); there is no option
-to read less.
+files in the run's artifacts, as `ingest` reads them; when they hold no
+test, the artifacts' `.log` and `.txt` files, for a test runner's own log;
+and when those name no test, each job's log, for `lein test` (clojure.test)
+or `cargo nextest run` output. It reads every run the forge still lists, as
+far back as its logs and artifacts are kept (90 days by default on GitHub);
+there is no option to read less.
 
 ```
 GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-run
@@ -988,6 +989,19 @@ completed.
   failures are the `lein test :only ns/var` lines after that summary, the
   rerun lines lein prints for each failing test; with failures and no such
   line, the log is unreadable (`sharded summary names no namespace`).
+  Where the run's artifacts keep the shards' own logs, their failures are
+  read from them instead, and the job's log is not read, so no failure is
+  read twice. Artifacts are often kept for less time than the run is
+  listed, so this reads recent runs.
+- Of a run's artifacts, only files whose names end in `.xml`
+  (`JUNIT_FILES` in `src/backfill.rs`) are unpacked first, under caps of
+  64 MiB each and 256 MiB between them in one artifact. Only when no
+  artifact's JUnit names a test are files whose names end in `.log` or
+  `.txt` (`LOG_FILES`) unpacked, under the same caps, as test logs, each
+  recognised by what it holds, as a job's log is; each artifact holding
+  one is downloaded a second time for them. Any other file (a
+  build's binaries, say) is passed over unread and costs nothing, and a
+  run whose artifacts' JUnit names a test is read as if they held no log.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   and none of its tests is recorded, so none counts as passing; the run's

@@ -11,7 +11,12 @@
 //!
 //! 1. its artifacts, for JUnit XML files in them, read as `ingest` reads
 //!    them; and if they hold no test,
-//! 2. each job's log, for a test runner's output ([`log`]).
+//! 2. its artifacts' `.log` and `.txt` files ([`LOG_FILES`]), unpacked
+//!    only then, for a test runner's output, read as a job's log is
+//!    ([`log`]): a suite run in shards may keep each shard's log there,
+//!    naming the failing tests its job's log only sums up; and if they
+//!    hold no test,
+//! 3. each job's log, for a test runner's output ([`log`]).
 //!
 //! An artifact the forge lists as larger than [`zip::MAX_WANTED`] bytes is
 //! not downloaded, as archives are read whole into memory: it is named and
@@ -102,6 +107,23 @@ const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
 /// JUnit it takes. A change that could read a run an earlier version
 /// skipped for good raises it, so those runs are read again.
 pub const READER: i64 = 1;
+
+/// The endings, in any case, of the names of the artifact files backfill
+/// unpacks first, for JUnit XML. The README's Backfill section names them.
+pub const JUNIT_FILES: [&str; 1] = [".xml"];
+
+/// The endings, in any case, of the names of the artifact files backfill
+/// unpacks, for test runners' logs, only when the run's artifacts hold no
+/// JUnit test. Any file named neither so nor as [`JUNIT_FILES`] is passed
+/// over unread (see [`zip::entries`]). The README's Backfill section names
+/// them.
+pub const LOG_FILES: [&str; 2] = [".log", ".txt"];
+
+/// Whether `name` ends, in any case, in one of `endings`.
+fn named(name: &str, endings: &[&str]) -> bool {
+    let name = name.to_ascii_lowercase();
+    endings.iter().any(|ending| name.ends_with(ending))
+}
 
 /// Why a run was not recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -502,6 +524,7 @@ fn utc_second(time: &str) -> Option<&str> {
 }
 
 /// The run's verdicts, from its artifacts' JUnit if they hold any test,
+/// else from the test runners' logs in its artifacts if they name any,
 /// else from its jobs' logs; or why it has none.
 fn read_run(
     forge: &dyn Forge,
@@ -522,6 +545,9 @@ fn read_run(
         files: Vec::new(),
         partial: false,
     };
+    // The artifacts whose files include test runners' logs: only what
+    // names them, never their bytes, which are downloaded again if needed.
+    let mut with_logs = Vec::new();
     for artifact in forge.artifacts(run)? {
         if artifact.expired {
             any_gone = true;
@@ -554,7 +580,12 @@ fn read_run(
                 continue;
             }
         };
-        let junit_file = |name: &str| name.to_ascii_lowercase().ends_with(".xml");
+        // Its logs are read only if no artifact's JUnit names a test.
+        let holds_logs = std::cell::Cell::new(false);
+        let junit_file = |name: &str| {
+            holds_logs.set(holds_logs.get() || named(name, &LOG_FILES));
+            named(name, &JUNIT_FILES)
+        };
         let entries = match zip::entries(&archive, junit_file) {
             Ok(entries) => entries,
             Err(error) => {
@@ -567,6 +598,9 @@ fn read_run(
                 continue;
             }
         };
+        if holds_logs.get() {
+            with_logs.push(artifact.clone());
+        }
         for entry in entries {
             let parsed = std::str::from_utf8(&entry.bytes)
                 .map_err(|_| JunitError::NotUtf8)
@@ -600,12 +634,83 @@ fn read_run(
         return Ok(Ok(junit));
     }
 
+    // Verdicts from test runners' logs kept in artifacts.
+    let mut logged = Verdicts {
+        cases: Vec::new(),
+        files: Vec::new(),
+        partial: false,
+    };
+    for artifact in with_logs {
+        let archive = match forge.artifact_archive(&artifact)? {
+            Fetched::Got(archive) => archive,
+            Fetched::Gone => {
+                any_gone = true;
+                continue;
+            }
+        };
+        let entries = match zip::entries(&archive, |name| named(name, &LOG_FILES)) {
+            Ok(entries) => entries,
+            Err(error) => {
+                any_unreadable = true;
+                logged.partial = true;
+                tell(Event::Unreadable(&format!(
+                    "{name}, artifact \"{}\": {error}",
+                    artifact.name
+                )));
+                continue;
+            }
+        };
+        for entry in entries {
+            // A test runner's own log: a shard's, say, which its job's log
+            // only summed up.
+            if std::str::from_utf8(&entry.bytes).is_err() {
+                continue;
+            }
+            match log::read(&entry.bytes) {
+                log::Reading::NoTests => {}
+                log::Reading::Read { cases, complete } => {
+                    any_output = true;
+                    none_named |= !complete && cases.is_empty();
+                    logged.partial |= !complete;
+                    logged.cases.extend(cases);
+                    logged.files.push(PathBuf::from(format!(
+                        "artifact {} {}/{}",
+                        artifact.id,
+                        artifact.name.as_raw(),
+                        entry.name
+                    )));
+                }
+                log::Reading::CutOff(_) if run.cancelled => {
+                    any_cancelled = true;
+                    logged.partial = true;
+                }
+                log::Reading::CutOff(why) | log::Reading::Unreadable(why) => {
+                    any_unreadable = true;
+                    logged.partial = true;
+                    tell(Event::Unreadable(&format!(
+                        "{name}, artifact \"{}\", file \"{}\": {}",
+                        artifact.name,
+                        Tainted::raw(entry.name),
+                        Tainted::raw(why)
+                    )));
+                }
+            }
+        }
+    }
+    // A job's log may only sum up the logs kept in its artifacts, and
+    // never names more: reading it too would read their failures twice.
+    // An unreadable JUnit file's tests are left out of them.
+    if !logged.cases.is_empty() {
+        logged.partial |= junit.partial;
+        return Ok(Ok(logged));
+    }
+
     // An unreadable artifact's tests, left out, may be ones no log names
     // (one over the cap aside, as above).
     let mut logs = Verdicts {
         cases: Vec::new(),
         files: Vec::new(),
-        partial: junit.partial,
+        partial: junit.partial || logged.partial,
     };
     for job in forge.jobs(run)? {
         let bytes = match forge.job_log(&job)? {
@@ -1076,6 +1181,307 @@ mod tests {
         assert_eq!(summary.found, 2);
         assert_eq!(skipped(summary), both);
         assert_eq!(forge.asked(), [2]);
+    }
+
+    /// A zip archive storing the text `files`, as an artifact upload
+    /// writes one.
+    fn stored_zip(files: &[(&str, &str)]) -> Vec<u8> {
+        let files: Vec<_> = files
+            .iter()
+            .map(|&(name, text)| (name, 0, text.as_bytes(), u32::try_from(text.len()).unwrap()))
+            .collect();
+        zip::tests::archive(&files)
+    }
+
+    const SHARDED_JOB: &str = include_str!("../fixtures/backfill/sharded/job.log");
+    const SHARDED_JOB_RERUN: &str =
+        include_str!("../fixtures/backfill/sharded/job-rerun-lines.log");
+    const SHARD_1: &str = include_str!("../fixtures/backfill/sharded/test.shard-1.log");
+    const SHARD_2: &str = include_str!("../fixtures/backfill/sharded/test.shard-2.log");
+
+    /// A forge listing one run, with one job whose log is `log`, if any,
+    /// and one artifact, `archive`, if any; it notes whether the log was
+    /// fetched, and counts the artifact's downloads.
+    struct Sharded {
+        log: Option<&'static str>,
+        archive: Option<Vec<u8>>,
+        log_fetched: std::cell::Cell<bool>,
+        downloads: std::cell::Cell<usize>,
+    }
+
+    impl Sharded {
+        /// With one artifact holding the text `files`, if any.
+        fn new(log: Option<&'static str>, files: &[(&str, &str)]) -> Self {
+            Sharded {
+                log,
+                archive: (!files.is_empty()).then(|| stored_zip(files)),
+                log_fetched: std::cell::Cell::new(false),
+                downloads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Forge for Sharded {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(self
+                .log
+                .iter()
+                .map(|_| Job {
+                    id: 11,
+                    name: Tainted::raw("suite (:all)"),
+                    url: "https://forge.example/job/11".to_owned(),
+                })
+                .collect())
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(self
+                .archive
+                .iter()
+                .map(|archive| Artifact {
+                    id: 7,
+                    name: Tainted::raw("suite-output"),
+                    expired: false,
+                    size_in_bytes: Some(archive.len() as u64),
+                })
+                .collect())
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            self.log_fetched.set(true);
+            Ok(Fetched::Got(
+                self.log.unwrap_or_default().as_bytes().to_vec(),
+            ))
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            self.downloads.set(self.downloads.get() + 1);
+            Ok(match &self.archive {
+                Some(archive) => Fetched::Got(archive.clone()),
+                None => Fetched::Gone,
+            })
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "sharded".to_owned()
+        }
+    }
+
+    /// The shard logs of a suite in two shards, beside its other files.
+    const SHARD_LOGS: &[(&str, &str)] = &[
+        ("logs/suite/test.assign", "1\torchard.ledger-test\t3.20\n"),
+        ("logs/suite/test.shard-1.log", SHARD_1),
+        ("logs/suite/test.shard-2.log", SHARD_2),
+    ];
+
+    /// Verdicts by suite, name and outcome.
+    type Named = Vec<(String, String, junit::Outcome)>;
+
+    /// A run's verdicts, the files they came from and whether it is
+    /// partial; or why it has none.
+    type ReadSharded = Result<(Named, Vec<PathBuf>, bool), Skip>;
+
+    /// The verdicts read from `forge`'s run, by suite, name and outcome,
+    /// with the files they came from and what was said unreadable.
+    fn read_sharded(forge: &Sharded) -> (ReadSharded, Vec<String>) {
+        let mut told = Vec::new();
+        let read = read_run(forge, &run(1, 1), &mut |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap()
+        .map(|verdicts| {
+            let cases = verdicts
+                .cases
+                .iter()
+                .map(|case| {
+                    (
+                        case.suite().as_raw().to_owned(),
+                        case.name().as_raw().to_owned(),
+                        case.outcome(),
+                    )
+                })
+                .collect();
+            (cases, verdicts.files, verdicts.partial)
+        });
+        (read, told)
+    }
+
+    fn shard_verdicts() -> Named {
+        vec![
+            (
+                "orchard.ledger-test".to_owned(),
+                "balances-carry-over".to_owned(),
+                junit::Outcome::Failed,
+            ),
+            (
+                "orchard.sluice-test".to_owned(),
+                "opens-on-flood".to_owned(),
+                junit::Outcome::Error,
+            ),
+        ]
+    }
+
+    fn shard_files() -> Vec<PathBuf> {
+        ["test.shard-1.log", "test.shard-2.log"]
+            .map(|log| PathBuf::from(format!("artifact 7 suite-output/logs/suite/{log}")))
+            .to_vec()
+    }
+
+    #[test]
+    fn test_backfill_reads_each_failing_test_from_shard_logs_in_an_artifact() {
+        let (read, told) = read_sharded(&Sharded::new(None, SHARD_LOGS));
+        assert_eq!(read, Ok((shard_verdicts(), shard_files(), true)));
+        assert_eq!(told, Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_backfill_sharded_job_log_with_no_shard_logs_is_unreadable_for_naming_no_namespace() {
+        let (read, told) = read_sharded(&Sharded::new(Some(SHARDED_JOB), &[]));
+        assert_eq!(read, Err(Skip::Unreadable));
+        assert_eq!(told.len(), 1);
+        assert!(
+            told[0].contains("sharded summary names no namespace"),
+            "{}",
+            told[0]
+        );
+    }
+
+    #[test]
+    fn test_backfill_prefers_shard_logs_to_the_job_log_and_reads_each_failure_once() {
+        for job in [SHARDED_JOB, SHARDED_JOB_RERUN] {
+            let forge = Sharded::new(Some(job), SHARD_LOGS);
+            let (read, told) = read_sharded(&forge);
+            assert_eq!(read, Ok((shard_verdicts(), shard_files(), true)));
+            assert_eq!(told, Vec::<String>::new());
+            assert!(!forge.log_fetched.get());
+        }
+    }
+
+    #[test]
+    fn test_backfill_records_a_run_read_from_shard_logs() {
+        let mut store = Store::open_in_memory().unwrap();
+        let forge = Sharded::new(Some(SHARDED_JOB), SHARD_LOGS);
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!((summary.read, summary.recorded), (1, 1));
+        assert_eq!(summary.skipped_total(), 0);
+    }
+
+    #[test]
+    fn test_backfill_reads_shard_logs_kept_as_txt_files() {
+        let files = [
+            ("logs/suite/test.shard-1.txt", SHARD_1),
+            ("logs/suite/test.shard-2.txt", SHARD_2),
+        ];
+        let (read, told) = read_sharded(&Sharded::new(None, &files));
+        let txt = ["test.shard-1.txt", "test.shard-2.txt"]
+            .map(|log| PathBuf::from(format!("artifact 7 suite-output/logs/suite/{log}")))
+            .to_vec();
+        assert_eq!(read, Ok((shard_verdicts(), txt, true)));
+        assert_eq!(told, Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_backfill_downloads_an_artifact_again_for_its_logs_only_when_junit_names_no_test() {
+        // JUnit naming a test: the artifact is downloaded once, as ever.
+        let junit = r#"<testsuite name="ledger"><testcase classname="ledger" name="balances"/></testsuite>"#;
+        let forge = Sharded::new(
+            None,
+            &[
+                ("junit/ledger.xml", junit),
+                ("logs/suite/test.shard-1.log", SHARD_1),
+            ],
+        );
+        assert!(read_sharded(&forge).0.is_ok());
+        assert_eq!(forge.downloads.get(), 1);
+        // None: downloaded again, for its logs.
+        let forge = Sharded::new(None, SHARD_LOGS);
+        assert_eq!(
+            read_sharded(&forge).0,
+            Ok((shard_verdicts(), shard_files(), true))
+        );
+        assert_eq!(forge.downloads.get(), 2);
+        // An artifact holding no log is not downloaded again.
+        let forge = Sharded::new(
+            Some(SHARDED_JOB_RERUN),
+            &[("logs/suite/test.assign", "1\n")],
+        );
+        let _ = read_sharded(&forge);
+        assert_eq!(forge.downloads.get(), 1);
+    }
+
+    #[test]
+    fn test_backfill_artifact_with_junit_never_unpacks_its_logs() {
+        // The log records more bytes than one file may hold, and is not
+        // deflate at all: unpacked, it would make the artifact unreadable.
+        let junit = r#"<testsuite name="ledger"><testcase classname="ledger" name="balances"/></testsuite>"#;
+        let huge = u32::try_from(zip::MAX_ENTRY + 1).unwrap();
+        let archive = zip::tests::archive(&[
+            (
+                "junit/ledger.xml",
+                0,
+                junit.as_bytes(),
+                u32::try_from(junit.len()).unwrap(),
+            ),
+            (
+                "target/ci/test-shard-1.log",
+                8,
+                b"\xff\xff not deflate",
+                huge,
+            ),
+        ]);
+        let forge = Sharded {
+            archive: Some(archive),
+            ..Sharded::new(None, &[])
+        };
+        let (read, told) = read_sharded(&forge);
+        let named = vec![(
+            "ledger".to_owned(),
+            "balances".to_owned(),
+            junit::Outcome::Passed,
+        )];
+        let file = PathBuf::from("artifact 7 suite-output/junit/ledger.xml");
+        assert_eq!(read, Ok((named, vec![file], false)));
+        assert_eq!(told, Vec::<String>::new());
+        assert_eq!(backfilled_one(&forge), (false, 1));
+    }
+
+    #[test]
+    fn test_backfill_reads_a_log_beside_a_binary_never_unpacked() {
+        // The binary is not deflate at all, and records more bytes than an
+        // artifact's wanted files may hold: unpacked, it would be refused.
+        let nextest = "    Starting 1 test across 1 binary\n\
+                       \x20       PASS [   0.004s] crate-a mod::passes\n\
+                       \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n";
+        let huge = u32::try_from(zip::MAX_WANTED + 1).unwrap();
+        let archive = zip::tests::archive(&[
+            ("build/app.bin", 8, b"\xff\xff not deflate", huge),
+            (
+                "target/ci/test-shard-1.log",
+                0,
+                nextest.as_bytes(),
+                u32::try_from(nextest.len()).unwrap(),
+            ),
+        ]);
+        let forge = Sharded {
+            archive: Some(archive),
+            ..Sharded::new(Some(SHARDED_JOB), &[])
+        };
+        let (read, told) = read_sharded(&forge);
+        let named = vec![(
+            "crate-a".to_owned(),
+            "mod::passes".to_owned(),
+            junit::Outcome::Passed,
+        )];
+        let file = PathBuf::from("artifact 7 suite-output/target/ci/test-shard-1.log");
+        assert_eq!(read, Ok((named, vec![file], false)));
+        assert_eq!(told, Vec::<String>::new());
+        assert!(!forge.log_fetched.get());
+        // Recorded as a full run.
+        assert_eq!(backfilled_one(&forge), (false, 1));
     }
 
     #[test]
