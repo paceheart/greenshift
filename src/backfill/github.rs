@@ -259,11 +259,13 @@ impl<T: Transport> Forge for GitHub<T> {
 }
 
 /// The GitHub an API URL belongs to: `api.github.com` is `github.com`,
-/// and a GitHub Enterprise server's API is on its own host.
+/// and a GitHub Enterprise server's API is on its own host. Host names
+/// are case-insensitive, so it is lowercased: it is part of each run's
+/// identity, which must not change with how the URL was spelled.
 pub fn host_of(api: &str) -> String {
     let rest = api.split_once("://").map_or(api, |(_, rest)| rest);
-    let host = rest.split('/').next().unwrap_or(rest);
-    host.strip_prefix("api.").unwrap_or(host).to_owned()
+    let host = rest.split('/').next().unwrap_or(rest).to_ascii_lowercase();
+    host.strip_prefix("api.").unwrap_or(&host).to_owned()
 }
 
 /// The API, asked with `curl`. A token goes to curl on its standard input,

@@ -170,6 +170,7 @@ fn a_run_attempt_has_one_identity_on_one_github() {
 fn the_host_of_an_api_url() {
     assert_eq!(host_of(DEFAULT_API), "github.com");
     assert_eq!(host_of("https://code.example/api/v3"), "code.example");
+    assert_eq!(host_of("https://API.GitHub.com/"), "github.com");
 }
 
 #[test]
