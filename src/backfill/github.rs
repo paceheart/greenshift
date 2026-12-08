@@ -180,7 +180,6 @@ impl<T: Transport> Forge for GitHub<T> {
                 Ok(Run {
                     id: id(run, &path)?,
                     attempt: run.get("run_attempt").and_then(Value::as_u64).unwrap_or(1),
-                    workflow: Tainted::raw(text(run, "name").unwrap_or_default()),
                     commit: text(run, "head_sha").and_then(|sha| sha.parse::<CommitId>().ok()),
                     branch: text(run, "head_branch").filter(|branch| !branch.is_empty()),
                     pull_request: matches!(

@@ -13,8 +13,6 @@ pub struct Run {
     /// Which attempt at the run this is: a re-run is a new attempt with the
     /// same id, and a new execution.
     pub attempt: u64,
-    /// The workflow's name.
-    pub workflow: Tainted,
     /// The commit it ran on, when the forge gives one git would take.
     pub commit: Option<CommitId>,
     /// The branch it ran on, if any.

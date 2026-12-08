@@ -453,7 +453,6 @@ mod tests {
         Run {
             id,
             attempt,
-            workflow: Tainted::raw("test"),
             commit: None,
             branch: None,
             pull_request: false,
