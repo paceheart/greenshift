@@ -6,7 +6,8 @@
 //! as rich and poor groups of the current tests for any runner, [`run`]
 //! lists, runs and records the tests with a test runner, [`init`] sets a
 //! repository up to do that in CI, [`lein`] reads and edits a Leiningen
-//! project.clj for them, and [`cli`]
+//! project.clj for them, [`rtptorrent`] reads a project of the RTPTorrent
+//! dataset as runs, and [`cli`]
 //! parses the command line and dispatches. [`tainted`] holds text from
 //! outside the program so that it prints escaped.
 
@@ -18,6 +19,7 @@ pub mod lein;
 pub mod nextest;
 pub mod plan;
 pub mod report_key;
+pub mod rtptorrent;
 pub mod run;
 pub mod select;
 pub mod store;
