@@ -933,8 +933,10 @@ GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-ru
 - A run greenshift already recorded natively (`ingest` or `run` inside
   it) is not recorded again. A native run recorded inside Actions keeps
   its run id and attempt (see [Ingest](#ingest)), and backfill skips the
-  run attempt with that id and attempt; another attempt at the same run is
-  another execution, and is recorded. A native run with no run id
+  run attempt with that id and attempt, and any later attempt at that run:
+  GitHub lists the jobs a re-run did not run again (a test job, when only
+  the publish job was re-run) in the new attempt, so it holds the native
+  run's results again. A native run with no run id
   (recorded before greenshift kept one, or outside Actions) cannot be
   matched to its GitHub run, so while the store holds one, backfill
   records only the runs that finished (GitHub's `updated_at`) before the

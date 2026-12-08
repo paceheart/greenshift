@@ -30,8 +30,10 @@
 //!
 //! - A native run recorded inside GitHub Actions keeps the digest of its
 //!   run attempt's identity ([`ci_run`]) as its CI run, so a forge run
-//!   with a native run under its own identity is skipped. Another attempt
-//!   at the same run is another execution, and is not.
+//!   with a native run under its own identity, or an earlier attempt's,
+//!   is skipped: a later attempt lists the jobs it did not re-run as its
+//!   own, so it may hold that native run's results again. An attempt that
+//!   re-ran the tests recorded them natively under its own identity.
 //! - A native run with no CI run (recorded before native runs kept it, or
 //!   outside Actions) cannot be matched to a forge run. While the store
 //!   holds one, backfill records only the forge runs that finished
@@ -201,8 +203,7 @@ pub fn backfill(
                 summary.skip(Skip::AlreadyRecorded);
                 continue;
             }
-            // The key's digest is the run's identity's, whatever its commit.
-            if store.has_ci_run(key.digest())? {
+            if recorded_natively(forge, store, run)? {
                 summary.skip(Skip::RecordedNatively);
                 continue;
             }
@@ -242,6 +243,32 @@ pub fn backfill(
         }
     }
     Ok(summary)
+}
+
+/// The most attempts at one run a forge makes: GitHub re-runs a run at
+/// most 50 times.
+const MAX_ATTEMPTS: u64 = 50;
+
+/// Whether the store holds a native run recorded in `run`'s attempt or
+/// an earlier one. A later attempt lists the jobs it did not re-run as
+/// its own, logs and all, so one that re-ran only another job (a publish
+/// that lost its race, say) holds the native run's results again.
+fn recorded_natively(forge: &dyn Forge, store: &Store, run: &Run) -> anyhow::Result<bool> {
+    let first = run
+        .attempt
+        .saturating_sub(MAX_ATTEMPTS)
+        .max(1)
+        .min(run.attempt);
+    for attempt in first..=run.attempt {
+        let identity = forge.run_identity(&Run {
+            attempt,
+            ..run.clone()
+        });
+        if store.has_ci_run(&ci_run(&identity))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The bytes a run attempt with forge identity `identity` is keyed by.
@@ -572,6 +599,34 @@ mod tests {
         ] {
             assert_eq!(utc_second(time), second, "{time}");
         }
+    }
+
+    #[test]
+    fn test_backfill_attempt_after_one_recorded_natively_is_skipped() {
+        // Run 1 recorded natively in attempt 1, listed at attempt 2; run 2
+        // recorded natively only in attempt 3, after the attempt listed.
+        let forge = Listed(vec![run(1, 2), run(2, 2)]);
+        let mut store = Store::open_in_memory().unwrap();
+        for (id, attempt) in [(1, 1), (2, 3)] {
+            let digest = ci_run(&forge.run_identity(&run(id, attempt)));
+            store
+                .record_run(
+                    &NewRun {
+                        commit: None,
+                        source: "nextest",
+                        files: &[],
+                        partial: false,
+                        branch: None,
+                        tag: None,
+                        ci_run: Some(&digest),
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+        let summary = backfill(&forge, Some(&mut store), false, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::RecordedNatively), Some(&1));
+        assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
     }
 
     #[test]
