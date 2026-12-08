@@ -40,7 +40,8 @@ pub enum Reading {
         /// for clojure.test, which names only the tests that fail.
         complete: bool,
     },
-    /// Test output that could not be read, and why.
+    /// Test output that could not be read, and why: raw, quoting the log
+    /// as it is, for whoever shows it to escape once.
     Unreadable(String),
 }
 
@@ -53,7 +54,7 @@ pub fn read(bytes: &[u8]) -> Reading {
     if let Some(line) = script.iter().find(|line| is_runner_output(line)) {
         return Reading::Unreadable(format!(
             "test output `{}` is in a group titled as a step's script is",
-            Tainted::raw(line.trim())
+            line.trim()
         ));
     }
     let readings = [lein::read(&lines), nextest::read(&lines)];

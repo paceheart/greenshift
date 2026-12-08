@@ -751,6 +751,26 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_backfill_unreadable_log_is_named_with_its_text_escaped_once() {
+        // Runner output in a group titled as a step's script is, quoting
+        // a path with a backslash and a bell.
+        let log = "##[group]Run tests\n\
+                   Starting 1 test across 1 binary in C:\\w\u{7}\n\
+                   ##[endgroup]\n";
+        let mut told = Vec::new();
+        backfill(&OneLog(log), None, false, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        let [told] = told.as_slice() else {
+            panic!("one unreadable log: {told:?}");
+        };
+        assert!(told.contains(r"across 1 binary in C:\\w\u{7}`"), "{told}");
+    }
+
     /// A forge listing runs 1 and 2, each with one job whose log is a
     /// whole nextest run, that refuses run 2's jobs, as a rate limit does.
     struct RefusedPartway;
