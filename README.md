@@ -904,11 +904,11 @@ greenshift backfill --repo OWNER/REPO [--db PATH] [--dry-run] [--api-url URL]
 
 Records the test results that past GitHub Actions runs left behind, from
 before greenshift was there, as history runs. Nothing is re-run: for each
-completed run, oldest first, it reads the JUnit XML files in the run's
-artifacts, as `ingest` reads them, or, when they hold no test, each job's
-log, for `lein test` (clojure.test) or `cargo nextest run` output. It reads
-every run GitHub still lists, as far back as its logs and artifacts are
-kept (90 days by default); there is no option to read less.
+completed pushed run, oldest first, it reads the JUnit XML files in the
+run's artifacts, as `ingest` reads them, or, when they hold no test, each
+job's log, for `lein test` (clojure.test) or `cargo nextest run` output. It
+reads every run GitHub still lists, as far back as its logs and artifacts
+are kept (90 days by default); there is no option to read less.
 
 ```
 GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-run
@@ -916,10 +916,10 @@ GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-ru
 
 - Each run read is recorded as one run with source `backfill`, its commit
   and branch, and as files the jobs or artifact files it came from.
-- A run for a pull request (`pull_request`, `pull_request_target`,
-  `pull_request_review` or `pull_request_review_comment`, from a fork or
-  not) is skipped unread: history takes no pull request's results, as
-  `history publish` refuses them.
+- Only a run a push started (GitHub's `push` event) is read: history
+  takes only pushed runs, as `history publish` does. A run for any other
+  event (a pull request, a schedule, `workflow_dispatch`, `merge_group`,
+  `workflow_run`, a comment) is skipped unread, as `not a push`.
 - clojure.test names only failing tests, so a run read from `lein test`
   logs holds its failures and errors, and is partial; a green one names no
   test and is skipped. nextest names every test it ran.

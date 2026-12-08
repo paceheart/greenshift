@@ -3,9 +3,10 @@
 //!
 //! Every run the forge still lists is read, as far back as it keeps them;
 //! nothing shortens that, as greenshift does better with more history.
-//! Nothing is re-run: the results are what each run left behind. A run
-//! for a pull request is not read: history takes no pull request's
-//! results, as `history publish` refuses them. For each other completed
+//! Nothing is re-run: the results are what each run left behind. Only a
+//! run a push started is read: history takes only pushed runs, as
+//! `history publish` does, so a pull request's, a schedule's, a manual
+//! dispatch's or any other event's run is not. For each completed pushed
 //! run, in the order the runs were created:
 //!
 //! 1. its artifacts, for JUnit XML files in them, read as `ingest` reads
@@ -68,8 +69,9 @@ const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
 pub enum Skip {
     /// It was still running when listed.
     NotCompleted,
-    /// It ran for a pull request, whose results history does not take.
-    PullRequest,
+    /// No push started it: history takes only pushed runs, as `history
+    /// publish` does.
+    NotPushed,
     /// The store already holds it.
     AlreadyRecorded,
     /// The store holds a native run recorded inside it.
@@ -94,7 +96,7 @@ impl Skip {
     pub fn describe(self) -> &'static str {
         match self {
             Skip::NotCompleted => "not completed",
-            Skip::PullRequest => "for a pull request, whose results history does not take",
+            Skip::NotPushed => "not a push: history takes only pushed runs",
             Skip::AlreadyRecorded => "already recorded",
             Skip::RecordedNatively => "already recorded natively",
             Skip::NotBeforeNative => {
@@ -189,8 +191,8 @@ pub fn backfill(
             summary.skip(Skip::NotCompleted);
             continue;
         }
-        if run.pull_request {
-            summary.skip(Skip::PullRequest);
+        if !run.pushed {
+            summary.skip(Skip::NotPushed);
             continue;
         }
         let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&forge.run_identity(run)));
@@ -463,7 +465,7 @@ mod tests {
             attempt,
             commit: None,
             branch: None,
-            pull_request: false,
+            pushed: true,
             completed: true,
             created_at: format!("2026-10-0{id}T00:00:00Z"),
             updated_at: format!("2026-10-0{id}T00:10:00Z"),
@@ -574,15 +576,15 @@ mod tests {
     }
 
     #[test]
-    fn test_backfill_pull_request_run_is_skipped_unread() {
-        let pull_request = Run {
-            pull_request: true,
+    fn test_backfill_run_no_push_started_is_skipped_unread() {
+        let not_pushed = Run {
+            pushed: false,
             ..run(2, 1)
         };
-        let forge = Listed(vec![run(1, 1), pull_request]);
+        let forge = Listed(vec![run(1, 1), not_pushed]);
         let summary = backfill(&forge, None, false, |_| {}).unwrap();
         assert_eq!(summary.found, 2);
-        assert_eq!(summary.skipped.get(&Skip::PullRequest), Some(&1));
+        assert_eq!(summary.skipped.get(&Skip::NotPushed), Some(&1));
         assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
     }
 

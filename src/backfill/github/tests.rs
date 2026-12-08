@@ -139,7 +139,7 @@ fn listings_are_read_page_by_page_until_a_short_page() {
 }
 
 #[test]
-fn test_runs_for_a_pull_request_are_marked_by_their_event() {
+fn test_only_runs_of_a_push_event_are_marked_pushed() {
     let mut fake = Fake::default();
     fake.answers.insert(
         "/repos/acme/widgets/actions/runs?per_page=100&page=1".to_owned(),
@@ -150,28 +150,22 @@ fn test_runs_for_a_pull_request_are_marked_by_their_event() {
             {"id":4,"event":"pull_request_review"},
             {"id":5,"event":"pull_request_review_comment"},
             {"id":6,"event":"schedule"},
-            {"id":7}
+            {"id":7,"event":"workflow_dispatch"},
+            {"id":8,"event":"merge_group"},
+            {"id":9,"event":"workflow_run"},
+            {"id":10,"event":"issue_comment"},
+            {"id":11}
         ]}"#),
     );
     let forge = GitHub::new(fake, "acme/widgets".parse().unwrap(), "github.com");
-    let pull_requests: Vec<(u64, bool)> = forge
+    let pushed: Vec<u64> = forge
         .runs()
         .unwrap()
         .iter()
-        .map(|run| (run.id, run.pull_request))
+        .filter(|run| run.pushed)
+        .map(|run| run.id)
         .collect();
-    assert_eq!(
-        pull_requests,
-        [
-            (1, false),
-            (2, true),
-            (3, true),
-            (4, true),
-            (5, true),
-            (6, false),
-            (7, false)
-        ]
-    );
+    assert_eq!(pushed, [1]);
 }
 
 #[test]
@@ -248,4 +242,51 @@ fn the_token_goes_to_curl_on_stdin_never_on_its_command_line() {
         .unwrap()
         .config()
         .contains("Authorization"));
+}
+
+#[test]
+fn test_backfill_reads_only_pushed_runs() {
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?per_page=100&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":1,"event":"push","status":"completed","created_at":"2026-10-01T00:00:00Z"},
+            {"id":2,"event":"schedule","status":"completed","created_at":"2026-10-02T00:00:00Z"},
+            {"id":3,"event":"workflow_dispatch","status":"completed","created_at":"2026-10-03T00:00:00Z"},
+            {"id":4,"event":"pull_request","status":"completed","created_at":"2026-10-04T00:00:00Z"}
+        ]}"#),
+    );
+    for id in 1..=4 {
+        fake.answers.insert(
+            format!("/repos/acme/widgets/actions/runs/{id}/attempts/1/jobs?per_page=100&page=1"),
+            ok(r#"{"jobs":[]}"#),
+        );
+        fake.answers.insert(
+            format!("/repos/acme/widgets/actions/runs/{id}/artifacts?per_page=100&page=1"),
+            ok(r#"{"artifacts":[]}"#),
+        );
+    }
+    let forge = GitHub::new(fake, "acme/widgets".parse().unwrap(), "github.com");
+    let summary = crate::backfill::backfill(&forge, None, false, |_| {}).unwrap();
+    assert_eq!(summary.found, 4);
+    // Only the push run is read; it left nothing behind.
+    assert_eq!(
+        summary.skipped.get(&crate::backfill::Skip::NotPushed),
+        Some(&3)
+    );
+    assert_eq!(
+        summary.skipped.get(&crate::backfill::Skip::NoTestOutput),
+        Some(&1),
+        "{:?}",
+        summary.skipped
+    );
+    let asked = forge.transport.asked.borrow();
+    for id in 2..=4 {
+        assert!(
+            !asked
+                .iter()
+                .any(|request| request.contains(&format!("/runs/{id}/"))),
+            "run {id} was read: {asked:?}"
+        );
+    }
 }

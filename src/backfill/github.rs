@@ -182,15 +182,7 @@ impl<T: Transport> Forge for GitHub<T> {
                     attempt: run.get("run_attempt").and_then(Value::as_u64).unwrap_or(1),
                     commit: text(run, "head_sha").and_then(|sha| sha.parse::<CommitId>().ok()),
                     branch: text(run, "head_branch").filter(|branch| !branch.is_empty()),
-                    pull_request: matches!(
-                        text(run, "event").as_deref(),
-                        Some(
-                            "pull_request"
-                                | "pull_request_target"
-                                | "pull_request_review"
-                                | "pull_request_review_comment"
-                        )
-                    ),
+                    pushed: text(run, "event").as_deref() == Some("push"),
                     completed: text(run, "status").as_deref() == Some("completed"),
                     created_at: text(run, "created_at").unwrap_or_default(),
                     updated_at: text(run, "updated_at").unwrap_or_default(),
