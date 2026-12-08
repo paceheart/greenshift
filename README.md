@@ -1059,8 +1059,9 @@ completed.
   again skips it for the same reason without asking GitHub for anything,
   so a repository with more runs than one hour's rate limit can read is
   read over several backfills. A run whose test output was unreadable is
-  read again. A snapshot carries none of these notes, and a restore
-  empties them.
+  read again, and so is one noted by an older greenshift whose readers
+  read less (such as before artifacts' logs were read). A snapshot
+  carries none of these notes, and a restore empties them.
 - `--dry-run` reads every run not recorded or noted as skipped, and
   writes nothing. Either way backfill
   says how many runs it found, how many it could read, and why the rest

@@ -106,7 +106,7 @@ const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
 /// The version of what backfill reads a run with: its log readers and the
 /// JUnit it takes. A change that could read a run an earlier version
 /// skipped for good raises it, so those runs are read again.
-pub const READER: i64 = 1;
+pub const READER: i64 = 2;
 
 /// The endings, in any case, of the names of the artifact files backfill
 /// unpacks first, for JUnit XML. The README's Backfill section names them.
@@ -1913,6 +1913,21 @@ mod tests {
         let summary = backfill(&forge, None, false, |_| {}).unwrap();
         assert_eq!(*forge.downloaded.borrow(), [8, 9]);
         assert_eq!(summary.read, 1);
+    }
+
+    #[test]
+    fn test_backfill_run_noted_skipped_by_a_reader_before_shard_logs_is_read_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let forge = Sharded::new(Some(SHARDED_JOB), SHARD_LOGS);
+        let listed = run(1, 1);
+        let key = ReportKey::from_bytes(None, &keyed(&forge.run_identity(&listed)));
+        // Readers at version 1 read no artifact's logs.
+        store
+            .record_backfill_skip(key.digest(), 1, "no-test-output")
+            .unwrap();
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!((summary.read, summary.recorded), (1, 1));
+        assert_eq!(summary.skipped_total(), 0);
     }
 
     #[test]
