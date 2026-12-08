@@ -2,3 +2,4 @@
 //! `greenshift backfill` reads and writes.
 
 pub mod log;
+pub mod zip;
