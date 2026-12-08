@@ -388,3 +388,105 @@ fn curl_asks_forgejo_with_its_token_scheme() {
         Some(CurlError::Url)
     );
 }
+
+#[test]
+fn times_at_another_offset_are_moved_to_utc() {
+    // Forgejo writes times in its own zone (`DEFAULT_UI_LOCATION`, the
+    // server's by default): the same instants as UTC, and its unset time
+    // (the epoch) at that offset is unset too.
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":1,"status":"waiting","created":"2026-12-06T11:00:00+01:00",
+             "started":"1970-01-01T01:00:00+01:00","updated":"1969-12-31T19:00:00-05:00"},
+            {"id":2,"status":"waiting","created":"2026-12-31T19:30:00.250-05:00",
+             "started":"2027-01-01T00:30:01.250Z","updated":"2027-01-01T05:45:00+05:45"},
+            {"id":3,"status":"waiting","created":"2028-03-01T00:15:00+00:30",
+             "started":"yesterday"}
+        ],"total_count":3}"#),
+    );
+    let runs = fake_widgets(fake).runs().unwrap();
+    assert_eq!(runs[0].created_at, "2026-12-06T10:00:00Z");
+    assert_eq!(runs[0].started_at, "2026-12-06T10:00:00Z");
+    assert_eq!(runs[0].updated_at, "");
+    assert_eq!(runs[1].created_at, "2027-01-01T00:30:00.250Z");
+    assert_eq!(runs[1].started_at, "2027-01-01T00:30:01.250Z");
+    assert_eq!(runs[1].updated_at, "2027-01-01T00:00:00Z");
+    // Across a leap day; a time that is not RFC 3339 is kept as given.
+    assert_eq!(runs[2].created_at, "2028-02-29T23:45:00Z");
+    assert_eq!(runs[2].started_at, "yesterday");
+}
+
+/// A listing of one completed pushed run, 5, and the answers `jobs` and
+/// `run` give for its jobs and for the run itself.
+fn one_pushed_run(jobs: Response, run: Response) -> Forgejo<Fake> {
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[{"id":5,"event":"push","status":"success"}],"total_count":1}"#),
+    );
+    fake.answers
+        .insert("/repos/acme/widgets/actions/runs/5/jobs".to_owned(), jobs);
+    fake.answers
+        .insert("/repos/acme/widgets/actions/runs/5".to_owned(), run);
+    fake_widgets(fake)
+}
+
+fn status(status: u16) -> Response {
+    Response {
+        status,
+        body: Vec::new(),
+    }
+}
+
+#[test]
+fn a_run_deleted_after_it_was_listed_is_left_out() {
+    for gone in [404, 410] {
+        let forge = one_pushed_run(status(gone), status(gone));
+        assert_eq!(forge.runs().unwrap(), []);
+    }
+}
+
+#[test]
+fn a_jobs_listing_not_found_for_a_run_still_there_is_an_error() {
+    // A Forgejo with no jobs listing must not read as one with no runs.
+    let forge = one_pushed_run(status(404), ok(r#"{"id":5}"#));
+    let error = forge.runs().unwrap_err().to_string();
+    assert!(error.contains("/runs/5/jobs"), "{error}");
+    assert!(error.contains("HTTP 404"), "{error}");
+}
+
+#[test]
+fn a_refused_jobs_listing_is_an_error() {
+    let forge = one_pushed_run(status(500), status(404));
+    let error = forge.runs().unwrap_err().to_string();
+    assert!(error.contains("HTTP 500"), "{error}");
+}
+
+#[test]
+fn a_job_of_a_run_with_no_page_is_named_not_given_a_guessed_address() {
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
+        ok(r#"[{"id":40,"name":"test","attempt":1}]"#),
+    );
+    let forge = fake_widgets(fake);
+    let run = Run {
+        id: 5,
+        attempt: 1,
+        commit: None,
+        branch: None,
+        pushed: true,
+        completed: true,
+        created_at: String::new(),
+        started_at: String::new(),
+        updated_at: String::new(),
+        url: None,
+    };
+    let jobs = forge.jobs(&run).unwrap();
+    assert_eq!(
+        jobs[0].url,
+        "acme/widgets on forgejo.example.org: run 5 job 40"
+    );
+}
