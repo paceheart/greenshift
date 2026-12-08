@@ -387,4 +387,125 @@ mod tests {
         let cut = &archive[archive.len() / 3..];
         assert!(entries(cut, |_| true).is_err());
     }
+
+    /// Caps of `wanted` bytes in all, `entry` bytes a file and `entries`
+    /// entries listed.
+    fn caps(wanted: u64, entry: u64, entries: usize) -> Caps {
+        Caps {
+            wanted,
+            entry,
+            entries,
+        }
+    }
+
+    #[test]
+    fn test_entries_a_wanted_file_holding_more_than_the_entry_cap_is_refused() {
+        let megabyte = deflated(&vec![0; 1 << 20]);
+        let one = archive(&[("junit/a.xml", 8, &megabyte, 1 << 20)]);
+        assert_eq!(
+            entries_capped(&one, |_| true, caps(4 << 20, 1 << 19, 8)),
+            Err(ZipError::TooLarge(1 << 19))
+        );
+        assert_eq!(
+            entries_capped(&one, |_| true, caps(4 << 20, 1 << 20, 8)).unwrap()[0]
+                .bytes
+                .len(),
+            1 << 20
+        );
+        // A file not wanted is not held to it.
+        assert_eq!(
+            entries_capped(&one, |_| false, caps(4 << 20, 1 << 19, 8)),
+            Ok(Vec::new())
+        );
+    }
+
+    #[test]
+    fn test_entries_wanted_files_each_within_the_entry_cap_past_the_total_cap_are_refused() {
+        let kilobyte = deflated(&[0; 1 << 10]);
+        let files: Vec<(String, u16, &[u8], u32)> = (0..8)
+            .map(|n| (format!("junit/{n}.xml"), 8, &kilobyte[..], 1 << 10))
+            .collect();
+        let files: Vec<(&str, u16, &[u8], u32)> = files
+            .iter()
+            .map(|&(ref name, method, data, size)| (name.as_str(), method, data, size))
+            .collect();
+        let eight = archive(&files);
+        assert_eq!(
+            entries_capped(&eight, |_| true, caps(7 << 10, 1 << 10, 8)),
+            Err(ZipError::TooLarge(7 << 10))
+        );
+        assert_eq!(
+            entries_capped(&eight, |_| true, caps(8 << 10, 1 << 10, 8))
+                .unwrap()
+                .len(),
+            8
+        );
+    }
+
+    #[test]
+    fn test_entries_an_archive_listing_more_than_the_entry_count_cap_is_refused() {
+        let junit = b"<testsuites/>";
+        let four = archive(&[
+            ("junit/a.xml", 0, junit, 13),
+            ("junit/b.xml", 0, junit, 13),
+            ("build/app.bin", 0, b"binary", 6),
+            ("notes.txt", 0, b"notes", 5),
+        ]);
+        let xml = |name: &str| name.ends_with(".xml");
+        // Entries not wanted count too: listing them costs memory.
+        assert_eq!(
+            entries_capped(&four, xml, caps(1 << 20, 1 << 20, 3)),
+            Err(ZipError::TooMany(3))
+        );
+        assert_eq!(
+            entries_capped(&four, xml, caps(1 << 20, 1 << 20, 4))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn test_entries_a_file_recording_a_small_size_but_inflating_large_stops_at_it() {
+        // Eight megabytes recorded as one kilobyte, under every cap: read
+        // by the record, it is refused one byte past that.
+        let bomb = deflated(&vec![0; 8 << 20]);
+        let lying = archive(&[("junit/a.xml", 8, &bomb, 1 << 10)]);
+        assert_eq!(
+            entries_capped(&lying, |_| true, caps(1 << 20, 1 << 20, 8)),
+            Err(ZipError::Inflate)
+        );
+        // Recorded at its true size, the caps refuse it unread.
+        let honest = archive(&[("junit/a.xml", 8, &bomb, 8 << 20)]);
+        assert_eq!(
+            entries_capped(&honest, |_| true, caps(16 << 20, 1 << 20, 8)),
+            Err(ZipError::TooLarge(1 << 20))
+        );
+    }
+
+    #[test]
+    fn test_entries_wanted_files_of_their_own_names_sharing_one_stream_are_refused() {
+        // As files of one name sharing a stream are, but with names of
+        // their own, so the crate lists all four.
+        let mut stream = deflated(b"");
+        stream.resize(4096, 0);
+        let mut shared = archive(&[("junit/a.xml", 8, &stream, 0)]);
+        let end = shared.len() - 22;
+        let at = usize::try_from(u32_at(&shared, end + 16).unwrap()).unwrap();
+        let entry = shared[at..end].to_vec();
+        let mut tail = shared.split_off(end);
+        for letter in *b"bcd" {
+            let mut renamed = entry.clone();
+            renamed[46 + "junit/".len()] = letter;
+            shared.extend_from_slice(&renamed);
+        }
+        tail[8..12].copy_from_slice(&[4, 0, 4, 0]);
+        let directory_len = u32::try_from(4 * entry.len()).unwrap();
+        tail[12..16].copy_from_slice(&directory_len.to_le_bytes());
+        shared.extend_from_slice(&tail);
+        assert_eq!(entries(&shared, |_| true), Err(ZipError::Malformed));
+        // Wanting only one of them, it is read.
+        let one = entries(&shared, |name| name.ends_with("b.xml")).unwrap();
+        assert_eq!(one.len(), 1);
+    }
 }
