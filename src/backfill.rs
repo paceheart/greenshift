@@ -14,8 +14,8 @@
 //! 2. each job's log, for a test runner's output ([`log`]).
 //!
 //! An artifact the forge lists as larger than [`zip::MAX_WANTED`] bytes is
-//! not downloaded, as archives are read whole into memory: it is
-//! unreadable, as an archive over that cap would be.
+//! not downloaded, as archives are read whole into memory: it is named and
+//! counted unreadable, as an archive over that cap would be.
 //!
 //! A run with verdicts is recorded as one history run, with source
 //! [`SOURCE`], its commit and branch, and as `files` the jobs or artifact
@@ -23,6 +23,10 @@
 //! whole suite: a clojure.test log names only failing tests, and an
 //! unreadable log or artifact file leaves its tests out. An unreadable log
 //! is named, and never counted as green: none of its tests is recorded.
+//! An artifact over the cap makes a run partial only when nothing else in
+//! it gives verdicts, and then the run is not recorded at all; with
+//! verdicts from its other artifacts or logs, which say what ran, the run
+//! is as partial as they make it.
 //!
 //! It is recorded as started when its CI run attempt started (on GitHub,
 //! `run_started_at`, or `created_at` where a listing gives none), so
@@ -379,13 +383,17 @@ fn read_run(
         }
         // An archive is downloaded whole into memory, so one listed as
         // larger than the most its wanted files may hold is not downloaded
-        // at all, and is unreadable as an archive over that cap is.
+        // at all, and is unreadable as an archive over that cap is. It
+        // leaves the run partial only when nothing else in it gives
+        // verdicts, and then no run is recorded: a run is recorded only
+        // with verdicts from its other artifacts or logs, which say what
+        // ran, so it is as partial as they make it. Artifacts that size are
+        // most often a build's binaries, with no test output.
         if let Some(size) = artifact
             .size_in_bytes
             .filter(|&size| size > zip::MAX_WANTED)
         {
             any_unreadable = true;
-            junit.partial = true;
             tell(Event::Unreadable(&format!(
                 "{name}, artifact \"{}\": listed as {size} bytes, more than the {} read from an artifact; not downloaded",
                 artifact.name,
@@ -446,11 +454,12 @@ fn read_run(
         return Ok(Ok(junit));
     }
 
-    // An unreadable artifact's tests, left out, may be ones no log names.
+    // An unreadable artifact's tests, left out, may be ones no log names
+    // (one over the cap aside, as above).
     let mut logs = Verdicts {
         cases: Vec::new(),
         files: Vec::new(),
-        partial: any_unreadable,
+        partial: junit.partial,
     };
     for job in forge.jobs(run)? {
         let bytes = match forge.job_log(&job)? {
@@ -980,10 +989,14 @@ mod tests {
     }
 
     /// A forge listing one run with two artifacts, the first listed as
-    /// `size` bytes, the second with no size, and one job whose log is a
-    /// whole nextest run. It remembers which archives were downloaded.
+    /// `size` bytes, the second with no size, and one job. The second
+    /// artifact's archive is `archive` (gone when `None`), and the job's
+    /// log `log` (a whole nextest run, by default). It remembers which
+    /// archives were downloaded.
     struct ListedSize {
         size: u64,
+        archive: Option<Vec<u8>>,
+        log: Option<&'static str>,
         downloaded: std::cell::RefCell<Vec<u64>>,
     }
 
@@ -991,10 +1004,25 @@ mod tests {
         fn new(size: u64) -> Self {
             ListedSize {
                 size,
+                archive: None,
+                log: None,
                 downloaded: Default::default(),
             }
         }
     }
+
+    /// An artifact archive holding one JUnit file of three tests, and
+    /// files that are no test output.
+    fn junit_archive() -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("fixtures/backfill/github/repos/acme/widgets/actions/artifacts/3031/zip"),
+        )
+        .unwrap()
+    }
+
+    /// A job log holding no test runner's output.
+    const NO_TESTS: &str = "Compiling widgets v0.1.0\nFinished release profile\n";
 
     impl Forge for ListedSize {
         fn runs(&self) -> Result<Vec<Run>, ForgeError> {
@@ -1020,11 +1048,17 @@ mod tests {
             ])
         }
         fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
-            RefusedPartway.job_log(job)
+            match self.log {
+                Some(log) => OneLog(log).job_log(job),
+                None => RefusedPartway.job_log(job),
+            }
         }
         fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
             self.downloaded.borrow_mut().push(artifact.id);
-            Ok(Fetched::Gone)
+            Ok(match &self.archive {
+                Some(archive) => Fetched::Got(archive.clone()),
+                None => Fetched::Gone,
+            })
         }
         fn run_identity(&self, run: &Run) -> String {
             format!("{} {}", run.id, run.attempt)
@@ -1056,10 +1090,82 @@ mod tests {
                 && told.contains("268435456"),
             "{told}"
         );
-        // Read from its log, the run is partial: the artifact's tests,
-        // left out unread, may be others.
         assert_eq!(summary.recorded, 1);
-        assert!(store.history(&[]).unwrap().runs()[0].partial());
+    }
+
+    /// The one run `forge` backfills into a fresh store: whether it is
+    /// partial, and how many results it holds.
+    fn backfilled_one(forge: &dyn Forge) -> (bool, usize) {
+        let mut store = Store::open_in_memory().unwrap();
+        let summary = backfill(forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.recorded, 1, "{summary:?}");
+        let history = store.history(&[]).unwrap();
+        let [recorded] = history.runs() else {
+            panic!("one run recorded: {:?}", history.runs().len());
+        };
+        (recorded.partial(), recorded.results().len())
+    }
+
+    #[test]
+    fn test_backfill_run_whose_log_gives_verdicts_past_an_artifact_over_the_cap_is_not_partial() {
+        // The log names every test it ran: the artifact over the cap, a
+        // build's binary, say, leaves nothing out that it would name.
+        let forge = ListedSize::new(zip::MAX_WANTED + 1);
+        assert_eq!(backfilled_one(&forge), (false, 1));
+    }
+
+    #[test]
+    fn test_backfill_run_whose_junit_gives_verdicts_past_an_artifact_over_the_cap_is_not_partial() {
+        let forge = ListedSize {
+            archive: Some(junit_archive()),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        assert_eq!(backfilled_one(&forge), (false, 3));
+        assert_eq!(*forge.downloaded.borrow(), [9]);
+    }
+
+    #[test]
+    fn test_backfill_run_past_an_artifact_over_the_cap_is_partial_as_its_other_output_makes_it() {
+        // Another artifact unreadable: partial, as it would be with no
+        // artifact over the cap.
+        let forge = ListedSize {
+            archive: Some(b"not a zip".to_vec()),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        assert_eq!(backfilled_one(&forge), (true, 1));
+        // A clojure.test log, naming only failing tests: partial too.
+        let forge = ListedSize {
+            log: Some(
+                "lein test widgets.chain-test\n\n\
+                 FAIL in (links-snap) (chain_test.clj:9)\n\
+                 expected: 3\n  actual: 2\n\n\
+                 Ran 3 tests containing 3 assertions.\n1 failures, 0 errors.\n",
+            ),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        assert_eq!(backfilled_one(&forge), (true, 1));
+    }
+
+    #[test]
+    fn test_backfill_run_whose_only_test_output_would_be_an_artifact_over_the_cap_is_not_full() {
+        // Nothing else in the run gives verdicts: the artifact over the
+        // cap may have held all its tests, so no full run is recorded.
+        let forge = ListedSize {
+            log: Some(NO_TESTS),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let mut told = Vec::new();
+        let summary = backfill(&forge, Some(&mut store), true, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(summary.recorded, 0);
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+        assert!(store.history(&[]).unwrap().runs().is_empty());
     }
 
     #[test]

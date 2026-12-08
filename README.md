@@ -929,8 +929,12 @@ GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-ru
   recorded, so none counts as passing; the run's other jobs still are, as
   a partial run.
 - An artifact GitHub lists as over 256 MiB is not downloaded, as archives
-  are read whole into memory: it is named on stderr and counted unreadable,
-  so the run is partial (or skipped, if nothing else in it is readable).
+  are read whole into memory: it is named on stderr, with its listed size
+  and the cap, and counted unreadable. It makes the run partial only when
+  nothing else in the run gives verdicts, and then the run is skipped as
+  unreadable. When the run's other artifacts or logs give verdicts, they
+  say what ran, so the run is partial only if they make it so (a big build
+  binary uploaded every run still leaves full runs).
 - Each run is recorded as started when its GitHub run attempt started
   (`run_started_at`), so history orders it among the runs of its time,
   not as the newest.
