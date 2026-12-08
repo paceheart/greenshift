@@ -116,6 +116,7 @@ fn record_as(store: &mut Store, source: &str, partial: bool, cases: &[TestCase])
                 branch: None,
                 tag: None,
                 ci_run: None,
+                started_at: None,
             },
             cases,
         )
@@ -930,4 +931,64 @@ fn the_cover_after_the_split_is_poor_or_new() {
         run(confidence(50.0), 6),
         ["rich\t75.0\t50.0\ts\tx", "poor\t100.0\t100.0\ts\ty"]
     );
+}
+
+/// Record a run from `source` that started at `started_at`, as backfill
+/// records a CI run long after it ran.
+fn record_started(store: &mut Store, source: &str, started_at: &str, cases: &[TestCase]) {
+    store
+        .record_run(
+            &NewRun {
+                commit: None,
+                source,
+                files: &[],
+                partial: false,
+                branch: None,
+                tag: None,
+                ci_run: None,
+                started_at: Some(started_at),
+            },
+            cases,
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_run_backfilled_after_a_newer_run_is_not_the_newest() {
+    let mut store = Store::open_in_memory().unwrap();
+    record(&mut store, "ci", &fillers(10));
+    // Months before, the suite also had `gone`.
+    record_started(
+        &mut store,
+        "backfill",
+        "2026-01-01T00:00:00.000Z",
+        &with(fillers(10), &[t("gone", P, 10)]),
+    );
+    // The universe is the newest full run's: the native one, without `gone`.
+    let a = analysis(&store, &[]).unwrap();
+    assert!(
+        !a.tests().iter().any(|test| test.name().as_raw() == "gone"),
+        "{:?}",
+        a.tests()
+            .iter()
+            .map(|t| t.name().as_raw())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 2, 10));
+}
+
+#[test]
+fn a_run_backfilled_after_a_newer_run_is_not_judged_by_the_newer_suite_size() {
+    let mut store = Store::open_in_memory().unwrap();
+    record(&mut store, "ci", &fillers(10));
+    // Months before, the whole suite was three tests: a full run in its
+    // time, though under 90% of the suite run since.
+    record_started(
+        &mut store,
+        "backfill",
+        "2026-01-01T00:00:00.000Z",
+        &fillers(3),
+    );
+    let a = analysis(&store, &[]).unwrap();
+    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 2, 10));
 }

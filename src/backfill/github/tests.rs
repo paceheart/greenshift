@@ -72,6 +72,16 @@ fn runs_are_read_from_the_recording() {
 }
 
 #[test]
+fn a_run_starts_at_its_attempts_start_or_else_when_it_was_created() {
+    let runs = widgets().runs().unwrap();
+    let start = |id| &runs.iter().find(|run| run.id == id).unwrap().started_at;
+    // Attempt 2 at run 102 started after the run was created.
+    assert_eq!(start(102), "2026-10-03T09:20:01Z");
+    // Run 101's listing gives no start: when it was created.
+    assert_eq!(start(101), "2026-10-02T09:13:51Z");
+}
+
+#[test]
 fn jobs_are_those_of_the_runs_attempt() {
     let forge = widgets();
     let runs = forge.runs().unwrap();

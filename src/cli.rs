@@ -1292,6 +1292,12 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
         branch: git_ref.as_ref().and_then(GitRef::branch),
         tag: git_ref.as_ref().and_then(GitRef::tag),
         ci_run: ci_run.as_deref(),
+        // The time it is recorded. GitHub Actions puts no run start time in
+        // a job's environment, and recording makes no API call to ask, so
+        // the record time is the start known here: at most a job's length
+        // after the CI run started, and on the same clock as `ingested_at`.
+        // Only backfill, recording runs long after they ran, gives a start.
+        started_at: None,
     };
     let recorded = if let Some(keys) = &keys {
         match store.record_import(&run, keys, &cases)? {
@@ -1382,6 +1388,7 @@ pub fn import_rtptorrent(args: &RtptorrentArgs) -> anyhow::Result<()> {
             branch: None,
             tag: None,
             ci_run: None,
+            started_at: None,
         };
         match store.record_import(&run, &keys, job.cases())? {
             ImportAcknowledgement::Recorded(run) => {

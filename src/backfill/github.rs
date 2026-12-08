@@ -185,6 +185,12 @@ impl<T: Transport> Forge for GitHub<T> {
                     pushed: text(run, "event").as_deref() == Some("push"),
                     completed: text(run, "status").as_deref() == Some("completed"),
                     created_at: text(run, "created_at").unwrap_or_default(),
+                    // A re-run attempt starts after its run was created:
+                    // its own start is when its tests ran.
+                    started_at: text(run, "run_started_at")
+                        .filter(|start| !start.is_empty())
+                        .or_else(|| text(run, "created_at"))
+                        .unwrap_or_default(),
                     updated_at: text(run, "updated_at").unwrap_or_default(),
                 })
             })

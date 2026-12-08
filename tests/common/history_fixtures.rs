@@ -31,6 +31,7 @@ pub fn record_on(path: &Path, source: &str, branch: &str) {
                 branch: Some(branch),
                 tag: None,
                 ci_run: None,
+                started_at: None,
             },
             std::iter::empty(),
         )

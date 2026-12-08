@@ -20,6 +20,10 @@
 //! unreadable log or artifact file leaves its tests out. An unreadable log
 //! is named, and never counted as green: none of its tests is recorded.
 //!
+//! It is recorded as started when its CI run attempt started (on GitHub,
+//! `run_started_at`, or `created_at` where a listing gives none), so
+//! history orders it among the runs of its time rather than as the newest.
+//!
 //! The run is keyed by the forge run's identity (on GitHub, its id and
 //! attempt), recorded as its one report membership, so backfilling again,
 //! or after the runs went through `history publish` and `restore`,
@@ -225,6 +229,11 @@ pub fn backfill(
         let Some(store) = store.as_deref_mut().filter(|_| write) else {
             continue;
         };
+        // When its CI run started, so history orders it among the runs of
+        // its time, not as the newest. Only a time the forge gives in some
+        // other form than UTC RFC 3339 (GitHub gives none) falls back to
+        // the time it is recorded.
+        let started_at = store_time(&run.started_at).or_else(|| store_time(&run.created_at));
         let new_run = NewRun {
             commit: run.commit.as_ref(),
             source: SOURCE,
@@ -233,6 +242,7 @@ pub fn backfill(
             branch: run.branch.as_deref(),
             tag: None,
             ci_run: None,
+            started_at: started_at.as_deref(),
         };
         match store.record_import(&new_run, &ReportKeySet::new([key])?, &verdicts.cases)? {
             ImportAcknowledgement::Recorded(_) => summary.recorded += 1,
@@ -286,6 +296,18 @@ pub fn ci_run(identity: &str) -> String {
     ReportKey::from_bytes(None, &keyed(identity))
         .digest()
         .to_owned()
+}
+
+/// An RFC 3339 time in UTC, as the store writes its times:
+/// `YYYY-MM-DDTHH:MM:SS.sssZ`, the fraction cut to milliseconds; `None`
+/// for anything [`utc_second`] does not read.
+fn store_time(time: &str) -> Option<String> {
+    let second = utc_second(time)?;
+    let fraction = time[second.len()..].strip_prefix('.').map_or("", |rest| {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        &rest[..digits.min(3)]
+    });
+    Some(format!("{second}.{fraction:0<3}Z"))
 }
 
 /// Whether `run` finished (last changed; when the forge gives no such
@@ -494,6 +516,7 @@ mod tests {
             pushed: true,
             completed: true,
             created_at: format!("2026-10-0{id}T00:00:00Z"),
+            started_at: format!("2026-10-0{id}T00:01:00Z"),
             updated_at: format!("2026-10-0{id}T00:10:00Z"),
         }
     }
@@ -619,6 +642,7 @@ mod tests {
                         branch: None,
                         tag: None,
                         ci_run: Some(&digest),
+                        started_at: None,
                     },
                     &[],
                 )
@@ -868,6 +892,70 @@ mod tests {
         // out unread, may be others.
         assert_eq!(recorded.results().len(), 1);
         assert!(recorded.partial());
+    }
+
+    #[test]
+    fn test_backfill_run_is_recorded_as_started_when_its_ci_run_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        // Recorded natively first, at the time it is recorded.
+        store
+            .record_run(
+                &NewRun {
+                    commit: None,
+                    source: "nextest",
+                    files: &[],
+                    partial: false,
+                    branch: None,
+                    tag: None,
+                    ci_run: None,
+                    started_at: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let summary =
+            backfill(&UnreadableArtifactWholeLog, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.recorded, 1);
+        let started: Vec<(String, String)> = rusqlite::Connection::open(&path)
+            .unwrap()
+            .prepare("SELECT source, started_at FROM runs WHERE source = 'backfill'")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            started,
+            [("backfill".to_owned(), "2026-10-01T00:01:00.000Z".to_owned())]
+        );
+        // Started long before the native run, it is not the newest.
+        let history = store.history(&[]).unwrap();
+        assert_eq!(
+            history
+                .runs()
+                .iter()
+                .map(|run| run.source())
+                .collect::<Vec<_>>(),
+            ["backfill", "nextest"]
+        );
+    }
+
+    #[test]
+    fn test_store_time_writes_a_utc_time_as_the_store_does() {
+        for (time, stored) in [
+            ("2026-10-03T09:13:52Z", Some("2026-10-03T09:13:52.000Z")),
+            ("2026-10-03T09:13:52.5Z", Some("2026-10-03T09:13:52.500Z")),
+            (
+                "2026-10-03T09:13:52.123456+00:00",
+                Some("2026-10-03T09:13:52.123Z"),
+            ),
+            ("2026-10-03T09:13:52+02:00", None),
+            ("", None),
+        ] {
+            assert_eq!(store_time(time).as_deref(), stored, "{time}");
+        }
     }
 
     #[test]

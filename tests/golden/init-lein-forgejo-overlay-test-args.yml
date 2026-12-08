@@ -4,7 +4,7 @@
 # Give it the same --setup, --project-dir and --test-args-file too, or the new
 # workflow goes without them.
 # Upgrade every writer and trusted publisher sharing this history together:
-# schema-6 stores need schema-6-capable binaries in both jobs. Tag/checksum
+# schema-7 stores need schema-7-capable binaries in both jobs. Tag/checksum
 # validation does not establish schema support. Never strip report memberships
 # or replace the publisher with a binary built by the test job.
 #

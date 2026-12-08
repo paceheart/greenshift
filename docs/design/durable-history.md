@@ -374,12 +374,13 @@ warning dumps suites, test names, paths or raw report contents. This is not a
 durable pending-delivery guarantee: a re-run of a failed publish leaves an
 excluded group out again, and its eventual recovery is separate work.
 
-Every writer-opened store and exported snapshot uses schema 6 (5 added report
-memberships, 6 the Actions run attempt a run was recorded in), even for unkeyed
+Every writer-opened store and exported snapshot uses schema 7 (5 added report
+memberships, 6 the Actions run attempt a run was recorded in, 7 when each run
+started, which orders history), even for unkeyed
 executions. Read-only opens and export do not migrate their input. Upgrade all
 writers/importers/runners and trusted publishers sharing a store/ref together.
 Generated workflows use one release/checksum pin for both jobs; regenerating with
-`--force` updates them together. A stale or downgraded pin older than schema 6 can leave CI
+`--force` updates them together. A stale or downgraded pin older than schema 7 can leave CI
 green while warning `unsupported snapshot schema version` and
 `History was not published`; its publisher emits no OID and that run's artifact
 has no automatic recovery. Move forward to compatible binaries, never strip

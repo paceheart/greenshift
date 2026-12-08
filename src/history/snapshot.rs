@@ -54,6 +54,7 @@ struct RunMetadataBuilder {
     branch: Option<FrozenText>,
     tag: Option<FrozenText>,
     ci_run: Option<FrozenText>,
+    started_at: FrozenText,
 }
 
 impl RunMetadataBuilder {
@@ -67,6 +68,7 @@ impl RunMetadataBuilder {
             branch: metadata.branch().cloned(),
             tag: metadata.tag().cloned(),
             ci_run: metadata.ci_run().cloned(),
+            started_at: metadata.started_at().clone(),
         }
     }
 
@@ -81,6 +83,7 @@ impl RunMetadataBuilder {
             self.tag,
         )
         .with_ci_run(self.ci_run)
+        .with_started_at(self.started_at)
     }
 }
 
@@ -281,17 +284,23 @@ fn load_runs(
     }
     let tests = dictionary.freeze();
     let mut runs = BTreeMap::new();
+    // A run from before schema 7 started, as far as is known, when it was
+    // recorded: read as if migrated, so a run keeps one identity's contents
+    // whichever schema it is read at.
     let run_sql = match version {
-        1 => "SELECT id,commit_sha,source,ingested_at,0,NULL,NULL,NULL,NULL FROM runs ORDER BY id",
-        2 => "SELECT id,commit_sha,source,ingested_at,partial,NULL,NULL,NULL,NULL FROM runs ORDER BY id",
+        1 => "SELECT id,commit_sha,source,ingested_at,0,NULL,NULL,NULL,NULL,ingested_at FROM runs ORDER BY id",
+        2 => "SELECT id,commit_sha,source,ingested_at,partial,NULL,NULL,NULL,NULL,ingested_at FROM runs ORDER BY id",
         3 => {
-            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,NULL,NULL FROM runs ORDER BY id"
+            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,NULL,NULL,ingested_at FROM runs ORDER BY id"
         }
         4 | 5 => {
-            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id,NULL FROM runs ORDER BY id"
+            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id,NULL,ingested_at FROM runs ORDER BY id"
+        }
+        6 => {
+            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run,ingested_at FROM runs ORDER BY id"
         }
         _ => {
-            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run FROM runs ORDER BY id"
+            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run,coalesce(started_at,ingested_at) FROM runs ORDER BY id"
         }
     };
     let mut stmt = conn.prepare(run_sql)?;
@@ -311,6 +320,7 @@ fn load_runs(
             branch: optional_text(row, 5)?,
             tag: optional_text(row, 6)?,
             ci_run: optional_text(row, 8)?,
+            started_at: frozen_text(row, 9)?,
         };
         if id <= 0
             || ![0, 1].contains(&metadata.partial)
@@ -520,7 +530,7 @@ fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
     });
     for run in chronological {
         let metadata = run.metadata();
-        conn.execute("INSERT INTO runs(commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![metadata.commit().map(FrozenText::as_str),metadata.source().as_str(),metadata.at().as_str(),metadata.partial(),metadata.branch().map(FrozenText::as_str),metadata.tag().map(FrozenText::as_str),metadata.history_id().as_str(),metadata.ci_run().map(FrozenText::as_str)])?;
+        conn.execute("INSERT INTO runs(commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run,started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![metadata.commit().map(FrozenText::as_str),metadata.source().as_str(),metadata.at().as_str(),metadata.partial(),metadata.branch().map(FrozenText::as_str),metadata.tag().map(FrozenText::as_str),metadata.history_id().as_str(),metadata.ci_run().map(FrozenText::as_str),metadata.started_at().as_str()])?;
         let id = conn.last_insert_rowid();
         for report in run.reports().as_slice() {
             conn.execute("INSERT INTO report_memberships(run_id,namespace,fingerprint_version,digest) VALUES (?1,?2,?3,?4)", params![id,report.namespace(),report.version(),report.digest()])?;
@@ -841,6 +851,7 @@ mod import_tests {
                     branch: None,
                     tag: None,
                     ci_run: None,
+                    started_at: None,
                 },
                 &keys,
                 &cases,
@@ -952,6 +963,7 @@ mod import_tests {
                     branch: None,
                     tag: None,
                     ci_run: None,
+                    started_at: None,
                 },
                 report.cases(),
             )
@@ -1094,6 +1106,7 @@ mod import_tests {
                     branch: None,
                     tag: None,
                     ci_run: None,
+                    started_at: None,
                 },
                 std::iter::empty(),
             )
@@ -1272,6 +1285,35 @@ mod import_tests {
         }
     }
 
+    /// A backfilled run's start goes through a snapshot and its delta, so
+    /// history keeps its order after a publish and restore.
+    #[test]
+    fn test_snapshot_and_snapshot_run_carry_the_runs_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let whole = dir.path().join("whole");
+        let delta = dir.path().join("delta");
+        let started = "2026-01-01T00:00:00.000Z";
+        record(&db, &[A]);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE runs SET started_at=?1 WHERE id=1", [started])
+            .unwrap();
+        let id: String = conn
+            .query_row("SELECT history_id FROM runs WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        snapshot(&db, &whole).unwrap();
+        snapshot_run(&db, &id, &delta).unwrap();
+        for output in [&whole, &delta] {
+            validate(output).unwrap();
+            let stored: String = Connection::open(output)
+                .unwrap()
+                .query_row("SELECT started_at FROM runs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stored, started);
+        }
+    }
+
     #[test]
     fn test_snapshot_run_merges_into_history_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1313,6 +1355,7 @@ mod import_tests {
                         branch: None,
                         tag: None,
                         ci_run: None,
+                        started_at: None,
                     },
                     std::iter::empty(),
                 )
@@ -1374,6 +1417,7 @@ mod import_tests {
                     branch: None,
                     tag: None,
                     ci_run: None,
+                    started_at: None,
                 },
                 &cases,
             )
@@ -2050,6 +2094,7 @@ mod tests {
                     "tag",
                     "history_id",
                     "ci_run",
+                    "started_at",
                 ],
             ),
             ("tests", vec!["id", "suite", "name"]),
