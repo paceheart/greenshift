@@ -312,8 +312,12 @@ impl Curl {
     }
 
     /// curl's arguments for GETting `request` into `out`; nothing secret.
+    /// `--disable` comes first, so curl reads no `.curlrc`: one there could
+    /// turn a 404 into a failure (`fail`) or print the token's header
+    /// (`verbose`) into an error message.
     fn args(&self, request: &str, out: &Path) -> Vec<std::ffi::OsString> {
         let mut args: Vec<std::ffi::OsString> = [
+            "--disable",
             "--silent",
             "--show-error",
             "--location",

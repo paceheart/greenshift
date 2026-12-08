@@ -201,6 +201,9 @@ fn the_token_goes_to_curl_on_stdin_never_on_its_command_line() {
         args.last().unwrap(),
         "https://api.github.com/repos/acme/widgets/actions/runs"
     );
+    // Only as curl's first argument does --disable keep it from reading a
+    // .curlrc.
+    assert_eq!(args.first().unwrap(), "--disable");
     assert!(curl
         .config()
         .contains(&format!("header = \"Authorization: Bearer {secret}\"")));
