@@ -48,6 +48,14 @@
 //! run listed with no start of its own is not taken as started when it
 //! was created for this: a re-run not yet started would read the same.
 //!
+//! A run read and skipped for good (its output named no test or showed
+//! none ran, it left no test output, or its logs and artifacts expired)
+//! is noted in the store by the same identity, with [`READER`], and a
+//! later backfill skips it for that reason without fetching anything, so
+//! a repository whose runs take more than one rate limit window to read
+//! is read across several backfills. A run whose test output was
+//! unreadable is read again, as a later greenshift may read it.
+//!
 //! Nor is a run recorded that greenshift already recorded natively, by
 //! `ingest` or `run` inside it:
 //!
@@ -89,6 +97,11 @@ pub const SOURCE: &str = "backfill";
 /// The prefix of the bytes a backfilled run's key is the digest of, so it
 /// never equals the key of a report file's bytes.
 const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
+
+/// The version of what backfill reads a run with: its log readers and the
+/// JUnit it takes. A change that could read a run an earlier version
+/// skipped for good raises it, so those runs are read again.
+pub const READER: i64 = 1;
 
 /// Why a run was not recorded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -143,6 +156,31 @@ impl Skip {
             Skip::Expired => "logs and artifacts expired",
             Skip::NoTestOutput => "no test output",
         }
+    }
+
+    /// What the store notes, for a run skipped for good after reading it,
+    /// and `None` for any other skip: one decided before reading, which
+    /// costs nothing to decide again, or an unreadable one.
+    fn noted(self) -> Option<&'static str> {
+        match self {
+            Skip::NoneNamed => Some("none-named"),
+            Skip::NoneRan => Some("none-ran"),
+            Skip::Expired => Some("expired"),
+            Skip::NoTestOutput => Some("no-test-output"),
+            _ => None,
+        }
+    }
+
+    /// The skip the store noted as `noted`, if this greenshift knows it.
+    fn from_noted(noted: &str) -> Option<Skip> {
+        [
+            Skip::NoneNamed,
+            Skip::NoneRan,
+            Skip::Expired,
+            Skip::NoTestOutput,
+        ]
+        .into_iter()
+        .find(|skip| skip.noted() == Some(noted))
     }
 }
 
@@ -273,10 +311,22 @@ pub fn backfill(
                 continue;
             }
         }
+        if let Some(store) = store.as_deref() {
+            let noted = store.backfill_skip(key.digest(), READER)?;
+            if let Some(why) = noted.as_deref().and_then(Skip::from_noted) {
+                summary.skip(why);
+                continue;
+            }
+        }
         let verdicts = match read_run(forge, run, &mut tell)? {
             Ok(verdicts) => verdicts,
             Err(why) => {
                 summary.skip(why);
+                if let (Some(noted), Some(store)) =
+                    (why.noted(), store.as_deref_mut().filter(|_| write))
+                {
+                    store.record_backfill_skip(key.digest(), READER, noted)?;
+                }
                 continue;
             }
         };
@@ -951,6 +1001,81 @@ mod tests {
             ),
             [Skip::NoneNamed]
         );
+    }
+
+    /// A forge listing run 1, whose one job's log is a green `lein test`,
+    /// and run 2, whose one job's log is cut off before lein's summary;
+    /// it notes the run of every job, artifact or log asked for.
+    #[derive(Default)]
+    struct Counted(std::cell::RefCell<Vec<u64>>);
+
+    impl Forge for Counted {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1), run(2, 1)])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            self.0.borrow_mut().push(run.id);
+            Ok(vec![Job {
+                id: run.id,
+                name: Tainted::raw("test"),
+                url: format!("https://forge.example/job/{}", run.id),
+            }])
+        }
+        fn artifacts(&self, run: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            self.0.borrow_mut().push(run.id);
+            Ok(Vec::new())
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            self.0.borrow_mut().push(job.id);
+            let log = match job.id {
+                1 => "lein test a.b-test\n\nRan 4 tests containing 9 assertions.\n0 failures, 0 errors.\n",
+                _ => "lein test a.b-test\nlein test :only a.b-test/adds\nFAIL in (adds) (b_test.clj:3)\n",
+            };
+            Ok(Fetched::Got(log.as_bytes().to_vec()))
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "counted".to_owned()
+        }
+    }
+
+    impl Counted {
+        /// The runs asked about since the last call.
+        fn asked(&self) -> Vec<u64> {
+            let mut asked = self.0.take();
+            asked.dedup();
+            asked
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_skipped_after_reading_is_not_read_again() {
+        let forge = Counted::default();
+        let mut store = Store::open_in_memory().unwrap();
+        let skipped = |summary: Summary| summary.skipped.into_iter().collect::<Vec<_>>();
+        let both = [(Skip::Unreadable, 1), (Skip::NoneNamed, 1)];
+
+        // A dry run remembers nothing.
+        let summary = backfill(&forge, Some(&mut store), false, |_| {}).unwrap();
+        assert_eq!(skipped(summary), both);
+        assert_eq!(forge.asked(), [1, 2]);
+
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(skipped(summary), both);
+        assert_eq!(forge.asked(), [1, 2]);
+
+        // Run 1's green log is not fetched again, and is skipped for the
+        // reason it was; run 2's unreadable log is, as a later greenshift
+        // may read it.
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.found, 2);
+        assert_eq!(skipped(summary), both);
+        assert_eq!(forge.asked(), [2]);
     }
 
     #[test]
