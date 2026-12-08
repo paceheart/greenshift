@@ -8,7 +8,9 @@
 //! passed over unread. Directory entries are left out. The files wanted
 //! may hold at most [`MAX_WANTED`] bytes between them, by the sizes the
 //! archive records, so a small archive cannot ask for more memory than
-//! that, however its entries inflate or share their data.
+//! that, however its entries inflate or share their data; and their data
+//! may take no more bytes between them than the archive holds, so no
+//! share of it is decoded over and over.
 
 use std::io::Read;
 
@@ -75,6 +77,7 @@ fn entries_within(
     let mut at = offset as usize;
     let mut entries = Vec::new();
     let mut held = 0u64;
+    let mut stored = 0u64;
     for _ in 0..count {
         if u32_at(archive, at) != Some(DIRECTORY_ENTRY) {
             return Err(ZipError::Malformed);
@@ -106,6 +109,12 @@ fn entries_within(
         held += u64::from(size);
         if held > most {
             return Err(ZipError::TooLarge(most));
+        }
+        // Files of their own hold no more data between them than the
+        // archive does; ones sharing data would have it decoded again.
+        stored += u64::from(compressed);
+        if stored > archive.len() as u64 {
+            return Err(ZipError::Malformed);
         }
         let local = local as usize;
         if u32_at(archive, local) != Some(LOCAL_HEADER) {
@@ -266,6 +275,31 @@ mod tests {
             entries(&claimed, |_| true),
             Err(ZipError::TooLarge(MAX_WANTED))
         );
+    }
+
+    #[test]
+    fn test_entries_wanted_files_sharing_one_stream_past_the_archive_are_refused() {
+        // A stream inflating to nothing, recorded as 4096 bytes of data:
+        // four files naming it claim more data than the archive holds.
+        let mut stream = deflated(b"");
+        stream.resize(4096, 0);
+        let mut shared = archive(&[("junit/a.xml", 8, &stream, 0)]);
+        // Repeat its directory entry, each copy naming the one stream.
+        let end = shared.len() - 22;
+        let at = usize::try_from(u32_at(&shared, end + 16).unwrap()).unwrap();
+        let entry = shared[at..end].to_vec();
+        let mut tail = shared.split_off(end);
+        for _ in 0..3 {
+            shared.extend_from_slice(&entry);
+        }
+        tail[8..12].copy_from_slice(&[4, 0, 4, 0]);
+        let directory_len = u32::try_from(4 * entry.len()).unwrap();
+        tail[12..16].copy_from_slice(&directory_len.to_le_bytes());
+        shared.extend_from_slice(&tail);
+        assert_eq!(entries(&shared, |_| true), Err(ZipError::Malformed));
+        // One file naming it is read.
+        let one = archive(&[("junit/a.xml", 8, &stream, 0)]);
+        assert_eq!(entries(&one, |_| true).unwrap()[0].bytes, b"");
     }
 
     #[test]
