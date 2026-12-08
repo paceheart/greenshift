@@ -16,10 +16,12 @@
 //!   (they are moved to UTC); the Unix epoch is unset.
 //! - It was pushed when both `event` and `trigger_event` (if given) are
 //!   `push`.
-//! - A listing pages by `limit` and `page`, and gives `total_count`.
-//!   Forgejo gives no more than its `MAX_RESPONSE_ITEMS` a page whatever
-//!   the `limit` asked, so a short page is not the last: the listing is
-//!   read until it holds `total_count` runs, or a page is empty.
+//! - A listing (the runs, a run's artifacts) pages by `limit` and `page`,
+//!   and gives `total_count` (the runs do; the artifacts only as a
+//!   header). Forgejo gives no more than its `MAX_RESPONSE_ITEMS` a page
+//!   whatever the `limit` asked, so a short page is not the last: a
+//!   listing is read until it holds `total_count` items, or a page is
+//!   empty.
 //! - A run's jobs are a bare list, each with the `attempt` it is at, and
 //!   no link of its own: a job is seen on its run's page, at its place in
 //!   the list (`/actions/runs/N/jobs/I`). The run attempt is the latest
@@ -27,7 +29,7 @@
 //!   itself not found) is left out.
 //! - A run's artifacts are a bare list (as Forgejo v16 answers) or under
 //!   `artifacts` (as Forgejo's API documentation gives them); both are
-//!   read.
+//!   read, page by page, as the runs are.
 //!
 //! A run attempt's identity is the one a native run recorded inside it
 //! keeps ([`github::actions_run_identity`]): Forgejo's runner sets
@@ -86,45 +88,45 @@ impl<T: Transport> Forgejo<T> {
         items(request, self.json(request)?, key)
     }
 
-    /// Every run the repository lists, page by page, until `total_count`
-    /// runs are listed or a page is empty. A page listing only runs listed
-    /// before is an error: read on, it would be read forever.
-    fn listed_runs(&self) -> Result<Vec<Value>, ForgeError> {
-        let path = format!("/repos/{}/actions/runs", self.repo);
-        let mut runs = Vec::new();
+    /// Every item the listing at `path` holds (a bare list, or the list
+    /// under `key`), page by page, until `total_count` items are listed,
+    /// where the listing gives one, or a page is empty. A page listing
+    /// only items listed before is an error: read on, it would be read
+    /// forever.
+    fn listed(&self, path: &str, key: &str) -> Result<Vec<Value>, ForgeError> {
+        let mut all = Vec::new();
         let mut seen = HashSet::new();
         for page in 1.. {
             let request = format!("{path}?limit={}&page={page}", self.limit);
-            let mut answer = self.json(&request)?;
+            let answer = self.json(&request)?;
             let total = answer.get("total_count").and_then(Value::as_u64);
-            let Some(Value::Array(found)) = answer.get_mut("workflow_runs").map(Value::take) else {
-                return Err(answer_error(&request, "no `workflow_runs` list"));
-            };
+            let found = items(&request, answer, key)?;
             if found.is_empty() {
                 break;
             }
             let mut new = false;
-            for run in &found {
-                new |= seen.insert(id(run, &request)?);
+            for item in &found {
+                new |= seen.insert(id(item, &request)?);
             }
             if !new {
                 return Err(answer_error(
                     &request,
-                    "the page lists only runs listed before",
+                    "the page lists only items listed before",
                 ));
             }
-            runs.extend(found);
+            all.extend(found);
             if total.is_some_and(|total| seen.len() as u64 >= total) {
                 break;
             }
         }
-        Ok(runs)
+        Ok(all)
     }
 
     /// The run's latest attempt: its jobs' latest; `None` when the run is
     /// gone (deleted since it was listed). A jobs listing that is not
     /// found for a run the forge still has is an error, not a run gone:
-    /// a Forgejo with no such listing would otherwise read no run.
+    /// a Forgejo with no such listing would otherwise read no run. When
+    /// the run cannot be asked for either, that refusal is the error.
     fn attempt(&self, run: &Run) -> Result<Option<u64>, ForgeError> {
         let request = self.jobs_request(run);
         let response = self.transport.get(&request)?;
@@ -132,7 +134,12 @@ impl<T: Transport> Forgejo<T> {
             let run_request = format!("/repos/{}/actions/runs/{}", self.repo, run.id);
             return match self.transport.get(&run_request)?.status {
                 404 | 410 => Ok(None),
-                _ => Err(status_error(&request, response.status)),
+                200 => Err(ForgeError::Status {
+                    request,
+                    status: response.status,
+                    hint: " (the run is there, but this Forgejo lists no jobs for it)",
+                }),
+                status => Err(status_error(&run_request, status)),
             };
         }
         Ok(Some(
@@ -363,7 +370,7 @@ impl<T: Transport> Forge for Forgejo<T> {
     fn runs(&self) -> Result<Vec<Run>, ForgeError> {
         let request = format!("/repos/{}/actions/runs", self.repo);
         let mut runs = Vec::new();
-        for item in self.listed_runs()? {
+        for item in self.listed(&request, "workflow_runs")? {
             let mut run = run(&item, &request)?;
             // Only a run backfill reads needs its attempt asked for.
             if run.completed && run.pushed {
@@ -402,7 +409,7 @@ impl<T: Transport> Forge for Forgejo<T> {
 
     fn artifacts(&self, run: &Run) -> Result<Vec<Artifact>, ForgeError> {
         let request = format!("/repos/{}/actions/runs/{}/artifacts", self.repo, run.id);
-        self.items(&request, "artifacts")?
+        self.listed(&request, "artifacts")?
             .iter()
             .map(|artifact| {
                 Ok(Artifact {

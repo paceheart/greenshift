@@ -309,6 +309,51 @@ fn artifacts_are_read_as_a_bare_list_or_under_artifacts() {
 }
 
 #[test]
+fn artifacts_are_read_page_by_page_until_a_page_is_empty() {
+    // Forgejo pages a run's artifacts too, at its DEFAULT_PAGING_NUM
+    // (30) when no limit is asked, and tells the total only in a header:
+    // read once, a run that uploaded more would lose its oldest.
+    let mut fake = Fake::default();
+    let path = "/repos/acme/widgets/actions/runs/5/artifacts";
+    let page = |ids: &[u64]| {
+        let artifacts: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"id":{id},"name":"junit-{id}","expired":false}}"#))
+            .collect();
+        ok(&format!("[{}]", artifacts.join(",")))
+    };
+    // Asked with no page, Forgejo answers its first.
+    fake.answers.insert(path.to_owned(), page(&[3, 2]));
+    fake.answers
+        .insert(format!("{path}?limit=2&page=1"), page(&[3, 2]));
+    fake.answers
+        .insert(format!("{path}?limit=2&page=2"), page(&[1]));
+    fake.answers
+        .insert(format!("{path}?limit=2&page=3"), page(&[]));
+    let forge = fake_widgets(fake).with_limit(2);
+    let run = Run {
+        id: 5,
+        attempt: 1,
+        commit: None,
+        branch: None,
+        pushed: true,
+        completed: true,
+        created_at: String::new(),
+        started_at: String::new(),
+        updated_at: String::new(),
+        url: None,
+    };
+    let ids: Vec<u64> = forge
+        .artifacts(&run)
+        .unwrap()
+        .iter()
+        .map(|artifact| artifact.id)
+        .collect();
+    assert_eq!(ids, [3, 2, 1]);
+    assert_eq!(forge.transport.asked.borrow().len(), 3);
+}
+
+#[test]
 fn a_job_log_is_read_and_one_the_forge_no_longer_keeps_is_gone() {
     let forge = widgets();
     let job = |id| Job {
@@ -455,6 +500,20 @@ fn a_jobs_listing_not_found_for_a_run_still_there_is_an_error() {
     let error = forge.runs().unwrap_err().to_string();
     assert!(error.contains("/runs/5/jobs"), "{error}");
     assert!(error.contains("HTTP 404"), "{error}");
+    // Not the hint for a repository that is not there: it was listed.
+    assert!(!error.contains("no such repository"), "{error}");
+    assert!(error.contains("lists no jobs"), "{error}");
+}
+
+#[test]
+fn a_run_that_cannot_be_asked_for_while_its_jobs_are_not_found_is_that_refusal() {
+    // The jobs' 404 would be read as the repository missing; the run's
+    // own refusal says what happened.
+    let forge = one_pushed_run(status(404), status(403));
+    let error = forge.runs().unwrap_err().to_string();
+    assert!(error.contains("/runs/5:"), "{error}");
+    assert!(error.contains("HTTP 403"), "{error}");
+    assert!(!error.contains("HTTP 404"), "{error}");
 }
 
 #[test]
