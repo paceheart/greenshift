@@ -928,6 +928,12 @@ GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-ru
   counts that disagree with it) is named on stderr and none of its tests is
   recorded, so none counts as passing; the run's other jobs still are, as
   a partial run.
+- An artifact GitHub lists as over 256 MiB is not downloaded, as archives
+  are read whole into memory: it is named on stderr and counted unreadable,
+  so the run is partial (or skipped, if nothing else in it is readable).
+- Each run is recorded as started when its GitHub run attempt started
+  (`run_started_at`), so history orders it among the runs of its time,
+  not as the newest.
 - Runs are keyed by their GitHub run id and attempt: backfilling again,
   even after a history publish and restore, adds only runs not yet
   recorded.
