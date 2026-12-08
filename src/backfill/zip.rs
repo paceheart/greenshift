@@ -1,18 +1,23 @@
 //! Reading the files out of a CI artifact, which forges serve as a zip
 //! archive.
 //!
-//! Only what artifact uploads write is read: entries stored or deflated,
-//! listed in the central directory at the archive's end. Zip64 archives
-//! are refused, and so is a file the caller wants that is encrypted, uses
-//! another compression method or is zip64; a file it does not want is
-//! passed over unread. Directory entries are left out. The files wanted
-//! may hold at most [`MAX_WANTED`] bytes between them, by the sizes the
-//! archive records, so a small archive cannot ask for more memory than
-//! that, however its entries inflate or share their data; and their data
-//! may take no more bytes between them than the archive holds, so no
-//! share of it is decoded over and over.
+//! The `zip` crate parses the archive and inflates its files; this module
+//! decides which files are read and how much of them. Only stored and
+//! deflated files the caller wants are read: one that is encrypted, uses
+//! another compression method or needs zip64's sizes is refused, and a
+//! file it does not want is passed over unread. Directory entries are left
+//! out. Three caps hold however the archive describes itself: it may list
+//! at most [`MAX_ENTRIES`] entries, each file read may hold at most
+//! [`MAX_ENTRY`] bytes, and the files read at most [`MAX_WANTED`] between
+//! them. Each file is inflated no further than one byte past the size it
+//! records, which those caps bound, so one that inflates past what it
+//! claims stops there. And the data of the files read may take no more
+//! bytes between them than the archive holds, so no share of it is decoded
+//! over and over.
 
-use std::io::Read;
+use std::io::{Cursor, Read};
+
+use ::zip::{CompressionMethod, ZipArchive};
 
 /// Why an archive could not be read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -31,10 +36,22 @@ pub enum ZipError {
     Inflate,
     #[error("the zip archive's wanted files hold more than {0} bytes")]
     TooLarge(u64),
+    #[error("the zip archive lists more than {0} entries")]
+    TooMany(usize),
 }
 
 /// The most bytes the files [`entries`] is asked for may hold between them.
 pub const MAX_WANTED: u64 = 256 << 20;
+
+/// The most bytes any one file [`entries`] is asked for may hold: a test
+/// report past this is a bomb, not results, and it leaves room for others
+/// within [`MAX_WANTED`].
+pub const MAX_ENTRY: u64 = 64 << 20;
+
+/// The most entries, wanted or not, an archive [`entries`] reads may list:
+/// as many as a directory without zip64 can count, far more than an
+/// artifact of test output needs.
+pub const MAX_ENTRIES: usize = 65_535;
 
 /// One file in an archive: its path there and its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,15 +60,26 @@ pub struct Entry {
     pub bytes: Vec<u8>,
 }
 
+/// The signature opening the end of central directory record.
 const END_OF_DIRECTORY: u32 = 0x0605_4b50;
-const DIRECTORY_ENTRY: u32 = 0x0201_4b50;
-const LOCAL_HEADER: u32 = 0x0403_4b50;
+
+/// The caps an archive is read within.
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    /// The most bytes the wanted files may hold between them.
+    wanted: u64,
+    /// The most bytes any one wanted file may hold.
+    entry: u64,
+    /// The most entries the archive may list.
+    entries: usize,
+}
 
 /// The files in the archive whose names `wanted` accepts, in directory
 /// order. Only those are inflated, each no further than its recorded size,
 /// so an artifact's other files (a build's output, say) cost nothing and no
 /// entry inflates past what it claims to hold. Those files may hold at
-/// most [`MAX_WANTED`] bytes between them.
+/// most [`MAX_WANTED`] bytes between them and [`MAX_ENTRY`] each, and the
+/// archive may list at most [`MAX_ENTRIES`] entries.
 pub fn entries(archive: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<Entry>, ZipError> {
     entries_within(archive, wanted, MAX_WANTED)
 }
@@ -62,76 +90,81 @@ fn entries_within(
     wanted: impl Fn(&str) -> bool,
     most: u64,
 ) -> Result<Vec<Entry>, ZipError> {
-    // The end record is 22 bytes and may be followed by a comment of up
-    // to 65535 bytes; search back from the end for its signature.
-    let earliest = archive.len().saturating_sub(22 + usize::from(u16::MAX));
-    let end = (earliest..=archive.len().saturating_sub(22))
-        .rev()
-        .find(|&at| u32_at(archive, at) == Some(END_OF_DIRECTORY))
-        .ok_or(ZipError::NoDirectory)?;
-    let count = u16_at(archive, end + 10).ok_or(ZipError::Malformed)?;
-    let offset = u32_at(archive, end + 16).ok_or(ZipError::Malformed)?;
-    if count == u16::MAX || offset == u32::MAX {
-        return Err(ZipError::Zip64);
+    entries_capped(
+        archive,
+        wanted,
+        Caps {
+            wanted: most,
+            entry: MAX_ENTRY,
+            entries: MAX_ENTRIES,
+        },
+    )
+}
+
+/// [`entries`], within `caps`.
+fn entries_capped(
+    archive: &[u8],
+    wanted: impl Fn(&str) -> bool,
+    caps: Caps,
+) -> Result<Vec<Entry>, ZipError> {
+    let mut zip = ZipArchive::new(Cursor::new(archive)).map_err(|_| {
+        if has_end_signature(archive) {
+            ZipError::Malformed
+        } else {
+            ZipError::NoDirectory
+        }
+    })?;
+    if zip.len() > caps.entries {
+        return Err(ZipError::TooMany(caps.entries));
     }
-    let mut at = offset as usize;
+    // The crate keeps one file of each name: the others would go unseen.
+    if zip.has_duplicate_names() {
+        return Err(ZipError::Malformed);
+    }
     let mut entries = Vec::new();
     let mut held = 0u64;
     let mut stored = 0u64;
-    for _ in 0..count {
-        if u32_at(archive, at) != Some(DIRECTORY_ENTRY) {
-            return Err(ZipError::Malformed);
-        }
-        let field = |offset: usize| u16_at(archive, at + offset).ok_or(ZipError::Malformed);
-        let wide = |offset: usize| u32_at(archive, at + offset).ok_or(ZipError::Malformed);
-        let flags = field(8)?;
-        let method = field(10)?;
-        let compressed = wide(20)?;
-        let size = wide(24)?;
-        let name_len = usize::from(field(28)?);
-        let extra_len = usize::from(field(30)?);
-        let comment_len = usize::from(field(32)?);
-        let local = wide(42)?;
-        let name = archive
-            .get(at + 46..at + 46 + name_len)
-            .ok_or(ZipError::Malformed)?;
-        let name = String::from_utf8_lossy(name).into_owned();
-        at += 46 + name_len + extra_len + comment_len;
+    for index in 0..zip.len() {
+        let file = zip.by_index_data(index).map_err(|_| ZipError::Malformed)?;
+        let name = String::from_utf8_lossy(file.name_raw()).into_owned();
         if name.ends_with('/') || !wanted(&name) {
             continue;
         }
-        if [compressed, size, local].contains(&u32::MAX) {
+        let (size, compressed) = (file.size(), file.compressed_size());
+        let zip32 = u64::from(u32::MAX);
+        if size >= zip32 || compressed >= zip32 || file.header_start() >= zip32 {
             return Err(ZipError::Zip64);
         }
-        if flags & 1 != 0 {
+        if file.encrypted() {
             return Err(ZipError::Encrypted);
         }
-        held += u64::from(size);
-        if held > most {
-            return Err(ZipError::TooLarge(most));
+        held += size;
+        if held > caps.wanted {
+            return Err(ZipError::TooLarge(caps.wanted));
+        }
+        if size > caps.entry {
+            return Err(ZipError::TooLarge(caps.entry));
         }
         // Files of their own hold no more data between them than the
         // archive does; ones sharing data would have it decoded again.
-        stored += u64::from(compressed);
+        stored += compressed;
         if stored > archive.len() as u64 {
             return Err(ZipError::Malformed);
         }
-        let local = local as usize;
-        if u32_at(archive, local) != Some(LOCAL_HEADER) {
-            return Err(ZipError::Malformed);
+        if !matches!(
+            file.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
+            return Err(ZipError::Method(method(
+                archive,
+                file.central_header_start(),
+            )?));
         }
-        let local_name = usize::from(u16_at(archive, local + 26).ok_or(ZipError::Malformed)?);
-        let local_extra = usize::from(u16_at(archive, local + 28).ok_or(ZipError::Malformed)?);
-        let start = local + 30 + local_name + local_extra;
-        let data = archive
-            .get(start..start + compressed as usize)
-            .ok_or(ZipError::Malformed)?;
-        let bytes = match method {
-            0 => data.to_vec(),
-            8 => inflate(flate2::read::DeflateDecoder::new(data), size)?,
-            other => return Err(ZipError::Method(other)),
-        };
-        if bytes.len() != size as usize {
+        // However the file lies about its size, reading stops at the caps.
+        let most = size.min(caps.entry).min(caps.wanted - (held - size));
+        let reading = zip.by_index(index).map_err(|_| ZipError::Malformed)?;
+        let bytes = inflate(reading, most)?;
+        if bytes.len() as u64 != size {
             return Err(ZipError::Inflate);
         }
         entries.push(Entry { name, bytes });
@@ -141,26 +174,59 @@ fn entries_within(
 
 /// What `inflating` gives, read no further than one byte past `size`:
 /// enough to tell that an entry inflates to more than it records.
-fn inflate(inflating: impl Read, size: u32) -> Result<Vec<u8>, ZipError> {
+fn inflate(inflating: impl Read, size: u64) -> Result<Vec<u8>, ZipError> {
     let mut bytes = Vec::new();
     inflating
-        .take(u64::from(size) + 1)
+        .take(size + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| ZipError::Inflate)?;
     Ok(bytes)
 }
 
-fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
-    Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
+/// Whether the archive's tail, where the end of central directory record
+/// and its comment of up to 65535 bytes would be, holds its signature.
+fn has_end_signature(archive: &[u8]) -> bool {
+    let earliest = archive.len().saturating_sub(22 + usize::from(u16::MAX));
+    archive[earliest..]
+        .windows(4)
+        .any(|window| window == END_OF_DIRECTORY.to_le_bytes())
 }
 
-fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+/// The compression method the central directory entry at `at` records,
+/// which the crate names only for the methods it was built to read.
+fn method(archive: &[u8], at: u64) -> Result<u16, ZipError> {
+    let at = usize::try_from(at).map_err(|_| ZipError::Malformed)?;
+    archive
+        .get(at + 10..at + 12)
+        .map(|field| u16::from_le_bytes([field[0], field[1]]))
+        .ok_or(ZipError::Malformed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const DIRECTORY_ENTRY: u32 = 0x0201_4b50;
+    const LOCAL_HEADER: u32 = 0x0403_4b50;
+
+    fn u32_at(bytes: &[u8], at: usize) -> Option<u32> {
+        Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
+    }
+
+    /// The CRC-32 a file stored as `data` by `method` records: that of
+    /// what it inflates to, or none for data that does not inflate.
+    fn crc(method: u16, data: &[u8]) -> u32 {
+        let mut plain = Vec::new();
+        let read = match method {
+            8 => flate2::read::DeflateDecoder::new(data).read_to_end(&mut plain),
+            _ => Read::read_to_end(&mut &data[..], &mut plain),
+        };
+        let mut crc = flate2::Crc::new();
+        if read.is_ok() {
+            crc.update(&plain);
+        }
+        crc.sum()
+    }
 
     fn fixture() -> Vec<u8> {
         std::fs::read(
@@ -189,7 +255,8 @@ mod tests {
             directory.extend_from_slice(&[0; 4]); // versions
             directory.extend_from_slice(&0u16.to_le_bytes()); // flags
             directory.extend_from_slice(&method.to_le_bytes());
-            directory.extend_from_slice(&[0; 8]); // time, date, crc
+            directory.extend_from_slice(&[0; 4]); // time, date
+            directory.extend_from_slice(&crc(method, data).to_le_bytes());
             directory.extend_from_slice(&compressed.to_le_bytes());
             directory.extend_from_slice(&size.to_le_bytes());
             directory.extend_from_slice(&name_len.to_le_bytes());
