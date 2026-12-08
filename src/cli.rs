@@ -1442,7 +1442,8 @@ pub fn plan_groups<'t>(
         .collect();
     let eligible = |suite: &Tainted, name: &Tainted| known.contains(&(suite, name));
     let mut groups = None;
-    with_history(&history, args, eligible, |lines| {
+    // The closure's exit code is always success; the groups are the result.
+    let _ = with_history(&history, args, eligible, |lines| {
         groups = Some(plan::plan(lines.unwrap_or_default(), tests));
         Ok(ExitCode::SUCCESS)
     })?;
