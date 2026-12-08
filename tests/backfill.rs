@@ -272,3 +272,116 @@ fn backfill_has_no_option_to_shorten_the_range() {
         .code(2)
         .stderr(predicate::str::contains("unexpected argument '--since'"));
 }
+
+/// The CI variables native recording reads a run's identity from.
+const ACTIONS_RUN_VARS: [&str; 3] = ["GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_SERVER_URL"];
+
+/// `greenshift ingest` a JUnit report into `db`, natively, under the
+/// Actions variables `env` sets (none: outside Actions).
+fn ingest_natively(db: &Path, env: &[(&str, &str)]) {
+    let mut command = Command::cargo_bin("greenshift").expect("binary builds");
+    for var in ACTIONS_RUN_VARS {
+        command.env_remove(var);
+    }
+    command
+        .envs(env.iter().copied())
+        .args(["ingest", "--db"])
+        .arg(db)
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/nextest.xml"))
+        .assert()
+        .success();
+}
+
+/// Backfilled runs, by commit, sorted.
+fn backfilled(db: &Path) -> Vec<String> {
+    let conn = Connection::open(db).unwrap();
+    let mut statement = conn
+        .prepare("SELECT commit_sha FROM runs WHERE source = 'backfill' ORDER BY commit_sha")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+#[test]
+fn a_run_recorded_natively_is_skipped_by_its_run_id_and_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    // Run 103, attempt 1, recorded natively; and run 102 at attempt 1,
+    // while the forge lists its attempt 2, a new execution.
+    for (id, attempt) in [("103", "1"), ("102", "1")] {
+        ingest_natively(
+            &db,
+            &[
+                ("GITHUB_RUN_ID", id),
+                ("GITHUB_RUN_ATTEMPT", attempt),
+                ("GITHUB_SERVER_URL", "https://GitHub.com"),
+            ],
+        );
+    }
+    backfill(&db, &["--dry-run"])
+        .success()
+        .stdout(predicate::str::contains("found 9 runs; read 3; skipped 6:"))
+        .stdout(predicate::str::contains("1 already recorded natively"))
+        .stdout(predicate::str::contains("would record 3 runs"));
+    backfill(&db, &[])
+        .success()
+        .stdout(predicate::str::contains("1 already recorded natively"))
+        .stdout(predicate::str::contains("recorded 3 runs"));
+    // Every native run has its run id: nothing is cut by date, so 109,
+    // created before the native runs were recorded, is recorded too.
+    assert_eq!(backfilled(&db), [RUN_101, RUN_102, RUN_109]);
+}
+
+#[test]
+fn a_native_run_with_no_run_id_cuts_backfill_at_its_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    // A native run recorded before native runs kept their run id, on
+    // 2026-10-04, after runs 101 and 102 had finished, before 103 began.
+    ingest_natively(&db, &[]);
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE runs SET ingested_at = '2026-10-04T00:00:00.000Z'",
+            [],
+        )
+        .unwrap();
+    let cut = "6 not finished before the oldest native run, which has no CI run id";
+    backfill(&db, &["--dry-run"])
+        .success()
+        .stdout(predicate::str::contains("found 9 runs; read 2; skipped 7:"))
+        .stdout(predicate::str::contains(cut))
+        .stdout(predicate::str::contains("1 not completed"))
+        .stdout(predicate::str::contains("would record 2 runs"));
+    backfill(&db, &[])
+        .success()
+        .stdout(predicate::str::contains(cut))
+        .stdout(predicate::str::contains("recorded 2 runs"));
+    assert_eq!(backfilled(&db), [RUN_101, RUN_102]);
+}
+
+#[test]
+fn a_run_still_going_when_a_native_run_with_no_run_id_was_recorded_is_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    // Run 102 was created at 09:13:52 and finished at 09:24:52: a native
+    // run recorded at 09:20 may be its own.
+    ingest_natively(&db, &[]);
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE runs SET ingested_at = '2026-10-03T09:20:00.000Z'",
+            [],
+        )
+        .unwrap();
+    backfill(&db, &[])
+        .success()
+        .stdout(predicate::str::contains(
+            "7 not finished before the oldest native run, which has no CI run id",
+        ))
+        .stdout(predicate::str::contains("recorded 1 run "));
+    assert_eq!(backfilled(&db), [RUN_101]);
+}

@@ -21,6 +21,22 @@
 //! attempt), recorded as its one report membership, so backfilling again,
 //! or after the runs went through `history publish` and `restore`,
 //! records it once.
+//!
+//! Nor is a run recorded that greenshift already recorded natively, by
+//! `ingest` or `run` inside it:
+//!
+//! - A native run recorded inside GitHub Actions keeps the digest of its
+//!   run attempt's identity ([`ci_run`]) as its CI run, so a forge run
+//!   with a native run under its own identity is skipped. Another attempt
+//!   at the same run is another execution, and is not.
+//! - A native run with no CI run (recorded before native runs kept it, or
+//!   outside Actions) cannot be matched to a forge run. While the store
+//!   holds one, backfill records only the forge runs that finished
+//!   (last changed, on GitHub `updated_at`) before the store's oldest run
+//!   from any source but [`SOURCE`] was recorded (its `ingested_at`), both
+//!   to the second, UTC. A run that ended later may have recorded that
+//!   native run itself, or one after it. A run whose times cannot be read
+//!   is not recorded then either.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -52,6 +68,11 @@ pub enum Skip {
     NotCompleted,
     /// The store already holds it.
     AlreadyRecorded,
+    /// The store holds a native run recorded inside it.
+    RecordedNatively,
+    /// It did not finish before the store's oldest native run, while some
+    /// native run has no CI run to match it by.
+    NotBeforeNative,
     /// Its every log or artifact file with test output was unreadable.
     Unreadable,
     /// Its test output named no test: a green clojure.test run.
@@ -68,6 +89,10 @@ impl Skip {
         match self {
             Skip::NotCompleted => "not completed",
             Skip::AlreadyRecorded => "already recorded",
+            Skip::RecordedNatively => "already recorded natively",
+            Skip::NotBeforeNative => {
+                "not finished before the oldest native run, which has no CI run id"
+            }
             Skip::Unreadable => "every test log was unreadable",
             Skip::NoneNamed => {
                 "no test named: clojure.test names only failing tests, and none failed"
@@ -136,6 +161,12 @@ pub fn backfill(
     // A listing read page by page can show a run twice, when runs created
     // while it is read push it onto the next page; it is one run.
     runs.dedup_by(|a, b| (a.id, a.attempt) == (b.id, b.attempt));
+    // While a native run has no CI run, runs are recorded only up to the
+    // oldest native run.
+    let cut = match store.as_deref() {
+        Some(store) => store.oldest_run_if_any_lacks_ci_run(SOURCE)?,
+        None => None,
+    };
     let mut summary = Summary::default();
     let total = runs.len();
     for run in &runs {
@@ -150,12 +181,21 @@ pub fn backfill(
             summary.skip(Skip::NotCompleted);
             continue;
         }
-        let mut identity = KEY_PREFIX.to_vec();
-        identity.extend_from_slice(forge.run_identity(run).as_bytes());
-        let key = ReportKey::from_bytes(run.commit.as_ref(), &identity);
+        let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&forge.run_identity(run)));
         if let Some(store) = store.as_deref() {
             if store.has_report(&key)? {
                 summary.skip(Skip::AlreadyRecorded);
+                continue;
+            }
+            // The key's digest is the run's identity's, whatever its commit.
+            if store.has_ci_run(key.digest())? {
+                summary.skip(Skip::RecordedNatively);
+                continue;
+            }
+        }
+        if let Some(cut) = &cut {
+            if !finished_before(run, cut) {
+                summary.skip(Skip::NotBeforeNative);
                 continue;
             }
         }
@@ -188,6 +228,62 @@ pub fn backfill(
         }
     }
     Ok(summary)
+}
+
+/// The bytes a run attempt with forge identity `identity` is keyed by.
+fn keyed(identity: &str) -> Vec<u8> {
+    let mut bytes = KEY_PREFIX.to_vec();
+    bytes.extend_from_slice(identity.as_bytes());
+    bytes
+}
+
+/// The digest a native run recorded inside the CI run attempt with forge
+/// identity `identity` keeps as its CI run: the digest of the key backfill
+/// records that run attempt by, so backfill finds it whatever commit
+/// either names.
+pub fn ci_run(identity: &str) -> String {
+    ReportKey::from_bytes(None, &keyed(identity))
+        .digest()
+        .to_owned()
+}
+
+/// Whether `run` finished (last changed; when the forge gives no such
+/// time, was created) before `cut`, `YYYY-MM-DDTHH:MM:SS` UTC, to the
+/// second. A time that cannot be read is not before.
+fn finished_before(run: &Run, cut: &str) -> bool {
+    let end = if run.updated_at.is_empty() {
+        &run.created_at
+    } else {
+        &run.updated_at
+    };
+    utc_second(end).is_some_and(|end| end < cut)
+}
+
+/// An RFC 3339 time in UTC (`Z` or `+00:00`, with or without a fraction)
+/// to the second, as `YYYY-MM-DDTHH:MM:SS`; `None` for anything else.
+fn utc_second(time: &str) -> Option<&str> {
+    let shape = b"dddd-dd-ddTdd:dd:dd";
+    let bytes = time.as_bytes();
+    if bytes.len() < shape.len()
+        || !shape.iter().zip(bytes).all(|(want, got)| match want {
+            b'd' => got.is_ascii_digit(),
+            other => other == got,
+        })
+    {
+        return None;
+    }
+    let (second, rest) = time.split_at(shape.len());
+    let zone = match rest.strip_prefix('.') {
+        Some(fraction) => {
+            let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            &fraction[digits..]
+        }
+        None => rest,
+    };
+    matches!(zone, "Z" | "+00:00").then_some(second)
 }
 
 /// The run's verdicts, from its artifacts' JUnit if they hold any test,
@@ -353,6 +449,110 @@ mod tests {
             branch: None,
             completed: true,
             created_at: format!("2026-10-0{id}T00:00:00Z"),
+            updated_at: format!("2026-10-0{id}T00:10:00Z"),
+        }
+    }
+
+    /// An environment holding `vars`.
+    fn env(
+        vars: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| (*value).into())
+        }
+    }
+
+    #[test]
+    fn test_native_ci_run_is_the_digest_backfill_keys_the_same_run_attempt_by() {
+        let forge = github::GitHub::new(
+            github::Recorded::new(std::path::Path::new("unread")),
+            "acme/widgets".parse().unwrap(),
+            &github::host_of("https://api.github.com"),
+        );
+        let commit = "0123abc".parse().unwrap();
+        let listed = Run {
+            commit: Some(commit),
+            attempt: 2,
+            ..run(3, 2)
+        };
+        let key =
+            ReportKey::from_bytes(listed.commit.as_ref(), &keyed(&forge.run_identity(&listed)));
+        let native = |vars| github::actions_run_identity(env(vars)).map(|id| ci_run(&id));
+        assert_eq!(
+            native(&[
+                ("GITHUB_RUN_ID", "3"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_SERVER_URL", "https://GitHub.com"),
+            ])
+            .as_deref(),
+            Some(key.digest())
+        );
+        // With no server named, github.com, as Actions there names it.
+        assert_eq!(
+            native(&[("GITHUB_RUN_ID", "3"), ("GITHUB_RUN_ATTEMPT", "2")]).as_deref(),
+            Some(key.digest())
+        );
+        // Another attempt, or another GitHub, is another run attempt.
+        assert_ne!(
+            native(&[("GITHUB_RUN_ID", "3"), ("GITHUB_RUN_ATTEMPT", "1")]).as_deref(),
+            Some(key.digest())
+        );
+        assert_ne!(
+            native(&[
+                ("GITHUB_RUN_ID", "3"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_SERVER_URL", "https://ghe.example.test"),
+            ])
+            .as_deref(),
+            Some(key.digest())
+        );
+        // No attempt named is the first, as backfill takes a run listed so.
+        assert_eq!(
+            native(&[("GITHUB_RUN_ID", "3")]),
+            native(&[("GITHUB_RUN_ID", "3"), ("GITHUB_RUN_ATTEMPT", "1")])
+        );
+        // Outside Actions, none.
+        assert_eq!(native(&[]), None);
+        assert_eq!(native(&[("GITHUB_RUN_ID", "")]), None);
+        assert_eq!(native(&[("GITHUB_RUN_ID", "three")]), None);
+    }
+
+    #[test]
+    fn test_a_run_is_before_the_cut_only_when_it_finished_before_it() {
+        let cut = "2026-10-02T00:10:00";
+        // Run 2 was created at 00:00 and last changed at 00:10, the cut,
+        // on 2026-10-02.
+        assert!(finished_before(&run(1, 1), cut));
+        assert!(!finished_before(&run(2, 1), cut));
+        assert!(!finished_before(&run(3, 1), cut));
+        // With no time it changed, when it was created.
+        let created_only = Run {
+            updated_at: String::new(),
+            ..run(2, 1)
+        };
+        assert!(finished_before(&created_only, cut));
+        let unreadable = Run {
+            updated_at: "yesterday".to_owned(),
+            ..run(1, 1)
+        };
+        assert!(!finished_before(&unreadable, cut));
+    }
+
+    #[test]
+    fn test_utc_second_reads_rfc_3339_utc_times_only() {
+        for (time, second) in [
+            ("2026-10-03T09:13:52Z", Some("2026-10-03T09:13:52")),
+            ("2026-10-03T09:13:52.123Z", Some("2026-10-03T09:13:52")),
+            ("2026-10-03T09:13:52+00:00", Some("2026-10-03T09:13:52")),
+            ("2026-10-03T09:13:52+02:00", None),
+            ("2026-10-03T09:13:52.Z", None),
+            ("2026-10-03T09:13:52", None),
+            ("2026-10-03 09:13:52Z", None),
+            ("", None),
+        ] {
+            assert_eq!(utc_second(time), second, "{time}");
         }
     }
 

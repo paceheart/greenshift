@@ -23,6 +23,9 @@ pub struct Run {
     pub completed: bool,
     /// When it was created, as the forge writes it (RFC 3339), for order.
     pub created_at: String,
+    /// When it last changed, as the forge writes it (RFC 3339): for a
+    /// completed run, when it finished. Empty when the forge gives none.
+    pub updated_at: String,
 }
 
 /// One job of a run.

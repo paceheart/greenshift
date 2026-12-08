@@ -185,6 +185,7 @@ impl<T: Transport> Forge for GitHub<T> {
                     branch: text(run, "head_branch").filter(|branch| !branch.is_empty()),
                     completed: text(run, "status").as_deref() == Some("completed"),
                     created_at: text(run, "created_at").unwrap_or_default(),
+                    updated_at: text(run, "updated_at").unwrap_or_default(),
                 })
             })
             .collect()
@@ -245,17 +246,40 @@ impl<T: Transport> Forge for GitHub<T> {
     }
 
     fn run_identity(&self, run: &Run) -> String {
-        // Run ids are unique across a GitHub, so the repository is left
-        // out: a renamed or transferred repository keeps its runs' keys.
-        format!(
-            "github\0{}\0run\0{}\0attempt\0{}",
-            self.host, run.id, run.attempt
-        )
+        run_identity(&self.host, run.id, run.attempt)
     }
 
     fn describe(&self) -> String {
         format!("{} on {}", self.repo, self.host)
     }
+}
+
+/// The identity of attempt `attempt` at run `id` on the GitHub at `host`,
+/// as [`Forge::run_identity`] gives it. Run ids are unique across a GitHub,
+/// so the repository is left out: a renamed or transferred repository keeps
+/// its runs' keys.
+pub fn run_identity(host: &str, id: u64, attempt: u64) -> String {
+    format!("github\0{host}\0run\0{id}\0attempt\0{attempt}")
+}
+
+/// The identity of the GitHub Actions run attempt the environment `env`
+/// is inside, as [`run_identity`] gives it, from `GITHUB_RUN_ID`,
+/// `GITHUB_RUN_ATTEMPT` (1 when unset, as backfill takes a run listed with
+/// none) and `GITHUB_SERVER_URL` (`https://github.com` when unset); `None`
+/// when `GITHUB_RUN_ID` is unset or not a run id: outside Actions.
+pub fn actions_run_identity(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<String> {
+    let var = |name: &str| {
+        env(name)
+            .and_then(|value| value.into_string().ok())
+            .filter(|value| !value.is_empty())
+    };
+    let id = var("GITHUB_RUN_ID")?.parse().ok()?;
+    let attempt = match var("GITHUB_RUN_ATTEMPT") {
+        Some(attempt) => attempt.parse().ok()?,
+        None => 1,
+    };
+    let server = var("GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
+    Some(run_identity(&host_of(&server), id, attempt))
 }
 
 /// The GitHub an API URL belongs to: `api.github.com` is `github.com`,

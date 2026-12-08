@@ -1278,6 +1278,10 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
     } else {
         None
     };
+    // Inside GitHub Actions, the run attempt, so backfill never records
+    // the same run again.
+    let ci_run = crate::backfill::github::actions_run_identity(|var| std::env::var_os(var))
+        .map(|identity| crate::backfill::ci_run(&identity));
     let mut store = Store::open(&args.db)?;
     let run = NewRun {
         commit: args.commit.as_ref(),
@@ -1286,7 +1290,7 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
         partial: args.partial,
         branch: git_ref.as_ref().and_then(GitRef::branch),
         tag: git_ref.as_ref().and_then(GitRef::tag),
-        ci_run: None,
+        ci_run: ci_run.as_deref(),
     };
     let recorded = if let Some(keys) = &keys {
         match store.record_import(&run, keys, &cases)? {
