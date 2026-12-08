@@ -377,10 +377,11 @@ fn read_run(
         return Ok(Ok(junit));
     }
 
+    // An unreadable artifact's tests, left out, may be ones no log names.
     let mut logs = Verdicts {
         cases: Vec::new(),
         files: Vec::new(),
-        partial: false,
+        partial: any_unreadable,
     };
     for job in forge.jobs(run)? {
         let bytes = match forge.job_log(&job)? {
@@ -748,6 +749,50 @@ mod tests {
         assert!(!store.has_report(&key(&run(2, 1))).unwrap());
         let again = backfill(&Listed(vec![run(1, 1)]), Some(&mut store), true, |_| {}).unwrap();
         assert_eq!(again.skipped.get(&Skip::AlreadyRecorded), Some(&1));
+    }
+
+    /// A forge listing one run whose only artifact is not a zip archive
+    /// and whose one job's log is a whole nextest run.
+    struct UnreadableArtifactWholeLog;
+
+    impl Forge for UnreadableArtifactWholeLog {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            UnreadableArtifact.runs()
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            OneLog("").jobs(run)
+        }
+        fn artifacts(&self, run: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            UnreadableArtifact.artifacts(run)
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            RefusedPartway.job_log(job)
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            UnreadableArtifact.artifact_archive(artifact)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "unreadable artifact, whole log".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_read_from_its_logs_past_an_unreadable_artifact_is_partial() {
+        let mut store = Store::open_in_memory().unwrap();
+        let summary =
+            backfill(&UnreadableArtifactWholeLog, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.recorded, 1);
+        let history = store.history(&[]).unwrap();
+        let [recorded] = history.runs() else {
+            panic!("one run recorded: {:?}", history.runs().len());
+        };
+        // The log names every test it ran, but the artifact's tests, left
+        // out unread, may be others.
+        assert_eq!(recorded.results().len(), 1);
+        assert!(recorded.partial());
     }
 
     #[test]
