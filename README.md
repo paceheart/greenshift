@@ -982,6 +982,12 @@ completed.
 - clojure.test names only failing tests, so a run read from `lein test`
   logs holds its failures and errors, and is partial; a green one names no
   test and is skipped. nextest names every test it ran.
+- A suite run as several `lein test`s writing to files of their own (shards)
+  may log only their summed summary, `across N shard(s) in Ts` and the
+  shards' `FAIL in` blocks, which name a file but no namespace. Its
+  failures are the `lein test :only ns/var` lines after that summary, the
+  rerun lines lein prints for each failing test; with failures and no such
+  line, the log is unreadable (`sharded summary names no namespace`).
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   and none of its tests is recorded, so none counts as passing; the run's

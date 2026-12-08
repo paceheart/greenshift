@@ -20,12 +20,112 @@
 //! died, the job timed out or was cancelled) is cut off. Passing tests
 //! are never named, so the reading is never
 //! [complete](super::Reading::Read).
+//!
+//! A suite run in shards (several `lein test`s, each writing its output to
+//! a file of its own) may print only their summed summary, followed by
+//! `across N shard(s) in Ts`, and then the shards' `FAIL in` blocks,
+//! which name a file but no namespace. Such a summary's failures are the
+//! `lein test :only <ns>/<var>` lines after it, indented or not, each
+//! failed or in error as the blocks naming its var say; when the blocks
+//! were cut short, a test none names failed if lein counted no errors,
+//! and erred if it counted no failures. A summed summary with failures
+//! but no such line is unreadable, as it names no namespace: the shards'
+//! own logs, where a run's artifacts keep them, do.
+
+use std::collections::BTreeSet;
 
 use super::{Reading, Verdicts};
 use crate::junit::Outcome;
 
 /// The name `greenshift run lein` gives a namespace's fixture failures.
 pub const FIXTURES: &str = "fixtures";
+
+/// What a summed summary of sharded `lein test`s says, and the lines after
+/// it, until its end.
+struct Sharded<'a> {
+    fails: u64,
+    errors: u64,
+    shards: u64,
+    /// Each `FAIL in` or `ERROR in` block, by its innermost var.
+    blocks: Vec<(Outcome, Option<&'a str>)>,
+    /// Each `lein test :only` line, by namespace and var.
+    reruns: BTreeSet<(&'a str, &'a str)>,
+}
+
+impl Sharded<'_> {
+    /// Note the failures the summary and the lines after it name, or say
+    /// why they cannot be read.
+    fn settle(self, verdicts: &mut Verdicts) -> Result<(), String> {
+        let (fails, errors) = (self.fails, self.errors);
+        let shown = |kind| self.blocks.iter().filter(|(o, _)| *o == kind).count() as u64;
+        let (shown_fails, shown_errors) = (shown(Outcome::Failed), shown(Outcome::Error));
+        if shown_fails > fails || shown_errors > errors {
+            return Err(format!(
+                "the log shows {shown_fails} FAIL and {shown_errors} ERROR, but lein counted \
+                 {fails} failures and {errors} errors"
+            ));
+        }
+        if self.reruns.is_empty() {
+            if fails == 0 && errors == 0 {
+                return Ok(());
+            }
+            return Err(format!(
+                "sharded summary names no namespace: lein counted {fails} failures and \
+                 {errors} errors across {} shard(s), and the log names no `lein test :only` \
+                 line for them (each shard's own log does)",
+                self.shards
+            ));
+        }
+        if self.reruns.len() as u64 > fails + errors {
+            return Err(format!(
+                "the log names {} failing tests, but lein counted {fails} failures and \
+                 {errors} errors",
+                self.reruns.len()
+            ));
+        }
+        // A block's innermost var is the rerun line's var, or, for a
+        // fixture, none or the namespace.
+        let names = |(ns, var): (&str, &str), block: Option<&str>| {
+            if var == ns {
+                block.is_none_or(|block| block == ns)
+            } else {
+                block == Some(var)
+            }
+        };
+        if let Some((_, block)) = self
+            .blocks
+            .iter()
+            .find(|(_, block)| !self.reruns.iter().any(|&rerun| names(rerun, *block)))
+        {
+            return Err(format!(
+                "`FAIL in ({})` names a test no `lein test :only` line names",
+                block.unwrap_or_default()
+            ));
+        }
+        for &(ns, var) in &self.reruns {
+            let name = if var == ns { FIXTURES } else { var };
+            let mut named = false;
+            for (outcome, _) in self.blocks.iter().filter(|(_, b)| names((ns, var), *b)) {
+                verdicts.note(ns, name, *outcome, None);
+                named = true;
+            }
+            if named {
+                continue;
+            }
+            let outcome = match (fails, errors) {
+                (_, 0) => Outcome::Failed,
+                (0, _) => Outcome::Error,
+                _ => {
+                    return Err(format!(
+                        "the log does not show whether {ns}/{var} failed or erred"
+                    ))
+                }
+            };
+            verdicts.note(ns, name, outcome, None);
+        }
+        Ok(())
+    }
+}
 
 /// Read the `lein test` output in a cleaned log.
 pub fn read(lines: &[String]) -> Reading {
@@ -36,8 +136,32 @@ pub fn read(lines: &[String]) -> Reading {
     let mut namespace: Option<&str> = None;
     let mut only: Option<(&str, &str)> = None;
     let (mut fails, mut errors) = (0u64, 0u64);
+    // After a summed summary of sharded `lein test`s, until its end.
+    let mut sharded: Option<Sharded> = None;
     let mut lines = lines.iter().map(String::as_str);
     while let Some(line) = lines.next() {
+        if let Some(summed) = sharded.as_mut() {
+            let rerun = line
+                .trim_start()
+                .strip_prefix("lein test :only ")
+                .and_then(|var| var.trim().split_once('/'));
+            if let Some(rerun) = rerun {
+                summed.reruns.insert(rerun);
+                continue;
+            }
+            if let Some(block) = block(line) {
+                summed.blocks.push((block.0, innermost(block.1)));
+                continue;
+            }
+            // Another `lein test` begins.
+            let begins = line.strip_prefix("lein test ").is_some_and(is_symbol) || is_ran(line);
+            if !begins {
+                continue;
+            }
+            if let Err(why) = sharded.take().map_or(Ok(()), |s| s.settle(&mut verdicts)) {
+                return Reading::Unreadable(why);
+            }
+        }
         if let Some(rest) = line.strip_prefix("lein test ") {
             if let Some(var) = rest.strip_prefix(":only ") {
                 only = var.trim().split_once('/');
@@ -49,14 +173,7 @@ pub fn read(lines: &[String]) -> Reading {
             }
             seen = true;
             open = true;
-        } else if let Some((outcome, rest)) = line
-            .strip_prefix("FAIL in ")
-            .map(|rest| (Outcome::Failed, rest))
-            .or_else(|| {
-                line.strip_prefix("ERROR in ")
-                    .map(|rest| (Outcome::Error, rest))
-            })
-        {
+        } else if let Some((outcome, rest)) = block(line) {
             let (suite, name) = match only.take() {
                 Some((ns, var)) if var == ns => (ns, FIXTURES),
                 Some((ns, var)) => (ns, var),
@@ -77,14 +194,28 @@ pub fn read(lines: &[String]) -> Reading {
             verdicts.note(suite, name, outcome, None);
             seen = true;
             open = true;
-        } else if line.starts_with("Ran ") && line.contains(" tests containing ") {
+        } else if is_ran(line) {
             let counts = lines.find(|line| !line.trim().is_empty()).and_then(summary);
             let Some((summary_fails, summary_errors)) = counts else {
                 return Reading::Unreadable(format!(
                     "`{line}` is not followed by lein's `F failures, E errors.`"
                 ));
             };
-            if (fails, errors) != (summary_fails, summary_errors) {
+            // A summed summary names its failures after it.
+            let mut ahead = lines.clone();
+            let shards = ahead
+                .find(|line| !line.trim().is_empty())
+                .and_then(shard_total);
+            if let (Some(shards), (0, 0)) = (shards, (fails, errors)) {
+                lines = ahead;
+                sharded = Some(Sharded {
+                    fails: summary_fails,
+                    errors: summary_errors,
+                    shards,
+                    blocks: Vec::new(),
+                    reruns: BTreeSet::new(),
+                });
+            } else if (fails, errors) != (summary_fails, summary_errors) {
                 return Reading::Unreadable(format!(
                     "the log shows {fails} FAIL and {errors} ERROR, but lein counted \
                      {summary_fails} failures and {summary_errors} errors"
@@ -96,6 +227,9 @@ pub fn read(lines: &[String]) -> Reading {
             seen = true;
             open = false;
         }
+    }
+    if let Err(why) = sharded.map_or(Ok(()), |s| s.settle(&mut verdicts)) {
+        return Reading::Unreadable(why);
     }
     if open {
         return Reading::CutOff(
@@ -109,6 +243,29 @@ pub fn read(lines: &[String]) -> Reading {
         cases: verdicts.into_cases(),
         complete: false,
     }
+}
+
+/// A `FAIL in` or `ERROR in` line's outcome, and what follows `in `.
+fn block(line: &str) -> Option<(Outcome, &str)> {
+    line.strip_prefix("FAIL in ")
+        .map(|rest| (Outcome::Failed, rest))
+        .or_else(|| {
+            line.strip_prefix("ERROR in ")
+                .map(|rest| (Outcome::Error, rest))
+        })
+}
+
+/// Whether `line` is lein's `Ran N tests containing M assertions.`.
+fn is_ran(line: &str) -> bool {
+    line.starts_with("Ran ") && line.contains(" tests containing ")
+}
+
+/// The shard count of a summed summary's `across N shard(s) in Ts`.
+fn shard_total(line: &str) -> Option<u64> {
+    let (count, rest) = line.trim().strip_prefix("across ")?.split_once(' ')?;
+    rest.starts_with("shard(s) in ")
+        .then(|| count.parse().ok())
+        .flatten()
 }
 
 /// Whether `text` is one Clojure symbol, as a namespace name is: not a
@@ -261,6 +418,137 @@ mod tests {
         let log = "FAIL in (adds) (b_test.clj:3)\n\
                    Ran 1 tests containing 1 assertions.\n1 failures, 0 errors.\n";
         assert!(matches!(read(&lines(log)), Reading::Unreadable(_)));
+    }
+
+    /// A sharded suite's job log (vaelii's `scripts/test-parallel.sh`, a
+    /// real job's log trimmed): lein ran in shards whose output went to
+    /// files, and the log shows only their summed summary, then the
+    /// `FAIL in` blocks, which name a file but no namespace.
+    const SHARDED: &str = include_str!("../../../fixtures/backfill/sharded/job.log");
+
+    /// The same log once the suite prints each failing test's rerun line
+    /// after its summary, as `lein test` prints it.
+    const SHARDED_RERUN: &str =
+        include_str!("../../../fixtures/backfill/sharded/job-rerun-lines.log");
+
+    #[test]
+    fn test_read_sharded_summary_with_no_rerun_line_is_unreadable_for_naming_no_namespace() {
+        let Reading::Unreadable(why) = read(&lines(SHARDED)) else {
+            panic!("{:?}", read(&lines(SHARDED)));
+        };
+        assert!(
+            why.starts_with("sharded summary names no namespace"),
+            "{why}"
+        );
+        assert!(!why.contains("0 FAIL"), "{why}");
+    }
+
+    #[test]
+    fn test_read_sharded_summary_names_failures_by_their_rerun_lines() {
+        assert_eq!(
+            read(&lines(SHARDED_RERUN)),
+            Reading::Read {
+                cases: vec![case(
+                    "orchard.starter-test",
+                    "the-constraint-only-reading-proves-every-sentence-the-entailment-derives",
+                    Outcome::Failed
+                )],
+                complete: false,
+            }
+        );
+    }
+
+    /// A sharded summary counting `counts`, then `tail`.
+    fn sharded(counts: &str, tail: &str) -> Vec<String> {
+        lines(&format!(
+            "running 9 namespaces at :all across 2 shard(s)\n\n\
+             Ran 9 tests containing 30 assertions.\n{counts}\nacross 2 shard(s) in 12s\n\n\
+             failing tests:\n{tail}"
+        ))
+    }
+
+    #[test]
+    fn test_read_sharded_summary_takes_each_failures_kind_from_its_block() {
+        let tail = "FAIL in (adds) (b_test.clj:3)\nexpected: 1\n--\n\
+                    FAIL in (adds) (b_test.clj:4)\nexpected: 2\n--\n\
+                    ERROR in (throws) (b.clj:9)\nexpected: nil\n--\n\
+                    ERROR in (a.d-test) (Store.java:2)\n\n\
+                    \x20 lein test :only a.b-test/adds\n\
+                    \x20 lein test :only a.b-test/throws\n\
+                    \x20 lein test :only a.d-test/a.d-test\n";
+        assert_eq!(
+            read(&sharded("2 failures, 2 errors.", tail)),
+            Reading::Read {
+                cases: vec![
+                    case("a.b-test", "adds", Outcome::Failed),
+                    case("a.b-test", "throws", Outcome::Error),
+                    case("a.d-test", FIXTURES, Outcome::Error),
+                ],
+                complete: false,
+            }
+        );
+    }
+
+    #[test]
+    fn test_read_sharded_summary_whose_blocks_were_cut_short_reads_only_what_it_can_tell() {
+        // The suite prints only so many lines of `FAIL in` blocks; a rerun
+        // line past them failed if lein counted no error.
+        let tail = "FAIL in (adds) (b_test.clj:3)\n\n\
+                    \x20 lein test :only a.b-test/adds\n\
+                    \x20 lein test :only a.c-test/subtracts\n";
+        assert_eq!(
+            read(&sharded("2 failures, 0 errors.", tail)),
+            Reading::Read {
+                cases: vec![
+                    case("a.b-test", "adds", Outcome::Failed),
+                    case("a.c-test", "subtracts", Outcome::Failed),
+                ],
+                complete: false,
+            }
+        );
+        // With failures and errors both counted, which it was is unknown.
+        assert!(matches!(
+            read(&sharded("1 failures, 1 errors.", tail)),
+            Reading::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn test_read_sharded_summary_that_disagrees_with_its_rerun_lines_is_unreadable() {
+        // A block no rerun line names.
+        let tail = "FAIL in (adds) (b_test.clj:3)\n\nERROR in (throws) (b.clj:9)\n\n\
+                    \x20 lein test :only a.b-test/adds\n";
+        assert!(matches!(
+            read(&sharded("1 failures, 1 errors.", tail)),
+            Reading::Unreadable(_)
+        ));
+        // More failing tests than lein counted failures and errors.
+        let tail = "\x20 lein test :only a.b-test/adds\n\x20 lein test :only a.b-test/subtracts\n";
+        assert!(matches!(
+            read(&sharded("1 failures, 0 errors.", tail)),
+            Reading::Unreadable(_)
+        ));
+        // A green summary naming a failing test.
+        assert!(matches!(
+            read(&sharded("0 failures, 0 errors.", tail)),
+            Reading::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn test_read_green_sharded_summary_reads_but_names_no_test() {
+        let log = lines(
+            "running 9 namespaces at :all across 2 shard(s)\n\n\
+             Ran 9 tests containing 30 assertions.\n0 failures, 0 errors.\n\
+             across 2 shard(s) in 12s\n",
+        );
+        assert_eq!(
+            read(&log),
+            Reading::Read {
+                cases: vec![],
+                complete: false,
+            }
+        );
     }
 
     #[test]
