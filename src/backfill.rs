@@ -81,6 +81,8 @@ pub enum Skip {
     Unreadable,
     /// Its test output named no test: a green clojure.test run.
     NoneNamed,
+    /// Its test output, naming every test that ran, shows none ran.
+    NoneRan,
     /// Its logs and artifacts are gone.
     Expired,
     /// Nothing it left behind holds test output.
@@ -102,6 +104,7 @@ impl Skip {
             Skip::NoneNamed => {
                 "no test named: clojure.test names only failing tests, and none failed"
             }
+            Skip::NoneRan => "its test output shows no test ran",
             Skip::Expired => "logs and artifacts expired",
             Skip::NoTestOutput => "no test output",
         }
@@ -305,6 +308,8 @@ fn read_run(
     let name = format!("run {} attempt {}", run.id, run.attempt);
     let mut any_unreadable = false;
     let mut any_output = false;
+    // Output that names only failing tests (clojure.test's) named none.
+    let mut none_named = false;
     let mut any_gone = false;
 
     let mut junit = Verdicts {
@@ -389,6 +394,7 @@ fn read_run(
             log::Reading::NoTests => {}
             log::Reading::Read { cases, complete } => {
                 any_output = true;
+                none_named |= !complete && cases.is_empty();
                 logs.partial |= !complete;
                 logs.cases.extend(cases);
                 logs.files.push(PathBuf::from(&job.url));
@@ -408,8 +414,10 @@ fn read_run(
         Ok(logs)
     } else if any_unreadable {
         Err(Skip::Unreadable)
-    } else if any_output {
+    } else if none_named {
         Err(Skip::NoneNamed)
+    } else if any_output {
+        Err(Skip::NoneRan)
     } else if any_gone {
         Err(Skip::Expired)
     } else {
@@ -630,6 +638,60 @@ mod tests {
             Skip::Unreadable.describe().contains("artifact"),
             "{}",
             Skip::Unreadable.describe()
+        );
+    }
+
+    /// A forge listing one run with one job, whose log is `log`.
+    struct OneLog(&'static str);
+
+    impl Forge for OneLog {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(vec![Job {
+                id: 11,
+                name: Tainted::raw("test"),
+                url: "https://forge.example/job/11".to_owned(),
+            }])
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Got(self.0.as_bytes().to_vec()))
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "one log".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_whose_output_shows_no_test_ran_is_not_called_a_green_clojure_test_run() {
+        let skipped = |log| {
+            let summary = backfill(&OneLog(log), None, false, |_| {}).unwrap();
+            summary.skipped.into_keys().collect::<Vec<_>>()
+        };
+        // nextest names every test it ran: it ran none.
+        assert_eq!(
+            skipped(
+                "    Starting 0 tests across 1 binary\n\
+                 \x20    Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n"
+            ),
+            [Skip::NoneRan]
+        );
+        // clojure.test names only failing tests: none failed.
+        assert_eq!(
+            skipped(
+                "lein test a.b-test\n\nRan 4 tests containing 9 assertions.\n0 failures, 0 errors.\n"
+            ),
+            [Skip::NoneNamed]
         );
     }
 
