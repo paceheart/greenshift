@@ -232,6 +232,7 @@ impl<T: Transport> Forge for GitHub<T> {
                         .get("expired")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    size_in_bytes: artifact.get("size_in_bytes").and_then(Value::as_u64),
                 })
             })
             .collect()

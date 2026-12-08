@@ -13,6 +13,10 @@
 //!    them; and if they hold no test,
 //! 2. each job's log, for a test runner's output ([`log`]).
 //!
+//! An artifact the forge lists as larger than [`zip::MAX_WANTED`] bytes is
+//! not downloaded, as archives are read whole into memory: it is
+//! unreadable, as an archive over that cap would be.
+//!
 //! A run with verdicts is recorded as one history run, with source
 //! [`SOURCE`], its commit and branch, and as `files` the jobs or artifact
 //! files its verdicts came from. It is partial when it does not name the
@@ -373,6 +377,22 @@ fn read_run(
             any_gone = true;
             continue;
         }
+        // An archive is downloaded whole into memory, so one listed as
+        // larger than the most its wanted files may hold is not downloaded
+        // at all, and is unreadable as an archive over that cap is.
+        if let Some(size) = artifact
+            .size_in_bytes
+            .filter(|&size| size > zip::MAX_WANTED)
+        {
+            any_unreadable = true;
+            junit.partial = true;
+            tell(Event::Unreadable(&format!(
+                "{name}, artifact \"{}\": listed as {size} bytes, more than the {} read from an artifact; not downloaded",
+                artifact.name,
+                zip::MAX_WANTED
+            )));
+            continue;
+        }
         let archive = match forge.artifact_archive(&artifact)? {
             Fetched::Got(archive) => archive,
             Fetched::Gone => {
@@ -681,6 +701,7 @@ mod tests {
                 id: 7,
                 name: Tainted::raw("junit"),
                 expired: false,
+                size_in_bytes: Some(9),
             }])
         }
         fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
@@ -956,6 +977,97 @@ mod tests {
         ] {
             assert_eq!(store_time(time).as_deref(), stored, "{time}");
         }
+    }
+
+    /// A forge listing one run with two artifacts, the first listed as
+    /// `size` bytes, the second with no size, and one job whose log is a
+    /// whole nextest run. It remembers which archives were downloaded.
+    struct ListedSize {
+        size: u64,
+        downloaded: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl ListedSize {
+        fn new(size: u64) -> Self {
+            ListedSize {
+                size,
+                downloaded: Default::default(),
+            }
+        }
+    }
+
+    impl Forge for ListedSize {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            OneLog("").jobs(run)
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(vec![
+                Artifact {
+                    id: 8,
+                    name: Tainted::raw("huge"),
+                    expired: false,
+                    size_in_bytes: Some(self.size),
+                },
+                Artifact {
+                    id: 9,
+                    name: Tainted::raw("unsized"),
+                    expired: false,
+                    size_in_bytes: None,
+                },
+            ])
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            RefusedPartway.job_log(job)
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            self.downloaded.borrow_mut().push(artifact.id);
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "listed size".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_artifact_listed_over_the_cap_is_unreadable_and_not_downloaded() {
+        let forge = ListedSize::new(zip::MAX_WANTED + 1);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut told = Vec::new();
+        let summary = backfill(&forge, Some(&mut store), true, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        // Only the artifact with no listed size was downloaded.
+        assert_eq!(*forge.downloaded.borrow(), [9]);
+        let [told] = told.as_slice() else {
+            panic!("one unreadable artifact: {told:?}");
+        };
+        assert!(
+            told.starts_with("run 1 attempt 1, artifact \"huge\": ")
+                && told.contains("268435457 bytes")
+                && told.contains("268435456"),
+            "{told}"
+        );
+        // Read from its log, the run is partial: the artifact's tests,
+        // left out unread, may be others.
+        assert_eq!(summary.recorded, 1);
+        assert!(store.history(&[]).unwrap().runs()[0].partial());
+    }
+
+    #[test]
+    fn test_backfill_artifact_listed_at_the_cap_is_downloaded() {
+        let forge = ListedSize::new(zip::MAX_WANTED);
+        let summary = backfill(&forge, None, false, |_| {}).unwrap();
+        assert_eq!(*forge.downloaded.borrow(), [8, 9]);
+        assert_eq!(summary.read, 1);
     }
 
     #[test]

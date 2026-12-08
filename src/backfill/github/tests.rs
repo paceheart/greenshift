@@ -109,6 +109,7 @@ fn artifacts_say_whether_they_expired_and_download_as_archives() {
             .collect::<Vec<_>>(),
         [(3031, false), (3032, true)]
     );
+    assert_eq!(artifacts[0].size_in_bytes, Some(732));
     assert!(matches!(
         forge.artifact_archive(&artifacts[0]).unwrap(),
         Fetched::Got(bytes) if bytes.starts_with(b"PK")

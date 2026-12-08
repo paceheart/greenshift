@@ -51,6 +51,8 @@ pub struct Artifact {
     pub name: Tainted,
     /// The forge has deleted its contents.
     pub expired: bool,
+    /// Its archive's size in bytes, as the listing gives it, if it does.
+    pub size_in_bytes: Option<u64>,
 }
 
 /// What a download found: the bytes, or nothing, because the forge no
