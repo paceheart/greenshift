@@ -1,0 +1,33 @@
+2026-10-03T11:02:10.0012231Z Current runner version: '2.329.0'
+2026-10-03T11:02:12.4410201Z ##[group]Run cargo nextest run --workspace --no-fail-fast
+2026-10-03T11:02:12.4410822Z cargo nextest run --workspace --no-fail-fast
+2026-10-03T11:02:12.4411200Z ##[endgroup]
+2026-10-03T11:03:40.1180041Z     Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 27s
+2026-10-03T11:03:40.2201102Z ────────────
+2026-10-03T11:03:40.2201811Z  Nextest run ID 3f6e0b52-4c1a-4d8e-9b0f-6a7c2d1e8f90 with nextest profile: ci
+2026-10-03T11:03:40.2202290Z     Starting 6 tests across 2 binaries (1 test skipped)
+2026-10-03T11:03:40.2550301Z         [32;1mPASS[0m [   0.004s] sprocket-works widgets::parses_a_sprocket
+2026-10-03T11:03:40.2671102Z         [31;1mFAIL[0m [   0.012s] sprocket-works widgets::rejects_a_bent_cog
+2026-10-03T11:03:40.2672001Z ──── STDOUT:             sprocket-works widgets::rejects_a_bent_cog
+2026-10-03T11:03:40.2672702Z 
+2026-10-03T11:03:40.2673201Z running 1 test
+2026-10-03T11:03:40.2673702Z test widgets::rejects_a_bent_cog ... FAILED
+2026-10-03T11:03:40.2674203Z ──── STDERR:             sprocket-works widgets::rejects_a_bent_cog
+2026-10-03T11:03:40.2674704Z thread 'widgets::rejects_a_bent_cog' panicked at src/widgets.rs:42:9:
+2026-10-03T11:03:40.2675202Z assertion `left == right` failed
+2026-10-03T11:03:40.2675703Z   left: 11
+2026-10-03T11:03:40.2676201Z  right: 12
+2026-10-03T11:03:40.2676702Z 
+2026-10-03T11:03:40.3011034Z         PASS [   0.031s] sprocket-works widgets::spins_freely
+2026-10-03T11:03:41.0080013Z         SLOW [>  0.500s] sprocket-works widgets::spins_under_load
+2026-10-03T11:03:41.5120221Z    [31;1mTRY 1 FAIL[0m [   1.204s] sprocket-works widgets::spins_under_load
+2026-10-03T11:03:41.5121003Z   RETRY 2/2 [         ] sprocket-works widgets::spins_under_load
+2026-10-03T11:03:42.6630012Z   TRY 2 PASS [   1.150s] sprocket-works widgets::spins_under_load
+2026-10-03T11:03:42.7701106Z         PASS [   0.002s] widgets::gear-teeth counts_teeth
+2026-10-03T11:03:43.9901220Z      TIMEOUT [   1.000s] widgets::gear-teeth meshes_with_a_rack
+2026-10-03T11:03:43.9940012Z ────────────
+2026-10-03T11:03:43.9940713Z      Summary [   3.774s] 6 tests run: 4 passed (1 flaky), 2 failed, 1 skipped
+2026-10-03T11:03:43.9941202Z         FAIL [   0.012s] sprocket-works widgets::rejects_a_bent_cog
+2026-10-03T11:03:43.9941701Z      TIMEOUT [   1.000s] widgets::gear-teeth meshes_with_a_rack
+2026-10-03T11:03:43.9942203Z error: test run failed
+2026-10-03T11:03:44.1101043Z ##[error]Process completed with exit code 100.

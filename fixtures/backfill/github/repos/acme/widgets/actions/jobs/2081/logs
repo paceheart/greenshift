@@ -1,0 +1,7 @@
+2026-10-08T09:14:02.3301001Z Current runner version: '2.329.0'
+2026-10-08T09:14:04.1100231Z ##[group]Run lein lint
+2026-10-08T09:14:04.1100902Z lein lint
+2026-10-08T09:14:04.1101300Z ##[endgroup]
+2026-10-08T09:14:19.4420117Z linting 41 files
+2026-10-08T09:14:19.4420822Z errors: 0, warnings: 0
+2026-10-08T09:14:19.5530044Z Post job cleanup.

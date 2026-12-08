@@ -1,0 +1,7 @@
+2026-10-09T16:05:10.0012231Z Current runner version: '2.329.0'
+2026-10-09T16:06:01.2201811Z  Nextest run ID 7d1c9e20-0b3a-4f5e-8c6d-1e2f3a4b5c6d with nextest profile: ci
+2026-10-09T16:06:01.2202290Z     Starting 2 tests across 1 binary
+2026-10-09T16:06:01.2550301Z         PASS [   0.006s] (1/2) sprocket-works widgets::parses_a_sprocket
+2026-10-09T16:06:01.2671102Z         PASS [   0.020s] (2/2) sprocket-works widgets::spins_freely
+2026-10-09T16:06:01.2940012Z ────────────
+2026-10-09T16:06:01.2940713Z      Summary [   0.031s] 2 tests run: 2 passed, 0 skipped

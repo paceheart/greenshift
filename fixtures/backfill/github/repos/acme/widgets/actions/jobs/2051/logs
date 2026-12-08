@@ -1,0 +1,13 @@
+2026-10-06T09:14:02.0011001Z Current runner version: '2.329.0'
+2026-10-06T09:14:03.5520031Z ##[group]Run set -o pipefail
+2026-10-06T09:14:03.5520672Z set -o pipefail
+2026-10-06T09:14:03.5521040Z lein test $nss 2>&1 | tee target/ci/test-shard-2.log
+2026-10-06T09:14:03.5521409Z ##[endgroup]
+2026-10-06T09:14:39.7714402Z 
+2026-10-06T09:14:39.7715110Z lein test widgets.chain-test
+2026-10-06T09:14:40.1120343Z 
+2026-10-06T09:14:40.1120998Z lein test widgets.pulley-test
+2026-10-06T09:14:41.9934120Z 
+2026-10-06T09:14:41.9934805Z Ran 9 tests containing 33 assertions.
+2026-10-06T09:14:41.9935191Z 0 failures, 0 errors.
+2026-10-06T09:14:42.1022045Z Post job cleanup.

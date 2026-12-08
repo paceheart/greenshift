@@ -1,0 +1,7 @@
+2026-10-09T16:05:11.0012231Z Current runner version: '2.329.0'
+2026-10-09T16:06:02.2201811Z  Nextest run ID 0a9b8c7d-6e5f-4a3b-8c2d-1e0f9a8b7c6d with nextest profile: ci
+2026-10-09T16:06:02.2202290Z     Starting 3 tests across 1 binary
+2026-10-09T16:06:02.2550301Z         PASS [   0.003s] (1/3) widgets::gear-teeth counts_teeth
+2026-10-09T16:06:02.2671102Z         PASS [   0.005s] (2/3) widgets::gear-teeth meshes_with_a_rack
+2026-10-09T16:06:09.0001001Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-10-09T16:06:09.1101203Z ##[error]The operation was canceled.
