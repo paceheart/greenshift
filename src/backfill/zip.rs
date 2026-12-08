@@ -5,7 +5,10 @@
 //! listed in the central directory at the archive's end. Zip64 archives
 //! are refused, and so is a file the caller wants that is encrypted, uses
 //! another compression method or is zip64; a file it does not want is
-//! passed over unread. Directory entries are left out.
+//! passed over unread. Directory entries are left out. The files wanted
+//! may hold at most [`MAX_WANTED`] bytes between them, by the sizes the
+//! archive records, so a small archive cannot ask for more memory than
+//! that, however its entries inflate or share their data.
 
 use std::io::Read;
 
@@ -24,7 +27,12 @@ pub enum ZipError {
     Method(u16),
     #[error("zip entry does not inflate to its recorded size")]
     Inflate,
+    #[error("the zip archive's wanted files hold more than {0} bytes")]
+    TooLarge(u64),
 }
+
+/// The most bytes the files [`entries`] is asked for may hold between them.
+pub const MAX_WANTED: u64 = 256 << 20;
 
 /// One file in an archive: its path there and its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +48,18 @@ const LOCAL_HEADER: u32 = 0x0403_4b50;
 /// The files in the archive whose names `wanted` accepts, in directory
 /// order. Only those are inflated, each no further than its recorded size,
 /// so an artifact's other files (a build's output, say) cost nothing and no
-/// entry inflates past what it claims to hold.
+/// entry inflates past what it claims to hold. Those files may hold at
+/// most [`MAX_WANTED`] bytes between them.
 pub fn entries(archive: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<Entry>, ZipError> {
+    entries_within(archive, wanted, MAX_WANTED)
+}
+
+/// [`entries`], with the wanted files holding at most `most` bytes.
+fn entries_within(
+    archive: &[u8],
+    wanted: impl Fn(&str) -> bool,
+    most: u64,
+) -> Result<Vec<Entry>, ZipError> {
     // The end record is 22 bytes and may be followed by a comment of up
     // to 65535 bytes; search back from the end for its signature.
     let earliest = archive.len().saturating_sub(22 + usize::from(u16::MAX));
@@ -56,6 +74,7 @@ pub fn entries(archive: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<Entr
     }
     let mut at = offset as usize;
     let mut entries = Vec::new();
+    let mut held = 0u64;
     for _ in 0..count {
         if u32_at(archive, at) != Some(DIRECTORY_ENTRY) {
             return Err(ZipError::Malformed);
@@ -83,6 +102,10 @@ pub fn entries(archive: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<Entr
         }
         if flags & 1 != 0 {
             return Err(ZipError::Encrypted);
+        }
+        held += u64::from(size);
+        if held > most {
+            return Err(ZipError::TooLarge(most));
         }
         let local = local as usize;
         if u32_at(archive, local) != Some(LOCAL_HEADER) {
@@ -192,7 +215,7 @@ mod tests {
         // The build output is not deflate at all: inflating it would fail.
         let junit = b"<testsuites/>";
         let archive = archive(&[
-            ("build/app.bin", 8, b"\xff\xff not deflate", 1 << 30),
+            ("build/app.bin", 8, b"\xff\xff not deflate", 64),
             ("junit/a.xml", 0, junit, 13),
         ]);
         assert_eq!(entries(&archive, |_| true), Err(ZipError::Inflate));
@@ -219,6 +242,30 @@ mod tests {
         assert_eq!(entries(&lying, |_| true), Err(ZipError::Inflate));
         let honest = archive(&[("junit/a.xml", 8, &bomb, 1 << 20)]);
         assert_eq!(entries(&honest, |_| true).unwrap()[0].bytes.len(), 1 << 20);
+    }
+
+    #[test]
+    fn test_entries_wanted_files_holding_more_than_the_most_are_refused() {
+        let megabyte = deflated(&vec![0; 1 << 20]);
+        let two = archive(&[
+            ("junit/a.xml", 8, &megabyte, 1 << 20),
+            ("junit/b.xml", 8, &megabyte, 1 << 20),
+        ]);
+        assert_eq!(
+            entries_within(&two, |_| true, 3 << 19),
+            Err(ZipError::TooLarge(3 << 19))
+        );
+        assert_eq!(entries_within(&two, |_| true, 2 << 20).unwrap().len(), 2);
+        // Files not wanted count for nothing.
+        let one = entries_within(&two, |name| name.ends_with("a.xml"), 3 << 19).unwrap();
+        assert_eq!(one.len(), 1);
+        // One file recording more than MAX_WANTED is refused unread.
+        let huge = u32::try_from(MAX_WANTED + 1).unwrap();
+        let claimed = archive(&[("junit/a.xml", 8, &megabyte, huge)]);
+        assert_eq!(
+            entries(&claimed, |_| true),
+            Err(ZipError::TooLarge(MAX_WANTED))
+        );
     }
 
     #[test]
