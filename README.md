@@ -889,6 +889,45 @@ the plugin. It is on Clojars as `org.clojars.paceheart/lein-greenshift`.
 :plugins [[org.clojars.paceheart/lein-greenshift "0.7.0"]]
 ```
 
+## Backfill
+
+```
+greenshift backfill --repo OWNER/REPO [--db PATH] [--dry-run] [--api-url URL]
+```
+
+Records the test results that past GitHub Actions runs left behind, from
+before greenshift was there, as history runs. Nothing is re-run: for each
+completed run, oldest first, it reads the JUnit XML files in the run's
+artifacts, as `ingest` reads them, or, when they hold no test, each job's
+log, for `lein test` (clojure.test) or `cargo nextest run` output. It reads
+every run GitHub still lists, as far back as its logs and artifacts are
+kept (90 days by default); there is no option to read less.
+
+```
+GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-run
+```
+
+- Each run read is recorded as one run with source `backfill`, its commit
+  and branch, and as files the jobs or artifact files it came from.
+- clojure.test names only failing tests, so a run read from `lein test`
+  logs holds its failures and errors, and is partial; a green one names no
+  test and is skipped. nextest names every test it ran.
+- A log that cannot be read (cut off before the runner's summary, or with
+  counts that disagree with it) is named on stderr and none of its tests is
+  recorded, so none counts as passing; the run's other jobs still are, as
+  a partial run.
+- Runs are keyed by their GitHub run id and attempt: backfilling again,
+  even after a history publish and restore, adds only runs not yet
+  recorded. If GitHub refuses (a rate limit, say), backfill stops with
+  exit 1; what it recorded stays, so run it again later.
+- `--dry-run` reads everything and writes nothing. Either way backfill
+  says how many runs it found, how many it could read, and why the rest
+  were skipped.
+- A token that can read the repository's Actions goes in `GITHUB_TOKEN`;
+  it is handed to `curl`, which backfill asks the API with, on its
+  standard input. `--api-url` is a GitHub Enterprise server's
+  `https://HOST/api/v3`.
+
 ## Durable CI history
 
 Opt-in git-ref snapshots, stock cache integration and a separate trusted publisher
