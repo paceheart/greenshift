@@ -200,5 +200,8 @@ fn backfill_help_names_forgejo() {
         .assert()
         .success()
         .stdout(predicate::str::contains("Forgejo"))
-        .stdout(predicate::str::contains("FORGEJO_TOKEN"));
+        .stdout(predicate::str::contains("FORGEJO_TOKEN"))
+        // `--ci` takes init's forges, whose help is about init's workflows.
+        .stdout(predicate::str::contains("Not isolated").not())
+        .stdout(predicate::str::contains("separate publisher").not());
 }

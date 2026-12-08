@@ -182,7 +182,14 @@ pub struct BackfillArgs {
 
     /// The forge whose Actions to read: github, or forgejo (which needs
     /// --api-url).
-    #[arg(long, value_enum, value_name = "FORGE", default_value = "github")]
+    // The values' own help is the one init gives them: not shown here.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FORGE",
+        default_value = "github",
+        hide_possible_values = true
+    )]
     pub ci: crate::init::Forge,
 
     /// History store to record the runs in (created if missing).
