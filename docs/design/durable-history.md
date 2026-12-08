@@ -25,7 +25,8 @@ greenshift run nextest --history-remote URL --history-artifact PATH
 is the whole local store: the restored history plus the run just recorded.
 `delta` is only the run this invocation recorded, found by its history id, with
 its results, the tests they name, its report memberships, its JUnit file paths
-and the rest of its metadata (`branch` and `tag` included), in the same
+and the rest of its metadata (`branch`, `tag` and the Actions run attempt it was
+recorded in included), in the same
 validated snapshot format publish reads, so what this document says of
 published snapshots and their audience holds for it too. Merging a delta
 into a history that lacks its run adds that run; merging it again adds nothing,
