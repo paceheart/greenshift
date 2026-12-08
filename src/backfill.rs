@@ -98,7 +98,7 @@ impl Skip {
             Skip::NotBeforeNative => {
                 "not finished before the oldest native run, which has no CI run id"
             }
-            Skip::Unreadable => "every test log was unreadable",
+            Skip::Unreadable => "every log or artifact file with test output was unreadable",
             Skip::NoneNamed => {
                 "no test named: clojure.test names only failing tests, and none failed"
             }
@@ -576,6 +576,61 @@ mod tests {
         assert_eq!(summary.found, 2);
         assert_eq!(summary.skipped.get(&Skip::PullRequest), Some(&1));
         assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
+    }
+
+    /// A forge listing one run whose only artifact is not a zip archive.
+    struct UnreadableArtifact;
+
+    impl Forge for UnreadableArtifact {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(vec![Artifact {
+                id: 7,
+                name: Tainted::raw("junit"),
+                expired: false,
+            }])
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Got(b"not a zip".to_vec()))
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "unreadable artifact".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_whose_only_test_output_is_an_unreadable_artifact_says_so() {
+        let mut told = Vec::new();
+        let summary = backfill(&UnreadableArtifact, None, false, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+        assert_eq!(told.len(), 1);
+        assert!(
+            told[0].starts_with("run 1 attempt 1, artifact \"junit\""),
+            "{}",
+            told[0]
+        );
+        // The reason names what was unreadable: no log was.
+        assert!(
+            Skip::Unreadable.describe().contains("artifact"),
+            "{}",
+            Skip::Unreadable.describe()
+        );
     }
 
     #[test]

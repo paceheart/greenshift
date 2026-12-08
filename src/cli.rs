@@ -894,8 +894,9 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
 }
 
 /// Backfill history from the repository's CI; see [`crate::backfill`].
-/// An unreadable log is a warning naming it; a forge that cannot be read
-/// is an error, and the runs recorded before it stay recorded.
+/// An unreadable log or artifact file is a warning naming it; a forge
+/// that cannot be read is an error, and the runs recorded before it stay
+/// recorded.
 pub fn backfill(args: &BackfillArgs) -> anyhow::Result<ExitCode> {
     use crate::backfill::github::{self, Curl, GitHub, Recorded};
     use crate::backfill::{Event, Skip};
@@ -943,7 +944,7 @@ pub fn backfill(args: &BackfillArgs) -> anyhow::Result<ExitCode> {
         !args.dry_run,
         |event| match event {
             Event::Unreadable(what) => {
-                eprintln!("greenshift: ⚠ unreadable log, not recorded: {what}");
+                eprintln!("greenshift: ⚠ unreadable test output, not recorded: {what}");
             }
             Event::Progress { done, total } => {
                 eprintln!("greenshift: went through {done} of {total} runs");

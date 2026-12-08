@@ -184,14 +184,16 @@ fn an_unreadable_log_is_named_and_never_counted_as_green() {
     backfill(&db, &[])
         .success()
         .stderr(predicate::str::contains(
-            "unreadable log, not recorded: run 104 attempt 1, job \"test\": \
+            "unreadable test output, not recorded: run 104 attempt 1, job \"test\": \
              the log ends inside a `lein test` run, before its summary",
         ))
         .stderr(predicate::str::contains(
-            "unreadable log, not recorded: run 109 attempt 1, job \"test (shard 2)\": \
+            "unreadable test output, not recorded: run 109 attempt 1, job \"test (shard 2)\": \
              the log ends inside a nextest run, before its summary",
         ))
-        .stdout(predicate::str::contains("1 every test log was unreadable"));
+        .stdout(predicate::str::contains(
+            "1 every log or artifact file with test output was unreadable",
+        ));
     let conn = Connection::open(&db).unwrap();
     // 104's only log was unreadable: nothing of it is recorded, not even
     // the failure it showed before the crash.
@@ -243,7 +245,9 @@ fn a_dry_run_counts_what_it_found_read_and_skipped_and_writes_nothing() {
         .success()
         .stdout(predicate::str::contains("found 9 runs; read 4; skipped 5:"))
         .stdout(predicate::str::contains("1 not completed"))
-        .stdout(predicate::str::contains("1 every test log was unreadable"))
+        .stdout(predicate::str::contains(
+            "1 every log or artifact file with test output was unreadable",
+        ))
         .stdout(predicate::str::contains(
             "1 no test named: clojure.test names only failing tests, and none failed",
         ))
