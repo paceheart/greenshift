@@ -115,6 +115,7 @@ fn record_as(store: &mut Store, source: &str, partial: bool, cases: &[TestCase])
                 partial,
                 branch: None,
                 tag: None,
+                ci_run: None,
             },
             cases,
         )

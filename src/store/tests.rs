@@ -13,6 +13,7 @@ const RUN: NewRun<'static> = NewRun {
     partial: false,
     branch: None,
     tag: None,
+    ci_run: None,
 };
 
 /// The paths recorded for a run, in order, as stored.
@@ -70,7 +71,7 @@ fn row(suite: &str, name: &str, outcome: &str, ms: Option<i64>) -> Row {
 fn fresh_store_is_at_the_current_schema_version() {
     let store = Store::open_in_memory().unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 5);
+    assert_eq!(SCHEMA_VERSION, 6);
 }
 
 #[test]
@@ -102,7 +103,8 @@ fn schema_has_runs_tests_and_results() {
             "partial",
             "branch",
             "tag",
-            "history_id"
+            "history_id",
+            "ci_run"
         ]
     );
     assert_eq!(
@@ -638,6 +640,7 @@ fn run_from(source: &'static str) -> NewRun<'static> {
         partial: false,
         branch: None,
         tag: None,
+        ci_run: None,
     }
 }
 
@@ -1148,6 +1151,7 @@ fn record_run_rejects_a_run_with_both_a_branch_and_a_tag() {
     let both = NewRun {
         branch: Some("main"),
         tag: Some("v1"),
+        ci_run: None,
         ..RUN
     };
     let err = store.record_run(&both, &[]).unwrap_err();
@@ -1277,5 +1281,136 @@ fn a_run_is_recorded_with_its_tag_or_none() {
     assert_eq!(
         tags,
         [Some("v1.2.0".into()), None, Some("v2.0.0-rc1".into())]
+    );
+}
+
+const CI_RUN: &str = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
+
+/// Set every run's `ingested_at` from `source` to `at`.
+fn ingested(store: &Store, source: &str, at: &str) {
+    store
+        .conn
+        .execute(
+            "UPDATE runs SET ingested_at = ?1 WHERE source = ?2",
+            [at, source],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_run_recorded_in_a_ci_run_is_found_by_its_digest() {
+    let mut store = Store::open_in_memory().unwrap();
+    assert!(!store.has_ci_run(CI_RUN).unwrap());
+    // Two jobs of one CI run each record a run.
+    for _ in 0..2 {
+        store
+            .record_run(
+                &NewRun {
+                    ci_run: Some(CI_RUN),
+                    ..RUN
+                },
+                &[],
+            )
+            .unwrap();
+    }
+    assert!(store.has_ci_run(CI_RUN).unwrap());
+    assert!(!store.has_ci_run(&"0".repeat(64)).unwrap());
+    // A digest that is not 64 lowercase hex digits is refused.
+    assert!(store
+        .record_run(
+            &NewRun {
+                ci_run: Some("C1"),
+                ..RUN
+            },
+            &[],
+        )
+        .is_err());
+}
+
+#[test]
+fn the_oldest_run_is_given_only_while_a_run_lacks_its_ci_run() {
+    let mut store = Store::open_in_memory().unwrap();
+    assert_eq!(
+        store.oldest_run_if_any_lacks_ci_run("backfill").unwrap(),
+        None
+    );
+    let ci = NewRun {
+        source: "ci",
+        ci_run: Some(CI_RUN),
+        ..RUN
+    };
+    store.record_run(&ci, &[]).unwrap();
+    store
+        .record_run(
+            &NewRun {
+                source: "backfill",
+                ..RUN
+            },
+            &[],
+        )
+        .unwrap();
+    // Every run but backfill's has its CI run: no oldest.
+    assert_eq!(
+        store.oldest_run_if_any_lacks_ci_run("backfill").unwrap(),
+        None
+    );
+    store.record_run(&RUN, &[]).unwrap();
+    ingested(&store, "backfill", "2026-01-01T00:00:00.000Z");
+    ingested(&store, "ci", "2026-03-01T00:00:00.000Z");
+    ingested(&store, "nextest", "2026-05-01T12:30:45.678Z");
+    // The oldest run, whether it has its CI run or not, to the second.
+    assert_eq!(
+        store.oldest_run_if_any_lacks_ci_run("backfill").unwrap(),
+        Some("2026-03-01T00:00:00".to_owned())
+    );
+    // An ingested_at not written as greenshift writes it is left out.
+    ingested(&store, "ci", "yesterday");
+    assert_eq!(
+        store.oldest_run_if_any_lacks_ci_run("backfill").unwrap(),
+        Some("2026-05-01T12:30:45".to_owned())
+    );
+}
+
+/// A store at schema version 5, before runs had their CI run, holding one
+/// run from `ingest`.
+fn version_5_store(path: &std::path::Path) {
+    let conn = Connection::open(path).unwrap();
+    for sql in &MIGRATIONS[..5] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.execute_batch(
+        "PRAGMA user_version = 5;
+         INSERT INTO runs (source, ingested_at, history_id)
+         VALUES ('junit', '2026-02-02T02:02:02.000Z', lower(hex(randomblob(16))));",
+    )
+    .unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+}
+
+#[test]
+fn a_version_5_store_is_read_and_migrated_with_no_ci_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    version_5_store(&path);
+    let read_only = Store::open_read_only(&path).unwrap().unwrap();
+    assert_eq!(read_only.schema_version().unwrap(), 5);
+    assert!(!read_only.has_ci_run(CI_RUN).unwrap());
+    assert_eq!(
+        read_only
+            .oldest_run_if_any_lacks_ci_run("backfill")
+            .unwrap(),
+        Some("2026-02-02T02:02:02".to_owned())
+    );
+    drop(read_only);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+    assert_eq!(
+        strings(&store, "SELECT coalesce(ci_run, 'none') FROM runs"),
+        ["none"]
+    );
+    assert_eq!(
+        store.oldest_run_if_any_lacks_ci_run("backfill").unwrap(),
+        Some("2026-02-02T02:02:02".to_owned())
     );
 }

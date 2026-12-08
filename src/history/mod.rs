@@ -1290,6 +1290,7 @@ mod tests {
                     partial: false,
                     branch: None,
                     tag: None,
+                    ci_run: None,
                 },
                 std::iter::empty(),
             )
@@ -2045,7 +2046,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let database = dir.path().join("legacy");
         fixture(&database, "legacy");
-        rusqlite::Connection::open(&database).unwrap().execute_batch("DROP TABLE report_memberships; DROP INDEX runs_by_history_id; ALTER TABLE runs DROP COLUMN history_id; PRAGMA user_version=3;").unwrap();
+        rusqlite::Connection::open(&database).unwrap().execute_batch("DROP INDEX runs_by_ci_run; ALTER TABLE runs DROP COLUMN ci_run; DROP TABLE report_memberships; DROP INDEX runs_by_history_id; ALTER TABLE runs DROP COLUMN history_id; PRAGMA user_version=3;").unwrap();
         let remote = remote_repository(&dir.path().join("remote.git"));
         let blob = remote
             .git(
@@ -2111,6 +2112,7 @@ mod tests {
             partial: false,
             branch: None,
             tag: None,
+            ci_run: None,
         };
         let mut store = Store::open(&database).unwrap();
         store.record_import(&run, &keys, report.cases()).unwrap();

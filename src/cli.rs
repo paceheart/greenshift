@@ -1286,6 +1286,7 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
         partial: args.partial,
         branch: git_ref.as_ref().and_then(GitRef::branch),
         tag: git_ref.as_ref().and_then(GitRef::tag),
+        ci_run: None,
     };
     let recorded = if let Some(keys) = &keys {
         match store.record_import(&run, keys, &cases)? {
@@ -1375,6 +1376,7 @@ pub fn import_rtptorrent(args: &RtptorrentArgs) -> anyhow::Result<()> {
             partial: false,
             branch: None,
             tag: None,
+            ci_run: None,
         };
         match store.record_import(&run, &keys, job.cases())? {
             ImportAcknowledgement::Recorded(run) => {

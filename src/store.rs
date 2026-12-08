@@ -38,6 +38,13 @@
 //! or NULL when none names one. A run has at most one of them. Runs
 //! written before version 3 keep NULL in both: what they ran on is not
 //! known.
+//!
+//! Schema version 6 adds `runs.ci_run`: for a run recorded inside a CI run
+//! (a GitHub Actions run attempt), the digest of that CI run's identity,
+//! the digest `backfill` keys the same CI run by, so it does not record a
+//! CI run already recorded here a second time. NULL for a run recorded
+//! outside CI, by `backfill` or `import`, or before version 6. Not unique:
+//! each job of a CI run records its own run.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -128,6 +135,12 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (namespace, fingerprint_version, digest)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX report_memberships_by_run ON report_memberships(run_id);
+    "#,
+    // 6: the CI run a run was recorded in, when known.
+    r#"
+    ALTER TABLE runs ADD COLUMN ci_run TEXT CHECK (ci_run IS NULL OR
+        (length(ci_run) = 64 AND ci_run NOT GLOB '*[^0-9a-f]*'));
+    CREATE INDEX runs_by_ci_run ON runs(ci_run);
     "#,
 ];
 
@@ -304,6 +317,9 @@ pub struct NewRun<'a> {
     pub branch: Option<&'a str>,
     /// The tag the tests ran on, if known; never with a branch.
     pub tag: Option<&'a str>,
+    /// The digest of the CI run it was recorded in, if known: 64 lowercase
+    /// hex digits (see `backfill::ci_run`).
+    pub ci_run: Option<&'a str>,
 }
 
 /// What [`Store::record_run`] wrote.
@@ -670,6 +686,49 @@ impl Store {
             .map_err(sqlite_err(&self.path))
     }
 
+    /// Whether a run recorded in the CI run whose digest is `ci_run` is
+    /// recorded. A store read at a schema older than version 6 holds none.
+    pub fn has_ci_run(&self, ci_run: &str) -> Result<bool, StoreError> {
+        if self.version < 6 {
+            return Ok(false);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE ci_run = ?1)",
+                [ci_run],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err(&self.path))
+    }
+
+    /// When the oldest run not from `source` was recorded, if any run not
+    /// from `source` has no CI run (every run, at a schema older than
+    /// version 6): its `ingested_at`, UTC, to the second, as
+    /// `YYYY-MM-DDTHH:MM:SS`. A run whose `ingested_at` is not written so
+    /// (one restored from a hand-made snapshot) is left out of the oldest.
+    pub fn oldest_run_if_any_lacks_ci_run(
+        &self,
+        source: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let lacks = if self.version >= 6 {
+            "ci_run IS NULL"
+        } else {
+            "1"
+        };
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM runs WHERE source != ?1 AND {lacks})
+                     THEN (SELECT min(substr(ingested_at, 1, 19)) FROM runs WHERE source != ?1
+                           AND ingested_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*')
+                     END"
+                ),
+                [source],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err(&self.path))
+    }
+
     /// Every run from `sources` (from every source when `sources` is
     /// empty) with its results, read in one transaction so the runs and
     /// results agree.
@@ -777,14 +836,15 @@ fn insert_run(
     merged: &[TestCase],
 ) -> rusqlite::Result<Recorded> {
     tx.execute(
-        "INSERT INTO runs (commit_sha, source, partial, branch, tag, history_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(16))))",
+        "INSERT INTO runs (commit_sha, source, partial, branch, tag, ci_run, history_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, lower(hex(randomblob(16))))",
         params![
             run.commit.map(CommitId::as_str),
             run.source,
             run.partial,
             run.branch,
-            run.tag
+            run.tag,
+            run.ci_run
         ],
     )?;
     let run_id = tx.last_insert_rowid();
@@ -1013,6 +1073,7 @@ mod import_tests {
         partial: false,
         branch: None,
         tag: None,
+        ci_run: None,
     };
 
     fn keys(bytes: &[&[u8]]) -> ReportKeySet {
@@ -1076,6 +1137,7 @@ mod import_tests {
             source: "other",
             partial: false,
             tag: Some("v1"),
+            ci_run: None,
             files: &changed_files,
             ..RUN
         };

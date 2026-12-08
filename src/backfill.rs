@@ -177,6 +177,7 @@ pub fn backfill(
             partial: verdicts.partial,
             branch: run.branch.as_deref(),
             tag: None,
+            ci_run: None,
         };
         match store.record_import(&new_run, &ReportKeySet::new([key])?, &verdicts.cases)? {
             ImportAcknowledgement::Recorded(_) => summary.recorded += 1,

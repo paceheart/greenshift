@@ -53,6 +53,7 @@ struct RunMetadataBuilder {
     partial: i64,
     branch: Option<FrozenText>,
     tag: Option<FrozenText>,
+    ci_run: Option<FrozenText>,
 }
 
 impl RunMetadataBuilder {
@@ -65,6 +66,7 @@ impl RunMetadataBuilder {
             partial: metadata.partial(),
             branch: metadata.branch().cloned(),
             tag: metadata.tag().cloned(),
+            ci_run: metadata.ci_run().cloned(),
         }
     }
 
@@ -78,6 +80,7 @@ impl RunMetadataBuilder {
             self.branch,
             self.tag,
         )
+        .with_ci_run(self.ci_run)
     }
 }
 
@@ -279,13 +282,16 @@ fn load_runs(
     let tests = dictionary.freeze();
     let mut runs = BTreeMap::new();
     let run_sql = match version {
-        1 => "SELECT id,commit_sha,source,ingested_at,0,NULL,NULL,NULL FROM runs ORDER BY id",
-        2 => "SELECT id,commit_sha,source,ingested_at,partial,NULL,NULL,NULL FROM runs ORDER BY id",
+        1 => "SELECT id,commit_sha,source,ingested_at,0,NULL,NULL,NULL,NULL FROM runs ORDER BY id",
+        2 => "SELECT id,commit_sha,source,ingested_at,partial,NULL,NULL,NULL,NULL FROM runs ORDER BY id",
         3 => {
-            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,NULL FROM runs ORDER BY id"
+            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,NULL,NULL FROM runs ORDER BY id"
+        }
+        4 | 5 => {
+            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id,NULL FROM runs ORDER BY id"
         }
         _ => {
-            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id FROM runs ORDER BY id"
+            "SELECT id,commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run FROM runs ORDER BY id"
         }
     };
     let mut stmt = conn.prepare(run_sql)?;
@@ -304,12 +310,22 @@ fn load_runs(
             partial: row.get(4)?,
             branch: optional_text(row, 5)?,
             tag: optional_text(row, 6)?,
+            ci_run: optional_text(row, 8)?,
         };
         if id <= 0
             || ![0, 1].contains(&metadata.partial)
             || (metadata.branch.is_some() && metadata.tag.is_some())
         {
             return Err(invalid("invalid run id, partial flag, or branch/tag"));
+        }
+        if metadata.ci_run.as_ref().is_some_and(|ci_run| {
+            ci_run.len() != 64
+                || !ci_run
+                    .as_str()
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
+            return Err(invalid("run CI run must be 64 lowercase hex digits"));
         }
         if version >= 4
             && (metadata.history_id.len() != 32
@@ -504,7 +520,7 @@ fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
     });
     for run in chronological {
         let metadata = run.metadata();
-        conn.execute("INSERT INTO runs(commit_sha,source,ingested_at,partial,branch,tag,history_id) VALUES (?1,?2,?3,?4,?5,?6,?7)",params![metadata.commit().map(FrozenText::as_str),metadata.source().as_str(),metadata.at().as_str(),metadata.partial(),metadata.branch().map(FrozenText::as_str),metadata.tag().map(FrozenText::as_str),metadata.history_id().as_str()])?;
+        conn.execute("INSERT INTO runs(commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",params![metadata.commit().map(FrozenText::as_str),metadata.source().as_str(),metadata.at().as_str(),metadata.partial(),metadata.branch().map(FrozenText::as_str),metadata.tag().map(FrozenText::as_str),metadata.history_id().as_str(),metadata.ci_run().map(FrozenText::as_str)])?;
         let id = conn.last_insert_rowid();
         for report in run.reports().as_slice() {
             conn.execute("INSERT INTO report_memberships(run_id,namespace,fingerprint_version,digest) VALUES (?1,?2,?3,?4)", params![id,report.namespace(),report.version(),report.digest()])?;
@@ -824,6 +840,7 @@ mod import_tests {
                     partial: false,
                     branch: None,
                     tag: None,
+                    ci_run: None,
                 },
                 &keys,
                 &cases,
@@ -934,6 +951,7 @@ mod import_tests {
                     partial: false,
                     branch: None,
                     tag: None,
+                    ci_run: None,
                 },
                 report.cases(),
             )
@@ -1075,6 +1093,7 @@ mod import_tests {
                     partial: false,
                     branch: None,
                     tag: None,
+                    ci_run: None,
                 },
                 std::iter::empty(),
             )
@@ -1224,6 +1243,35 @@ mod import_tests {
         assert_eq!((branch, tag.as_deref()), (None, Some("v1.2.0")));
     }
 
+    /// A native run's CI run goes through a snapshot and its delta, so
+    /// backfill still finds it after a publish and restore.
+    #[test]
+    fn test_snapshot_and_snapshot_run_carry_the_runs_ci_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let whole = dir.path().join("whole");
+        let delta = dir.path().join("delta");
+        let ci_run = "ab".repeat(32);
+        record(&db, &[A]);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("UPDATE runs SET ci_run=?1 WHERE id=1", [&ci_run])
+            .unwrap();
+        let id: String = conn
+            .query_row("SELECT history_id FROM runs WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+        snapshot(&db, &whole).unwrap();
+        snapshot_run(&db, &id, &delta).unwrap();
+        for output in [&whole, &delta] {
+            validate(output).unwrap();
+            let stored: Option<String> = Connection::open(output)
+                .unwrap()
+                .query_row("SELECT ci_run FROM runs", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(stored.as_deref(), Some(ci_run.as_str()));
+        }
+    }
+
     #[test]
     fn test_snapshot_run_merges_into_history_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1264,6 +1312,7 @@ mod import_tests {
                         partial: false,
                         branch: None,
                         tag: None,
+                        ci_run: None,
                     },
                     std::iter::empty(),
                 )
@@ -1324,6 +1373,7 @@ mod import_tests {
                     partial: false,
                     branch: None,
                     tag: None,
+                    ci_run: None,
                 },
                 &cases,
             )
@@ -1999,6 +2049,7 @@ mod tests {
                     "branch",
                     "tag",
                     "history_id",
+                    "ci_run",
                 ],
             ),
             ("tests", vec!["id", "suite", "name"]),
