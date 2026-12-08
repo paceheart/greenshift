@@ -1,0 +1,21 @@
+{
+  "total_count": 2,
+  "jobs": [
+    {
+      "id": 2091,
+      "run_id": 109,
+      "name": "test (shard 1)",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/acme/widgets/actions/runs/109/job/2091"
+    },
+    {
+      "id": 2092,
+      "run_id": 109,
+      "name": "test (shard 2)",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "html_url": "https://github.com/acme/widgets/actions/runs/109/job/2092"
+    }
+  ]
+}

@@ -1,0 +1,211 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use super::*;
+
+fn recording() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/backfill/github")
+}
+
+fn widgets() -> GitHub<Recorded> {
+    GitHub::new(
+        Recorded::new(&recording()),
+        "acme/widgets".parse().unwrap(),
+        "github.com",
+    )
+}
+
+/// Answers from a map, remembering what was asked.
+#[derive(Default)]
+struct Fake {
+    answers: HashMap<String, Response>,
+    asked: RefCell<Vec<String>>,
+}
+
+impl Transport for Fake {
+    fn get(&self, request: &str) -> Result<Response, ForgeError> {
+        self.asked.borrow_mut().push(request.to_owned());
+        Ok(self.answers.get(request).cloned().unwrap_or(Response {
+            status: 404,
+            body: Vec::new(),
+        }))
+    }
+}
+
+fn ok(json: &str) -> Response {
+    Response {
+        status: 200,
+        body: json.as_bytes().to_vec(),
+    }
+}
+
+#[test]
+fn repo_is_owner_slash_name() {
+    assert!("acme/widgets".parse::<Repo>().is_ok());
+    assert!("acme/wid.gets-2_x".parse::<Repo>().is_ok());
+    for bad in [
+        "acme",
+        "acme/",
+        "/widgets",
+        "a/b/c",
+        "acme/..",
+        "acme/wid gets",
+        "acme/w?x",
+    ] {
+        assert_eq!(bad.parse::<Repo>(), Err(RepoError), "{bad}");
+    }
+}
+
+#[test]
+fn runs_are_read_from_the_recording() {
+    let runs = widgets().runs().unwrap();
+    assert_eq!(runs.len(), 9);
+    let second = runs.iter().find(|run| run.id == 102).unwrap();
+    assert_eq!(second.attempt, 2);
+    assert!(second.completed);
+    assert_eq!(second.branch.as_deref(), Some("main"));
+    assert_eq!(
+        second.commit.as_ref().map(CommitId::as_str).map(str::len),
+        Some(40)
+    );
+    assert!(!runs.iter().find(|run| run.id == 106).unwrap().completed);
+}
+
+#[test]
+fn jobs_are_those_of_the_runs_attempt() {
+    let forge = widgets();
+    let runs = forge.runs().unwrap();
+    let second = runs.iter().find(|run| run.id == 102).unwrap();
+    let jobs = forge.jobs(second).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].id, 2021);
+    assert_eq!(jobs[0].name.as_raw(), "nextest");
+    assert_eq!(
+        jobs[0].url,
+        "https://github.com/acme/widgets/actions/runs/102/job/2021"
+    );
+}
+
+#[test]
+fn artifacts_say_whether_they_expired_and_download_as_archives() {
+    let forge = widgets();
+    let runs = forge.runs().unwrap();
+    let third = runs.iter().find(|run| run.id == 103).unwrap();
+    let artifacts = forge.artifacts(third).unwrap();
+    assert_eq!(
+        artifacts
+            .iter()
+            .map(|artifact| (artifact.id, artifact.expired))
+            .collect::<Vec<_>>(),
+        [(3031, false), (3032, true)]
+    );
+    assert!(matches!(
+        forge.artifact_archive(&artifacts[0]).unwrap(),
+        Fetched::Got(bytes) if bytes.starts_with(b"PK")
+    ));
+}
+
+#[test]
+fn a_log_the_forge_no_longer_keeps_is_gone() {
+    let job = Job {
+        id: 2071,
+        name: Tainted::raw("test"),
+        url: String::new(),
+    };
+    assert_eq!(widgets().job_log(&job).unwrap(), Fetched::Gone);
+}
+
+#[test]
+fn listings_are_read_page_by_page_until_a_short_page() {
+    let mut fake = Fake::default();
+    let page = |ids: &[u64]| {
+        let runs: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"id":{id},"status":"completed"}}"#))
+            .collect();
+        ok(&format!(r#"{{"workflow_runs":[{}]}}"#, runs.join(",")))
+    };
+    let path = "/repos/acme/widgets/actions/runs";
+    fake.answers
+        .insert(format!("{path}?per_page=2&page=1"), page(&[9, 8]));
+    fake.answers
+        .insert(format!("{path}?per_page=2&page=2"), page(&[7, 6]));
+    fake.answers
+        .insert(format!("{path}?per_page=2&page=3"), page(&[5]));
+    let forge = GitHub::new(fake, "acme/widgets".parse().unwrap(), "github.com").with_per_page(2);
+    let ids: Vec<u64> = forge.runs().unwrap().iter().map(|run| run.id).collect();
+    assert_eq!(ids, [9, 8, 7, 6, 5]);
+    assert_eq!(forge.transport.asked.borrow().len(), 3);
+}
+
+#[test]
+fn a_refused_listing_is_an_error_naming_the_status() {
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?per_page=100&page=1".to_owned(),
+        Response {
+            status: 403,
+            body: b"{}".to_vec(),
+        },
+    );
+    let forge = GitHub::new(fake, "acme/widgets".parse().unwrap(), "github.com");
+    let error = forge.runs().unwrap_err().to_string();
+    assert!(error.contains("HTTP 403"), "{error}");
+    assert!(error.contains("backfill again later"), "{error}");
+}
+
+#[test]
+fn a_run_attempt_has_one_identity_on_one_github() {
+    let forge = widgets();
+    let runs = forge.runs().unwrap();
+    let identities: std::collections::HashSet<String> =
+        runs.iter().map(|run| forge.run_identity(run)).collect();
+    assert_eq!(identities.len(), runs.len());
+    let mut again = runs[0].clone();
+    again.attempt += 1;
+    assert!(!identities.contains(&forge.run_identity(&again)));
+}
+
+#[test]
+fn the_host_of_an_api_url() {
+    assert_eq!(host_of(DEFAULT_API), "github.com");
+    assert_eq!(host_of("https://code.example/api/v3"), "code.example");
+}
+
+#[test]
+fn curl_takes_only_https_api_urls_without_credentials() {
+    assert!(Curl::new(DEFAULT_API, None).is_ok());
+    assert!(Curl::new("https://code.example/api/v3/", None).is_ok());
+    for bad in [
+        "http://api.github.com",
+        "https://user:pw@api.github.com",
+        "https://api.github.com?x=1",
+        "https://",
+        "api.github.com",
+    ] {
+        assert_eq!(Curl::new(bad, None).err(), Some(CurlError::Url), "{bad}");
+    }
+    let token = Some(SecretString::from("bad\"token".to_owned()));
+    assert_eq!(Curl::new(DEFAULT_API, token).err(), Some(CurlError::Token));
+}
+
+#[test]
+fn the_token_goes_to_curl_on_stdin_never_on_its_command_line() {
+    let secret = "test-token-0123456789";
+    let curl = Curl::new(DEFAULT_API, Some(SecretString::from(secret.to_owned()))).unwrap();
+    let args = curl.args("/repos/acme/widgets/actions/runs", Path::new("out"));
+    assert!(args
+        .iter()
+        .all(|arg| !arg.to_string_lossy().contains(secret)));
+    assert_eq!(
+        args.last().unwrap(),
+        "https://api.github.com/repos/acme/widgets/actions/runs"
+    );
+    assert!(curl
+        .config()
+        .contains(&format!("header = \"Authorization: Bearer {secret}\"")));
+    assert!(!Curl::new(DEFAULT_API, None)
+        .unwrap()
+        .config()
+        .contains("Authorization"));
+}
