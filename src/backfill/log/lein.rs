@@ -60,10 +60,11 @@ pub fn read(lines: &[String]) -> Reading {
                 Some((ns, var)) if var == ns => (ns, FIXTURES),
                 Some((ns, var)) => (ns, var),
                 None => {
+                    // Outside any `lein test`, not lein's (webpack prints
+                    // `ERROR in <module>`). Were it clojure.test's, the
+                    // summary it ends with counts it, and the counts disagree.
                     let Some(ns) = namespace else {
-                        return Reading::Unreadable(format!(
-                            "`{line}` names no namespace: no `lein test <namespace>` before it"
-                        ));
+                        continue;
                     };
                     (ns, innermost(rest).unwrap_or(FIXTURES))
                 }
@@ -242,6 +243,23 @@ mod tests {
                 complete: false,
             }
         );
+    }
+
+    #[test]
+    fn test_read_error_in_outside_any_lein_test_holds_no_tests() {
+        // webpack's own `ERROR in <module>`, in a job lein never ran in.
+        let log = "npm run build\nERROR in ./src/index.js\nModule not found: Error: \
+                   Can't resolve './cogs'\nwebpack compiled with 1 error\n";
+        assert_eq!(read(&lines(log)), Reading::NoTests);
+    }
+
+    #[test]
+    fn test_read_failures_with_no_lein_test_before_them_are_unreadable() {
+        // clojure.test's summary counts failures the log names no
+        // namespace for: they cannot be read, and the log is unreadable.
+        let log = "FAIL in (adds) (b_test.clj:3)\n\
+                   Ran 1 tests containing 1 assertions.\n1 failures, 0 errors.\n";
+        assert!(matches!(read(&lines(log)), Reading::Unreadable(_)));
     }
 
     #[test]
