@@ -133,6 +133,9 @@ pub fn backfill(
 ) -> anyhow::Result<Summary> {
     let mut runs = forge.runs()?;
     runs.sort_by(|a, b| (&a.created_at, a.id, a.attempt).cmp(&(&b.created_at, b.id, b.attempt)));
+    // A listing read page by page can show a run twice, when runs created
+    // while it is read push it onto the next page; it is one run.
+    runs.dedup_by(|a, b| (a.id, a.attempt) == (b.id, b.attempt));
     let mut summary = Summary::default();
     let total = runs.len();
     for run in &runs {
@@ -306,4 +309,58 @@ fn read_run(
     } else {
         Err(Skip::NoTestOutput)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge::{Artifact, ForgeError, Job};
+
+    /// A forge listing `runs`, none of which left anything behind.
+    struct Listed(Vec<Run>);
+
+    impl Forge for Listed {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(self.0.clone())
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "listed".to_owned()
+        }
+    }
+
+    fn run(id: u64, attempt: u64) -> Run {
+        Run {
+            id,
+            attempt,
+            workflow: Tainted::raw("test"),
+            commit: None,
+            branch: None,
+            completed: true,
+            created_at: format!("2026-10-0{id}T00:00:00Z"),
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_listed_twice_is_found_once() {
+        // Run 2 listed on two pages; run 3 at two attempts, which are two runs.
+        let forge = Listed(vec![run(3, 2), run(2, 1), run(2, 1), run(3, 1), run(1, 1)]);
+        let summary = backfill(&forge, None, false, |_| {}).unwrap();
+        assert_eq!(summary.found, 4);
+        assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&4));
+    }
 }
