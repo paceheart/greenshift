@@ -484,6 +484,28 @@ mod tests {
     }
 
     #[test]
+    fn test_entries_a_wanted_file_whose_crc_does_not_match_its_data_is_refused() {
+        let junit = b"<testsuites/>";
+        for method in [0, 8] {
+            let data = if method == 8 {
+                deflated(junit)
+            } else {
+                junit.to_vec()
+            };
+            let honest = archive(&[("junit/a.xml", method, &data, 13)]);
+            assert_eq!(entries(&honest, |_| true).unwrap()[0].bytes, junit);
+            // The directory entry's CRC-32, 16 bytes into it, one bit off.
+            let mut corrupt = honest;
+            let end = corrupt.len() - 22;
+            let at = usize::try_from(u32_at(&corrupt, end + 16).unwrap()).unwrap();
+            corrupt[at + 16] ^= 1;
+            assert_eq!(entries(&corrupt, |_| true), Err(ZipError::Inflate));
+            // A file not wanted is not read, so its CRC is never checked.
+            assert_eq!(entries(&corrupt, |_| false), Ok(Vec::new()));
+        }
+    }
+
+    #[test]
     fn test_entries_wanted_files_of_their_own_names_sharing_one_stream_are_refused() {
         // As files of one name sharing a stream are, but with names of
         // their own, so the crate lists all four.
