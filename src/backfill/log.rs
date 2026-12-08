@@ -7,7 +7,9 @@
 //! which GitHub Actions echoes before it runs folded into a `##[group]Run
 //! ...`, is dropped, so a `lein test ns` there is not taken for lein's
 //! output. A group the workflow opens itself (`::group::Tests`) may hold
-//! the runner's output, and is kept. Then
+//! the runner's output, and is kept; one it titles `Run ...` cannot be
+//! told from a step's script, so a log with a runner's own output there
+//! is unreadable. Then
 //! each runner's reader looks for its own output: [`lein`] for `lein
 //! test` (clojure.test) and [`nextest`] for `cargo nextest run`.
 //!
@@ -45,7 +47,15 @@ pub enum Reading {
 /// Read a job's log, whatever runner wrote it.
 pub fn read(bytes: &[u8]) -> Reading {
     let text = String::from_utf8_lossy(bytes);
-    let lines = clean(&text);
+    let (lines, script) = split(&text);
+    // A group the workflow titles `Run ...` is written as a step's echoed
+    // script is, and dropped as one: output in it would go unread.
+    if let Some(line) = script.iter().find(|line| is_runner_output(line)) {
+        return Reading::Unreadable(format!(
+            "test output `{}` is in a group titled as a step's script is",
+            Tainted::raw(line.trim())
+        ));
+    }
     let readings = [lein::read(&lines), nextest::read(&lines)];
     let mut cases = Vec::new();
     let mut complete = true;
@@ -73,8 +83,15 @@ pub fn read(bytes: &[u8]) -> Reading {
 
 /// The log's lines as the runner printed them: see the module docs.
 pub fn clean(text: &str) -> Vec<String> {
+    split(text).0
+}
+
+/// The log's lines as the runner printed them, and the lines dropped as
+/// steps' echoed scripts.
+fn split(text: &str) -> (Vec<String>, Vec<String>) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = Vec::new();
+    let mut scripts = Vec::new();
     let mut script = false;
     for line in text.split('\n') {
         let line = strip_ansi(strip_timestamp(line.trim_end_matches('\r')));
@@ -86,11 +103,25 @@ pub fn clean(text: &str) -> Vec<String> {
             script = false;
             continue;
         }
-        if !script {
+        if script {
+            scripts.push(line);
+        } else {
             lines.push(line);
         }
     }
-    lines
+    (lines, scripts)
+}
+
+/// Whether `line` is one only a test runner prints, never a script that
+/// runs one: nextest's start or summary, or clojure.test's failure or
+/// summary.
+fn is_runner_output(line: &str) -> bool {
+    let line = line.trim();
+    (line.starts_with("Starting ") && line.contains(" across "))
+        || line.starts_with("Summary [")
+        || line.starts_with("FAIL in (")
+        || line.starts_with("ERROR in (")
+        || (line.starts_with("Ran ") && line.contains(" tests containing "))
 }
 
 /// `line` without the `2026-10-02T09:14:01.1022341Z ` GitHub Actions puts
@@ -217,6 +248,31 @@ mod tests {
                 complete: true,
             }
         );
+    }
+
+    #[test]
+    fn test_read_runner_output_in_a_group_titled_like_a_step_script_is_unreadable() {
+        // `echo "::group::Run tests"` is written `##[group]Run tests`, as a
+        // step's echoed script is: dropped as one, its output would vanish
+        // and leave a failing job's tests out of a run read as whole.
+        let nextest = "##[group]Run tests\n\
+                       \x20   Starting 1 test across 1 binary\n\
+                       \x20       FAIL [   0.012s] crate-a mod::fails\n\
+                       \x20    Summary [   0.020s] 1 test run: 0 passed, 1 failed, 0 skipped\n\
+                       ##[endgroup]\n";
+        assert!(matches!(read(nextest.as_bytes()), Reading::Unreadable(_)));
+        let lein = "##[group]Run tests\n\
+                    lein test a.b-test\n\
+                    lein test :only a.b-test/adds\n\
+                    FAIL in (adds) (b_test.clj:3)\n\
+                    ##[endgroup]\n";
+        assert!(matches!(read(lein.as_bytes()), Reading::Unreadable(_)));
+        // A step's echoed script naming a runner is still no output.
+        let script = "##[group]Run lein test a.b-test\n\
+                      lein test a.b-test\n\
+                      shell: /usr/bin/bash -e {0}\n\
+                      ##[endgroup]\n";
+        assert_eq!(read(script.as_bytes()), Reading::NoTests);
     }
 
     #[test]
