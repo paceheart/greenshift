@@ -192,6 +192,7 @@ impl<T: Transport> Forge for GitHub<T> {
                         .or_else(|| text(run, "created_at"))
                         .unwrap_or_default(),
                     updated_at: text(run, "updated_at").unwrap_or_default(),
+                    url: text(run, "html_url"),
                 })
             })
             .collect()

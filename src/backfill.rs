@@ -547,6 +547,7 @@ mod tests {
             created_at: format!("2026-10-0{id}T00:00:00Z"),
             started_at: format!("2026-10-0{id}T00:01:00Z"),
             updated_at: format!("2026-10-0{id}T00:10:00Z"),
+            url: None,
         }
     }
 

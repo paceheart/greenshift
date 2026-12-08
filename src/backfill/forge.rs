@@ -33,6 +33,8 @@ pub struct Run {
     /// When it last changed, as the forge writes it (RFC 3339): for a
     /// completed run, when it finished. Empty when the forge gives none.
     pub updated_at: String,
+    /// Where the run can be seen, if the listing says.
+    pub url: Option<String>,
 }
 
 /// One job of a run.
