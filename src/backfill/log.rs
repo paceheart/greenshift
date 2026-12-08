@@ -3,9 +3,11 @@
 //!
 //! A log is first cleaned as a forge writes it: a UTF-8 byte order mark,
 //! the timestamp GitHub Actions puts before every line, terminal colour
-//! codes and carriage returns are taken off, and the lines a forge folds
-//! into a `##[group]` (the step's own script, echoed before it runs) are
-//! dropped, so a `lein test ns` there is not taken for lein's output. Then
+//! codes and carriage returns are taken off, and the step's own script,
+//! which GitHub Actions echoes before it runs folded into a `##[group]Run
+//! ...`, is dropped, so a `lein test ns` there is not taken for lein's
+//! output. A group the workflow opens itself (`::group::Tests`) may hold
+//! the runner's output, and is kept. Then
 //! each runner's reader looks for its own output: [`lein`] for `lein
 //! test` (clojure.test) and [`nextest`] for `cargo nextest run`.
 //!
@@ -72,18 +74,18 @@ pub fn read(bytes: &[u8]) -> Reading {
 pub fn clean(text: &str) -> Vec<String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = Vec::new();
-    let mut grouped = false;
+    let mut script = false;
     for line in text.split('\n') {
         let line = strip_ansi(strip_timestamp(line.trim_end_matches('\r')));
-        if line.starts_with("##[group]") {
-            grouped = true;
+        if let Some(title) = line.strip_prefix("##[group]") {
+            script = title.starts_with("Run ");
             continue;
         }
         if line.starts_with("##[endgroup]") {
-            grouped = false;
+            script = false;
             continue;
         }
-        if !grouped {
+        if !script {
             lines.push(line);
         }
     }
@@ -197,6 +199,32 @@ mod tests {
                     2026-10-02T09:14:04.0000000Z \u{1b}[32;1mPASS\u{1b}[0m [ 0.1s] b c\n\
                     no stamp here";
         assert_eq!(clean(text), ["first", "PASS [ 0.1s] b c", "no stamp here"]);
+    }
+
+    #[test]
+    fn test_read_output_in_a_group_the_workflow_opened_is_read() {
+        // `echo "::group::Tests"` folds the runner's own output into a
+        // group: only the step's echoed script is dropped, not that.
+        let log = "##[group]Run cargo nextest run\n\
+                   cargo nextest run\n\
+                   ##[endgroup]\n\
+                   ##[group]Tests\n\
+                   \x20   Starting 1 test across 1 binary\n\
+                   \x20       FAIL [   0.012s] crate-a mod::fails\n\
+                   \x20    Summary [   0.020s] 1 test run: 0 passed, 1 failed, 0 skipped\n\
+                   ##[endgroup]\n";
+        assert_eq!(
+            read(log.as_bytes()),
+            Reading::Read {
+                cases: vec![TestCase::new(
+                    Tainted::raw("crate-a"),
+                    Tainted::raw("mod::fails"),
+                    Outcome::Failed,
+                    Some(12)
+                )],
+                complete: true,
+            }
+        );
     }
 
     #[test]
