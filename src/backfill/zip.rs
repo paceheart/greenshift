@@ -36,8 +36,11 @@ const END_OF_DIRECTORY: u32 = 0x0605_4b50;
 const DIRECTORY_ENTRY: u32 = 0x0201_4b50;
 const LOCAL_HEADER: u32 = 0x0403_4b50;
 
-/// The files in the archive, in directory order.
-pub fn entries(archive: &[u8]) -> Result<Vec<Entry>, ZipError> {
+/// The files in the archive whose names `wanted` accepts, in directory
+/// order. Only those are inflated, each no further than its recorded size,
+/// so an artifact's other files (a build's output, say) cost nothing and no
+/// entry inflates past what it claims to hold.
+pub fn entries(archive: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<Entry>, ZipError> {
     // The end record is 22 bytes and may be followed by a comment of up
     // to 65535 bytes; search back from the end for its signature.
     let earliest = archive.len().saturating_sub(22 + usize::from(u16::MAX));
@@ -71,7 +74,7 @@ pub fn entries(archive: &[u8]) -> Result<Vec<Entry>, ZipError> {
             .ok_or(ZipError::Malformed)?;
         let name = String::from_utf8_lossy(name).into_owned();
         at += 46 + name_len + extra_len + comment_len;
-        if name.ends_with('/') {
+        if name.ends_with('/') || !wanted(&name) {
             continue;
         }
         if [compressed, size, local].contains(&u32::MAX) {
@@ -93,8 +96,11 @@ pub fn entries(archive: &[u8]) -> Result<Vec<Entry>, ZipError> {
         let bytes = match method {
             0 => data.to_vec(),
             8 => {
+                // One byte past the recorded size is enough to tell that
+                // an entry inflates to more than it says.
                 let mut bytes = Vec::new();
                 flate2::read::DeflateDecoder::new(data)
+                    .take(u64::from(size) + 1)
                     .read_to_end(&mut bytes)
                     .map_err(|_| ZipError::Inflate)?;
                 bytes
@@ -129,9 +135,86 @@ mod tests {
         .unwrap()
     }
 
+    /// An archive of `(name, method, data, recorded size)` entries, the
+    /// data as it is stored in the archive.
+    fn archive(files: &[(&str, u16, &[u8], u32)]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        let mut directory = Vec::new();
+        for &(name, method, data, size) in files {
+            let local = u32::try_from(archive.len()).unwrap();
+            let name_len = u16::try_from(name.len()).unwrap();
+            let compressed = u32::try_from(data.len()).unwrap();
+            archive.extend_from_slice(&LOCAL_HEADER.to_le_bytes());
+            archive.extend_from_slice(&[0; 22]);
+            archive.extend_from_slice(&name_len.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(name.as_bytes());
+            archive.extend_from_slice(data);
+            directory.extend_from_slice(&DIRECTORY_ENTRY.to_le_bytes());
+            directory.extend_from_slice(&[0; 4]); // versions
+            directory.extend_from_slice(&0u16.to_le_bytes()); // flags
+            directory.extend_from_slice(&method.to_le_bytes());
+            directory.extend_from_slice(&[0; 8]); // time, date, crc
+            directory.extend_from_slice(&compressed.to_le_bytes());
+            directory.extend_from_slice(&size.to_le_bytes());
+            directory.extend_from_slice(&name_len.to_le_bytes());
+            directory.extend_from_slice(&[0; 12]); // extra, comment, disk, attributes
+            directory.extend_from_slice(&local.to_le_bytes());
+            directory.extend_from_slice(name.as_bytes());
+        }
+        let offset = u32::try_from(archive.len()).unwrap();
+        let count = u16::try_from(files.len()).unwrap();
+        let directory_len = u32::try_from(directory.len()).unwrap();
+        archive.extend_from_slice(&directory);
+        archive.extend_from_slice(&END_OF_DIRECTORY.to_le_bytes());
+        archive.extend_from_slice(&[0; 4]);
+        archive.extend_from_slice(&count.to_le_bytes());
+        archive.extend_from_slice(&count.to_le_bytes());
+        archive.extend_from_slice(&directory_len.to_le_bytes());
+        archive.extend_from_slice(&offset.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive
+    }
+
+    fn deflated(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn test_entries_a_file_not_wanted_is_never_inflated() {
+        // The build output is not deflate at all: inflating it would fail.
+        let junit = b"<testsuites/>";
+        let archive = archive(&[
+            ("build/app.bin", 8, b"\xff\xff not deflate", 1 << 30),
+            ("junit/a.xml", 0, junit, 13),
+        ]);
+        assert_eq!(entries(&archive, |_| true), Err(ZipError::Inflate));
+        let read = entries(&archive, |name| name.ends_with(".xml")).unwrap();
+        assert_eq!(
+            read,
+            [Entry {
+                name: "junit/a.xml".to_owned(),
+                bytes: junit.to_vec()
+            }]
+        );
+    }
+
+    #[test]
+    fn test_entries_a_file_inflating_past_its_recorded_size_is_refused() {
+        let bomb = deflated(&vec![0; 1 << 20]);
+        let lying = archive(&[("junit/a.xml", 8, &bomb, 16)]);
+        assert_eq!(entries(&lying, |_| true), Err(ZipError::Inflate));
+        let honest = archive(&[("junit/a.xml", 8, &bomb, 1 << 20)]);
+        assert_eq!(entries(&honest, |_| true).unwrap()[0].bytes.len(), 1 << 20);
+    }
+
     #[test]
     fn stored_and_deflated_files_are_read_and_directories_left_out() {
-        let entries = entries(&fixture()).unwrap();
+        let entries = entries(&fixture(), |_| true).unwrap();
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["junit/widgets.xml", "notes.txt", "coverage.xml"]);
         assert!(std::str::from_utf8(&entries[0].bytes)
@@ -142,9 +225,9 @@ mod tests {
 
     #[test]
     fn what_is_not_a_whole_archive_is_refused() {
-        assert_eq!(entries(b"not a zip"), Err(ZipError::NoDirectory));
+        assert_eq!(entries(b"not a zip", |_| true), Err(ZipError::NoDirectory));
         let archive = fixture();
         let cut = &archive[archive.len() / 3..];
-        assert!(entries(cut).is_err());
+        assert!(entries(cut, |_| true).is_err());
     }
 }

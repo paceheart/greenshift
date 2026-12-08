@@ -331,7 +331,8 @@ fn read_run(
                 continue;
             }
         };
-        let entries = match zip::entries(&archive) {
+        let junit_file = |name: &str| name.to_ascii_lowercase().ends_with(".xml");
+        let entries = match zip::entries(&archive, junit_file) {
             Ok(entries) => entries,
             Err(error) => {
                 any_unreadable = true;
@@ -344,9 +345,6 @@ fn read_run(
             }
         };
         for entry in entries {
-            if !entry.name.to_ascii_lowercase().ends_with(".xml") {
-                continue;
-            }
             let parsed = std::str::from_utf8(&entry.bytes)
                 .map_err(|_| JunitError::NotUtf8)
                 .and_then(junit::parse_str);
