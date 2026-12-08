@@ -695,6 +695,61 @@ mod tests {
         );
     }
 
+    /// A forge listing runs 1 and 2, each with one job whose log is a
+    /// whole nextest run, that refuses run 2's jobs, as a rate limit does.
+    struct RefusedPartway;
+
+    impl Forge for RefusedPartway {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1), run(2, 1)])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            if run.id == 2 {
+                return Err(ForgeError::Status {
+                    request: "jobs of run 2".to_owned(),
+                    status: 403,
+                    hint: "",
+                });
+            }
+            OneLog("").jobs(run)
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Got(
+                b"    Starting 1 test across 1 binary\n\
+                  \x20       PASS [   0.004s] crate-a mod::passes\n\
+                  \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n"
+                    .to_vec(),
+            ))
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "refused partway".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_forge_refusing_partway_keeps_the_runs_recorded_before() {
+        let mut store = Store::open_in_memory().unwrap();
+        let error = backfill(&RefusedPartway, Some(&mut store), true, |_| {}).unwrap_err();
+        assert!(error.to_string().contains("HTTP 403"), "{error:#}");
+        // Run 1 was recorded before run 2 was refused, and stays recorded,
+        // so backfilling again goes on from there.
+        let key =
+            |run: &Run| ReportKey::from_bytes(None, &keyed(&RefusedPartway.run_identity(run)));
+        assert!(store.has_report(&key(&run(1, 1))).unwrap());
+        assert!(!store.has_report(&key(&run(2, 1))).unwrap());
+        let again = backfill(&Listed(vec![run(1, 1)]), Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(again.skipped.get(&Skip::AlreadyRecorded), Some(&1));
+    }
+
     #[test]
     fn test_backfill_run_listed_twice_is_found_once() {
         // Run 2 listed on two pages; run 3 at two attempts, which are two runs.
