@@ -2,9 +2,10 @@
 //! archive.
 //!
 //! Only what artifact uploads write is read: entries stored or deflated,
-//! listed in the central directory at the archive's end. Encrypted
-//! entries, other compression methods and zip64 archives are refused.
-//! Directory entries are left out.
+//! listed in the central directory at the archive's end. Zip64 archives
+//! are refused, and so is a file the caller wants that is encrypted, uses
+//! another compression method or is zip64; a file it does not want is
+//! passed over unread. Directory entries are left out.
 
 use std::io::Read;
 
@@ -95,16 +96,7 @@ pub fn entries(archive: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<Entr
             .ok_or(ZipError::Malformed)?;
         let bytes = match method {
             0 => data.to_vec(),
-            8 => {
-                // One byte past the recorded size is enough to tell that
-                // an entry inflates to more than it says.
-                let mut bytes = Vec::new();
-                flate2::read::DeflateDecoder::new(data)
-                    .take(u64::from(size) + 1)
-                    .read_to_end(&mut bytes)
-                    .map_err(|_| ZipError::Inflate)?;
-                bytes
-            }
+            8 => inflate(flate2::read::DeflateDecoder::new(data), size)?,
             other => return Err(ZipError::Method(other)),
         };
         if bytes.len() != size as usize {
@@ -113,6 +105,17 @@ pub fn entries(archive: &[u8], wanted: impl Fn(&str) -> bool) -> Result<Vec<Entr
         entries.push(Entry { name, bytes });
     }
     Ok(entries)
+}
+
+/// What `inflating` gives, read no further than one byte past `size`:
+/// enough to tell that an entry inflates to more than it records.
+fn inflate(inflating: impl Read, size: u32) -> Result<Vec<u8>, ZipError> {
+    let mut bytes = Vec::new();
+    inflating
+        .take(u64::from(size) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ZipError::Inflate)?;
+    Ok(bytes)
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
@@ -201,6 +204,12 @@ mod tests {
                 bytes: junit.to_vec()
             }]
         );
+    }
+
+    #[test]
+    fn test_inflate_reads_no_further_than_one_byte_past_the_recorded_size() {
+        // An endless stream: read to its end, this would never return.
+        assert_eq!(inflate(std::io::repeat(7), 16).unwrap(), [7; 17]);
     }
 
     #[test]
