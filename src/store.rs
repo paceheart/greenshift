@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 
 use crate::junit::{Outcome, TestCase};
-use crate::report_key::ReportKeySet;
+use crate::report_key::{ReportKey, ReportKeySet};
 use crate::tainted::Tainted;
 
 pub use crate::report_key::{CommitId, CommitIdError};
@@ -652,6 +652,22 @@ impl Store {
             grouping,
             metadata_retained,
         })
+    }
+
+    /// Whether a run holding the report `key` is recorded. A store read
+    /// at a schema older than report memberships holds none.
+    pub fn has_report(&self, key: &ReportKey) -> Result<bool, StoreError> {
+        if self.version < 5 {
+            return Ok(false);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM report_memberships
+                 WHERE namespace=?1 AND fingerprint_version=?2 AND digest=?3)",
+                params![key.namespace(), key.version(), key.digest()],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err(&self.path))
     }
 
     /// Every run from `sources` (from every source when `sources` is
