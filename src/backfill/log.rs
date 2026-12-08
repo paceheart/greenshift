@@ -7,7 +7,7 @@
 //! into a `##[group]` (the step's own script, echoed before it runs) are
 //! dropped, so a `lein test ns` there is not taken for lein's output. Then
 //! each runner's reader looks for its own output: [`lein`] for `lein
-//! test` (clojure.test) and nothing else yet.
+//! test` (clojure.test) and [`nextest`] for `cargo nextest run`.
 //!
 //! A log either holds no test runner's output at all ([`Reading::NoTests`]:
 //! a lint job, say), or output a reader understood end to end
@@ -21,6 +21,7 @@ use crate::junit::{Outcome, TestCase};
 use crate::tainted::Tainted;
 
 pub mod lein;
+pub mod nextest;
 
 /// What a job's log says about its tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +43,7 @@ pub enum Reading {
 pub fn read(bytes: &[u8]) -> Reading {
     let text = String::from_utf8_lossy(bytes);
     let lines = clean(&text);
-    let readings = [lein::read(&lines)];
+    let readings = [lein::read(&lines), nextest::read(&lines)];
     let mut cases = Vec::new();
     let mut complete = true;
     let mut any = false;
@@ -146,6 +147,17 @@ impl Verdicts {
             entry.0 = outcome;
         }
         entry.1 = duration_ms.or(entry.1);
+    }
+
+    /// Set the verdict, replacing any earlier one: a retry's result
+    /// replaces the attempt before it.
+    fn set(&mut self, suite: &str, name: &str, outcome: Outcome, duration_ms: Option<i64>) {
+        self.0
+            .insert((suite.to_owned(), name.to_owned()), (outcome, duration_ms));
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
     }
 
     fn into_cases(self) -> Vec<TestCase> {
