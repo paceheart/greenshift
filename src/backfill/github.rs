@@ -184,7 +184,12 @@ impl<T: Transport> Forge for GitHub<T> {
                     branch: text(run, "head_branch").filter(|branch| !branch.is_empty()),
                     pull_request: matches!(
                         text(run, "event").as_deref(),
-                        Some("pull_request" | "pull_request_target")
+                        Some(
+                            "pull_request"
+                                | "pull_request_target"
+                                | "pull_request_review"
+                                | "pull_request_review_comment"
+                        )
                     ),
                     completed: text(run, "status").as_deref() == Some("completed"),
                     created_at: text(run, "created_at").unwrap_or_default(),

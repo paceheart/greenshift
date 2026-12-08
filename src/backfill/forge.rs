@@ -17,9 +17,10 @@ pub struct Run {
     pub commit: Option<CommitId>,
     /// The branch it ran on, if any.
     pub branch: Option<String>,
-    /// Whether it ran for a pull request (on GitHub, a `pull_request` or
-    /// `pull_request_target` event, from a fork or not). History takes no
-    /// pull request's results, as `history publish` refuses them.
+    /// Whether it ran for a pull request (on GitHub, a `pull_request`,
+    /// `pull_request_target`, `pull_request_review` or
+    /// `pull_request_review_comment` event, from a fork or not). History
+    /// takes no pull request's results, as `history publish` refuses them.
     pub pull_request: bool,
     /// Whether it has finished. Runs still going are not read.
     pub completed: bool,

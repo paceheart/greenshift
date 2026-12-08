@@ -147,8 +147,10 @@ fn test_runs_for_a_pull_request_are_marked_by_their_event() {
             {"id":1,"event":"push"},
             {"id":2,"event":"pull_request"},
             {"id":3,"event":"pull_request_target"},
-            {"id":4,"event":"schedule"},
-            {"id":5}
+            {"id":4,"event":"pull_request_review"},
+            {"id":5,"event":"pull_request_review_comment"},
+            {"id":6,"event":"schedule"},
+            {"id":7}
         ]}"#),
     );
     let forge = GitHub::new(fake, "acme/widgets".parse().unwrap(), "github.com");
@@ -160,7 +162,15 @@ fn test_runs_for_a_pull_request_are_marked_by_their_event() {
         .collect();
     assert_eq!(
         pull_requests,
-        [(1, false), (2, true), (3, true), (4, false), (5, false)]
+        [
+            (1, false),
+            (2, true),
+            (3, true),
+            (4, true),
+            (5, true),
+            (6, false),
+            (7, false)
+        ]
     );
 }
 
