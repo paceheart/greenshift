@@ -11,7 +11,8 @@ pub struct Run {
     /// The forge's id for the run.
     pub id: u64,
     /// Which attempt at the run this is: a re-run is a new attempt with the
-    /// same id, and a new execution.
+    /// same id, running again the jobs re-run and listing the others, from
+    /// an attempt before, as its own.
     pub attempt: u64,
     /// The commit it ran on, when the forge gives one git would take.
     pub commit: Option<CommitId>,
