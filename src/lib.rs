@@ -7,10 +7,12 @@
 //! lists, runs and records the tests with a test runner, [`init`] sets a
 //! repository up to do that in CI, [`lein`] reads and edits a Leiningen
 //! project.clj for them, [`rtptorrent`] reads a project of the RTPTorrent
-//! dataset as runs, and [`cli`]
+//! dataset as runs, [`backfill`] reads the test results of CI runs from
+//! before greenshift was there, and [`cli`]
 //! parses the command line and dispatches. [`tainted`] holds text from
 //! outside the program so that it prints escaped.
 
+pub mod backfill;
 pub mod cli;
 pub mod history;
 pub mod init;
