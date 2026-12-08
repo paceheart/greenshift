@@ -26,13 +26,13 @@ pub enum ZipError {
     NoDirectory,
     #[error("zip archive is truncated or malformed")]
     Malformed,
-    #[error("zip64 archives are not supported")]
+    #[error("zip entry needs zip64's sizes or offsets, which are not supported")]
     Zip64,
     #[error("zip entry is encrypted")]
     Encrypted,
     #[error("zip entry uses compression method {0}; only stored and deflated are supported")]
     Method(u16),
-    #[error("zip entry does not inflate to its recorded size")]
+    #[error("zip entry does not inflate to its recorded size and CRC-32")]
     Inflate,
     #[error("the zip archive's wanted files hold more than {0} bytes")]
     TooLarge(u64),
@@ -503,6 +503,17 @@ mod tests {
             // A file not wanted is not read, so its CRC is never checked.
             assert_eq!(entries(&corrupt, |_| false), Ok(Vec::new()));
         }
+    }
+
+    #[test]
+    fn test_zip_error_says_what_was_refused() {
+        // A zip64 archive is read; only a wanted file needing its sizes or
+        // offsets is refused.
+        let zip64 = ZipError::Zip64.to_string();
+        assert!(zip64.starts_with("zip entry needs zip64"), "{zip64}");
+        // A wrong CRC-32 is refused as Inflate too.
+        let inflate = ZipError::Inflate.to_string();
+        assert!(inflate.contains("CRC-32"), "{inflate}");
     }
 
     #[test]
