@@ -193,6 +193,8 @@ fn execution(db: &Path, source: &str) -> String {
                 partial: false,
                 branch: Some("execution-branch"),
                 tag: None,
+                ci_run: None,
+                started_at: None,
             },
             [&case],
         )

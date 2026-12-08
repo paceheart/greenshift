@@ -1,0 +1,29 @@
+{
+  "total_count": 3,
+  "jobs": [
+    {
+      "id": 2011,
+      "run_id": 101,
+      "name": "test (shard 1)",
+      "status": "completed",
+      "conclusion": "failure",
+      "html_url": "https://github.com/acme/widgets/actions/runs/101/job/2011"
+    },
+    {
+      "id": 2012,
+      "run_id": 101,
+      "name": "test (shard 2)",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/acme/widgets/actions/runs/101/job/2012"
+    },
+    {
+      "id": 2013,
+      "run_id": 101,
+      "name": "lint",
+      "status": "completed",
+      "conclusion": "success",
+      "html_url": "https://github.com/acme/widgets/actions/runs/101/job/2013"
+    }
+  ]
+}

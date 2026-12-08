@@ -1,0 +1,13 @@
+2026-10-04T14:20:01.0011201Z Current runner version: '2.329.0'
+2026-10-04T14:20:44.0021003Z 
+2026-10-04T14:20:44.0021704Z lein test widgets.chain-test
+2026-10-04T14:20:44.0022101Z 
+2026-10-04T14:20:44.0022502Z lein test :only widgets.chain-test/links-hold
+2026-10-04T14:20:44.0022903Z 
+2026-10-04T14:20:44.0023301Z FAIL in (links-hold) (chain_test.clj:12)
+2026-10-04T14:20:44.0023702Z expected: (every? whole? links)
+2026-10-04T14:20:44.0024101Z   actual: (not (every? whole? (:a :b)))
+2026-10-04T14:20:44.1100031Z 
+2026-10-04T14:20:44.1100702Z Ran 2 tests containing 4 assertions.
+2026-10-04T14:20:44.1101101Z 1 failures, 0 errors.
+2026-10-04T14:20:44.1101503Z Tests failed.

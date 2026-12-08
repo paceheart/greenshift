@@ -25,7 +25,8 @@ greenshift run nextest --history-remote URL --history-artifact PATH
 is the whole local store: the restored history plus the run just recorded.
 `delta` is only the run this invocation recorded, found by its history id, with
 its results, the tests they name, its report memberships, its JUnit file paths
-and the rest of its metadata (`branch` and `tag` included), in the same
+and the rest of its metadata (`branch`, `tag` and the Actions run attempt it was
+recorded in included), in the same
 validated snapshot format publish reads, so what this document says of
 published snapshots and their audience holds for it too. Merging a delta
 into a history that lacks its run adds that run; merging it again adds nothing,
@@ -373,11 +374,13 @@ warning dumps suites, test names, paths or raw report contents. This is not a
 durable pending-delivery guarantee: a re-run of a failed publish leaves an
 excluded group out again, and its eventual recovery is separate work.
 
-Every writer-opened store and exported snapshot uses schema 5, even for unkeyed
+Every writer-opened store and exported snapshot uses schema 7 (5 added report
+memberships, 6 the Actions run attempt a run was recorded in, 7 when each run
+started, which orders history), even for unkeyed
 executions. Read-only opens and export do not migrate their input. Upgrade all
 writers/importers/runners and trusted publishers sharing a store/ref together.
 Generated workflows use one release/checksum pin for both jobs; regenerating with
-`--force` updates them together. A stale or downgraded schema-4 pin can leave CI
+`--force` updates them together. A stale or downgraded pin older than schema 7 can leave CI
 green while warning `unsupported snapshot schema version` and
 `History was not published`; its publisher emits no OID and that run's artifact
 has no automatic recovery. Move forward to compatible binaries, never strip

@@ -1,0 +1,19 @@
+{
+  "total_count": 2,
+  "artifacts": [
+    {
+      "id": 3031,
+      "name": "test-results",
+      "size_in_bytes": 732,
+      "expired": false,
+      "archive_download_url": "https://api.github.com/repos/acme/widgets/actions/artifacts/3031/zip"
+    },
+    {
+      "id": 3032,
+      "name": "older-results",
+      "size_in_bytes": 732,
+      "expired": true,
+      "archive_download_url": "https://api.github.com/repos/acme/widgets/actions/artifacts/3032/zip"
+    }
+  ]
+}

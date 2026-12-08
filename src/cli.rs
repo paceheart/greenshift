@@ -119,6 +119,11 @@ pub enum Command {
     Run(RunArgs),
     /// Restore or publish durable history, or print its immutable cache key.
     History(HistoryArgs),
+    /// Record the test results past CI runs left behind (JUnit artifacts,
+    /// else job logs), as far back as the forge keeps them, as history
+    /// runs with source `backfill`. Backfilling again adds only runs not
+    /// yet recorded.
+    Backfill(BackfillArgs),
     /// Set the repository up to run its tests with greenshift in CI: write
     /// the CI workflow, pinned to a greenshift release, and add
     /// .greenshift/ to .gitignore. Changes nothing that exists unless
@@ -165,6 +170,32 @@ pub struct RtptorrentArgs {
     #[arg(long, value_name = "NAME", default_value = "rtptorrent",
           value_parser = NonEmptyStringValueParser::new())]
     pub source: String,
+}
+
+#[derive(Debug, Args)]
+pub struct BackfillArgs {
+    /// The GitHub repository whose Actions runs to read, as OWNER/REPO.
+    /// A token that can read its Actions goes in GITHUB_TOKEN.
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub repo: crate::backfill::github::Repo,
+
+    /// History store to record the runs in (created if missing).
+    #[arg(long, value_name = "PATH", default_value = store::DEFAULT_PATH)]
+    pub db: PathBuf,
+
+    /// Read everything but write nothing: say how many runs there are, how
+    /// many could be read, and why the rest would be skipped.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// The GitHub API to ask; for GitHub Enterprise, https://HOST/api/v3.
+    #[arg(long, value_name = "URL", default_value = crate::backfill::github::DEFAULT_API)]
+    pub api_url: String,
+
+    /// Answer from a recording of the API saved under DIR, laid out as
+    /// its paths, instead of asking it. For tests.
+    #[arg(long, value_name = "DIR", hide = true)]
+    pub recorded: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -705,6 +736,7 @@ pub fn run_with_control(control: &TransportControl) -> anyhow::Result<ExitCode> 
             Backend::Lein(args) => run_lein_with_control(&args, control),
         },
         Command::History(args) => history(&args, control),
+        Command::Backfill(args) => backfill(&args),
         Command::Init(args) => match args.backend {
             InitBackend::Nextest(args) => init_nextest(&args, std::path::Path::new(".")),
             InitBackend::Lein(args) => init_lein(&args, std::path::Path::new(".")),
@@ -859,6 +891,94 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
     }
     actions.push(init::gitignore_action(root)?);
     init::apply(root, &actions)
+}
+
+/// Backfill history from the repository's CI; see [`crate::backfill`].
+/// An unreadable log or artifact file is a warning naming it; a forge
+/// that cannot be read is an error, and the runs recorded before it stay
+/// recorded.
+pub fn backfill(args: &BackfillArgs) -> anyhow::Result<ExitCode> {
+    use crate::backfill::github::{self, Curl, GitHub, Recorded};
+    use crate::backfill::{Event, Skip};
+
+    let forge: Box<dyn crate::backfill::forge::Forge> = match &args.recorded {
+        Some(dir) => Box::new(GitHub::new(
+            Recorded::new(dir),
+            args.repo.clone(),
+            &github::host_of(&args.api_url),
+        )),
+        None => {
+            let token = std::env::var("GITHUB_TOKEN")
+                .ok()
+                .filter(|token| !token.is_empty())
+                .map(secrecy::SecretString::from);
+            if token.is_none() {
+                eprintln!(
+                    "greenshift: ⚠ GITHUB_TOKEN is not set: asking GitHub unauthenticated, \
+                     which may refuse job logs and allows few requests an hour"
+                );
+            }
+            let curl = match Curl::new(&args.api_url, token) {
+                Ok(curl) => curl,
+                Err(error) => {
+                    eprintln!("greenshift: usage error: {error}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            Box::new(GitHub::new(
+                curl,
+                args.repo.clone(),
+                &github::host_of(&args.api_url),
+            ))
+        }
+    };
+    let mut store = if args.dry_run {
+        Store::open_read_only(&args.db)?
+    } else {
+        Some(Store::open(&args.db)?)
+    };
+    println!("greenshift: backfill from {}", forge.describe());
+    let summary = crate::backfill::backfill(
+        forge.as_ref(),
+        store.as_mut(),
+        !args.dry_run,
+        |event| match event {
+            Event::Unreadable(what) => {
+                eprintln!("greenshift: ⚠ unreadable test output, not recorded: {what}");
+            }
+            Event::Progress { done, total } => {
+                eprintln!("greenshift: went through {done} of {total} runs");
+            }
+        },
+    )?;
+    let skipped = summary.skipped_total();
+    println!(
+        "greenshift: found {} run{}; read {}; skipped {}{}",
+        summary.found,
+        if summary.found == 1 { "" } else { "s" },
+        summary.read,
+        skipped,
+        if skipped == 0 { "" } else { ":" }
+    );
+    for (why, count) in &summary.skipped {
+        println!("greenshift:   {count} {}", Skip::describe(*why));
+    }
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    if args.dry_run {
+        println!(
+            "greenshift: dry run: would record {} run{}; nothing written",
+            summary.read,
+            plural(summary.read)
+        );
+    } else {
+        println!(
+            "greenshift: recorded {} run{} into {}",
+            summary.recorded,
+            plural(summary.recorded),
+            Tainted::from(args.db.as_path())
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 /// The ref a forge's push event is for (`GITHUB_REF` when
@@ -1159,6 +1279,10 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
     } else {
         None
     };
+    // Inside GitHub Actions, the run attempt, so backfill never records
+    // the same run again.
+    let ci_run = crate::backfill::github::actions_run_identity(|var| std::env::var_os(var))
+        .map(|identity| crate::backfill::ci_run(&identity));
     let mut store = Store::open(&args.db)?;
     let run = NewRun {
         commit: args.commit.as_ref(),
@@ -1167,6 +1291,13 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
         partial: args.partial,
         branch: git_ref.as_ref().and_then(GitRef::branch),
         tag: git_ref.as_ref().and_then(GitRef::tag),
+        ci_run: ci_run.as_deref(),
+        // The time it is recorded. GitHub Actions puts no run start time in
+        // a job's environment, and recording makes no API call to ask, so
+        // the record time is the start known here: at most a job's length
+        // after the CI run started, and on the same clock as `ingested_at`.
+        // Only backfill, recording runs long after they ran, gives a start.
+        started_at: None,
     };
     let recorded = if let Some(keys) = &keys {
         match store.record_import(&run, keys, &cases)? {
@@ -1256,6 +1387,8 @@ pub fn import_rtptorrent(args: &RtptorrentArgs) -> anyhow::Result<()> {
             partial: false,
             branch: None,
             tag: None,
+            ci_run: None,
+            started_at: None,
         };
         match store.record_import(&run, &keys, job.cases())? {
             ImportAcknowledgement::Recorded(run) => {
@@ -1442,7 +1575,8 @@ pub fn plan_groups<'t>(
         .collect();
     let eligible = |suite: &Tainted, name: &Tainted| known.contains(&(suite, name));
     let mut groups = None;
-    with_history(&history, args, eligible, |lines| {
+    // The closure's exit code is always success; the groups are the result.
+    let _ = with_history(&history, args, eligible, |lines| {
         groups = Some(plan::plan(lines.unwrap_or_default(), tests));
         Ok(ExitCode::SUCCESS)
     })?;

@@ -1,0 +1,61 @@
+﻿2026-10-02T09:14:01.1022341Z Current runner version: '2.329.0'
+2026-10-02T09:14:01.1031207Z ##[group]Runner Image Provisioner
+2026-10-02T09:14:01.1031904Z Hosted Compute Agent
+2026-10-02T09:14:01.1032311Z ##[endgroup]
+2026-10-02T09:14:03.4410008Z ##[group]Run lein test widgets.sprocket-test
+2026-10-02T09:14:03.4410612Z lein test widgets.sprocket-test
+2026-10-02T09:14:03.4411030Z shell: /usr/bin/bash -e {0}
+2026-10-02T09:14:03.4411402Z ##[endgroup]
+2026-10-02T09:14:03.4471121Z ##[group]Run set -o pipefail
+2026-10-02T09:14:03.4471776Z set -o pipefail
+2026-10-02T09:14:03.4472150Z lein test $nss 2>&1 | tee target/ci/test-shard-1.log
+2026-10-02T09:14:03.4472533Z shell: /usr/bin/bash -e {0}
+2026-10-02T09:14:03.4472871Z ##[endgroup]
+2026-10-02T09:14:41.0083412Z
+2026-10-02T09:14:41.0084120Z lein test widgets.flywheel-test
+2026-10-02T09:14:41.0084508Z
+2026-10-02T09:14:41.0084771Z lein test :only widgets.flywheel-test/widgets.flywheel-test
+2026-10-02T09:14:41.0085023Z
+2026-10-02T09:14:41.0085350Z ERROR in (widgets.flywheel-test) (FileStore.java:212)
+2026-10-02T09:14:41.0085712Z Uncaught exception in test fixture
+2026-10-02T09:14:41.0086104Z expected: nil
+2026-10-02T09:14:41.0086440Z   actual: clojure.lang.ExceptionInfo: flywheel store unavailable {}
+2026-10-02T09:14:41.0086801Z  at widgets.flywheel$open_store.invokeStatic (flywheel.clj:31)
+2026-10-02T09:14:41.0087203Z     widgets.flywheel_test$with_store.invoke (flywheel_test.clj:9)
+2026-10-02T09:14:41.0087611Z
+2026-10-02T09:14:41.0087930Z lein test widgets.gearbox-test
+2026-10-02T09:14:42.5532174Z
+2026-10-02T09:14:42.5532871Z lein test widgets.sprocket-test
+2026-10-02T09:14:42.6610044Z
+2026-10-02T09:14:42.6610653Z lein test :only widgets.sprocket-test/rejects-a-bent-cog
+2026-10-02T09:14:42.6611024Z
+2026-10-02T09:14:42.6611390Z FAIL in (rejects-a-bent-cog) (sprocket_test.clj:58)
+2026-10-02T09:14:42.6611802Z rejecting odd cogs
+2026-10-02T09:14:42.6612177Z cog teeth must be even
+2026-10-02T09:14:42.6612540Z expected: (= 12 (count-teeth cog))
+2026-10-02T09:14:42.6612911Z   actual: (not (= 12 11))
+2026-10-02T09:14:42.6613270Z
+2026-10-02T09:14:42.6613604Z lein test :only widgets.sprocket-test/rejects-a-bent-cog
+2026-10-02T09:14:42.6613992Z
+2026-10-02T09:14:42.6614351Z FAIL in (rejects-a-bent-cog) (sprocket_test.clj:61)
+2026-10-02T09:14:42.6614744Z expected: (even? "11")
+2026-10-02T09:14:42.6615102Z   actual: (not (even? "11"))
+2026-10-02T09:14:43.9021145Z
+2026-10-02T09:14:43.9021867Z lein test :only widgets.sprocket-test/spins-under-load
+2026-10-02T09:14:43.9022250Z
+2026-10-02T09:14:43.9022618Z ERROR in (spins-under-load) (sprocket.clj:88)
+2026-10-02T09:14:43.9023004Z expected: nil
+2026-10-02T09:14:43.9023391Z   actual: java.lang.IllegalStateException: gear <7> jammed
+2026-10-02T09:14:43.9023770Z  at widgets.sprocket$spin.invokeStatic (sprocket.clj:88)
+2026-10-02T09:14:43.9024139Z
+2026-10-02T09:14:43.9024512Z lein test widgets.spring-test
+2026-10-02T09:14:44.1180027Z
+2026-10-02T09:14:44.1180743Z FAIL in (coils-tightly winds-twice) (spring_test.clj:20)
+2026-10-02T09:14:44.1181120Z expected: (= 2 (winds coil))
+2026-10-02T09:14:44.1181502Z   actual: (not (= 2 1))
+2026-10-02T09:14:44.2290012Z
+2026-10-02T09:14:44.2290791Z Ran 14 tests containing 61 assertions.
+2026-10-02T09:14:44.2291166Z 3 failures, 2 errors.
+2026-10-02T09:14:44.2291533Z Tests failed.
+2026-10-02T09:14:44.4502218Z ##[error]Process completed with exit code 1.
+2026-10-02T09:14:44.4611302Z Post job cleanup.

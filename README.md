@@ -60,6 +60,12 @@ greenshift ingest target/nextest/default/junit.xml \
   usage error (exit 2), and either flag replaces what the CI
   environment says. Only the tag pushed is recorded, not other tags on
   the commit.
+- Inside GitHub Actions (`GITHUB_RUN_ID` set), the run also keeps which
+  Actions run attempt recorded it: `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`
+  and the host of `GITHUB_SERVER_URL`, kept as a digest, so `backfill`
+  does not record that run attempt a second time. `run nextest` and `run
+  lein` keep it too. Outside Actions the run keeps none, and runs recorded
+  before greenshift kept it have none.
 - `--partial` records the run as holding only part of the suite: one pass
   of several when another wrote no JUnit, say. `select` never counts a
   partial run as full, whatever its size; its results still count towards
@@ -91,8 +97,10 @@ greenshift ingest target/nextest/default/junit.xml \
   `run nextest` records every actual execution separately, even with identical
   reports. Older history has no raw report fingerprints and stays unkeyed;
   its first new keyed import may coexist with an equivalent legacy observation.
-- Stores opened for writing and exported snapshots use schema 5, even for
-  unkeyed executions. Read-only opens and snapshot export do not migrate
+- Stores opened for writing and exported snapshots use schema 7 (5 added
+  report memberships, 6 the Actions run attempt a run was recorded in, 7 when
+  each run started, which orders history), even
+  for unkeyed executions. Read-only opens and snapshot export do not migrate
   their input. Upgrade every importer, runner and trusted
   publisher sharing the store or history ref together; older binaries reject
   newer stores. Do not
@@ -100,7 +108,7 @@ greenshift ingest target/nextest/default/junit.xml \
   A stale or rolled-back CI pin can leave the job green while printing
   ⚠ warnings containing `unsupported snapshot schema version` and
   `History was not published`: history publication stops and that run's artifact
-  is not recovered automatically. Move the pin forward to a schema-5-capable release; do not
+  is not recovered automatically. Move the pin forward to a schema-7-capable release; do not
   downgrade the database.
   Membership survives snapshot export, merge and restore. Publication keeps
   the remote destination's grouping/provenance; restore into an existing store
@@ -657,9 +665,9 @@ greenshift init nextest --release v0.2.0 \
   --sha256 36a30034902f29885c9763d868aae1ea773ca79ddc710465c025a9f4c524074b
 ```
 
-That example pins a schema-4 release. Before writing or publishing schema-5
+That example pins a schema-4 release. Before writing or publishing schema-7
 history, upgrade all its writers and trusted publishers
-to a schema-5-capable release. Regenerate installed workflows with that
+to a schema-7-capable release. Regenerate installed workflows with that
 release's independently checked checksum and `--force`. Init validates the
 tag and checksum format, not the downloaded binary's schema support. Both
 jobs use the same pin; do not substitute a publisher built by the test job
@@ -888,6 +896,74 @@ the plugin. It is on Clojars as `org.clojars.paceheart/lein-greenshift`.
 ```clojure
 :plugins [[org.clojars.paceheart/lein-greenshift "0.7.0"]]
 ```
+
+## Backfill
+
+```
+greenshift backfill --repo OWNER/REPO [--db PATH] [--dry-run] [--api-url URL]
+```
+
+Records the test results that past GitHub Actions runs left behind, from
+before greenshift was there, as history runs. Nothing is re-run: for each
+completed pushed run, oldest first, it reads the JUnit XML files in the
+run's artifacts, as `ingest` reads them, or, when they hold no test, each
+job's log, for `lein test` (clojure.test) or `cargo nextest run` output. It
+reads every run GitHub still lists, as far back as its logs and artifacts
+are kept (90 days by default); there is no option to read less.
+
+```
+GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-run
+```
+
+- Each run read is recorded as one run with source `backfill`, its commit
+  and branch, and as files the jobs or artifact files it came from.
+- Only a run a push started (GitHub's `push` event) is read: history
+  takes only pushed runs, as `history publish` does. A run for any other
+  event (a pull request, a schedule, `workflow_dispatch`, `merge_group`,
+  `workflow_run`, a comment) is skipped unread, as `not a push`.
+- clojure.test names only failing tests, so a run read from `lein test`
+  logs holds its failures and errors, and is partial; a green one names no
+  test and is skipped. nextest names every test it ran.
+- A log that cannot be read (cut off before the runner's summary, or with
+  counts that disagree with it) is named on stderr and none of its tests is
+  recorded, so none counts as passing; the run's other jobs still are, as
+  a partial run.
+- An artifact GitHub lists as over 256 MiB is not downloaded, as archives
+  are read whole into memory: it is named on stderr, with its listed size
+  and the cap, and counted unreadable. It makes the run partial only when
+  nothing else in the run gives verdicts, and then the run is skipped as
+  unreadable. When the run's other artifacts or logs give verdicts, they
+  say what ran, so the run is partial only if they make it so (a big build
+  binary uploaded every run still leaves full runs).
+- Each run is recorded as started when its GitHub run attempt started
+  (`run_started_at`), so history orders it among the runs of its time,
+  not as the newest.
+- Runs are keyed by their GitHub run id and attempt: backfilling again,
+  even after a history publish and restore, adds only runs not yet
+  recorded.
+- A run greenshift already recorded natively (`ingest` or `run` inside
+  it) is not recorded again. A native run recorded inside Actions keeps
+  its run id and attempt (see [Ingest](#ingest)), and backfill skips the
+  run attempt with that id and attempt, and any later attempt at that run:
+  GitHub lists the jobs a re-run did not run again (a test job, when only
+  the publish job was re-run) in the new attempt, so it holds the native
+  run's results again. A native run with no run id
+  (recorded before greenshift kept one, or outside Actions) cannot be
+  matched to its GitHub run, so while the store holds one, backfill
+  records only the runs that finished (GitHub's `updated_at`) before the
+  store's oldest run from any source but `backfill` was recorded (its
+  `ingested_at`), both to the second, UTC; a run that ended later may be
+  the one that recorded it. The store is taken to be this repository's:
+  its runs do not say which repository they came from. If GitHub refuses (a rate limit, say), backfill stops with
+  exit 1; what it recorded stays, so run it again later.
+- `--dry-run` reads everything and writes nothing. Either way backfill
+  says how many runs it found, how many it could read, and why the rest
+  were skipped, among them `already recorded natively` and `not finished
+  before the oldest native run, which has no CI run id`.
+- A token that can read the repository's Actions goes in `GITHUB_TOKEN`;
+  it is handed to `curl`, which backfill asks the API with, on its
+  standard input. `--api-url` is a GitHub Enterprise server's
+  `https://HOST/api/v3`.
 
 ## Durable CI history
 

@@ -42,6 +42,8 @@ pub(super) struct RunMetadata {
     partial: i64,
     branch: Option<FrozenText>,
     tag: Option<FrozenText>,
+    ci_run: Option<FrozenText>,
+    started_at: FrozenText,
 }
 
 impl RunMetadata {
@@ -58,11 +60,23 @@ impl RunMetadata {
             history_id,
             commit,
             source,
+            started_at: at.clone(),
             at,
             partial,
             branch,
             tag,
+            ci_run: None,
         }
+    }
+    /// The same, recorded in the CI run whose digest is `ci_run`.
+    pub(super) fn with_ci_run(mut self, ci_run: Option<FrozenText>) -> Self {
+        self.ci_run = ci_run;
+        self
+    }
+    /// The same, started at `started_at` rather than at its `at`.
+    pub(super) fn with_started_at(mut self, started_at: FrozenText) -> Self {
+        self.started_at = started_at;
+        self
     }
     pub(super) fn history_id(&self) -> &FrozenText {
         &self.history_id
@@ -84,6 +98,13 @@ impl RunMetadata {
     }
     pub(super) fn tag(&self) -> Option<&FrozenText> {
         self.tag.as_ref()
+    }
+    pub(super) fn ci_run(&self) -> Option<&FrozenText> {
+        self.ci_run.as_ref()
+    }
+    /// When the run started: its `at` unless known otherwise.
+    pub(super) fn started_at(&self) -> &FrozenText {
+        &self.started_at
     }
 }
 

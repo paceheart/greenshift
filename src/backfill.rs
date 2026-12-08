@@ -1,0 +1,1187 @@
+//! Backfilling history from CI runs that predate greenshift: what
+//! `greenshift backfill` reads and writes.
+//!
+//! Every run the forge still lists is read, as far back as it keeps them;
+//! nothing shortens that, as greenshift does better with more history.
+//! Nothing is re-run: the results are what each run left behind. Only a
+//! run a push started is read: history takes only pushed runs, as
+//! `history publish` does, so a pull request's, a schedule's, a manual
+//! dispatch's or any other event's run is not. For each completed pushed
+//! run, in the order the runs were created:
+//!
+//! 1. its artifacts, for JUnit XML files in them, read as `ingest` reads
+//!    them; and if they hold no test,
+//! 2. each job's log, for a test runner's output ([`log`]).
+//!
+//! An artifact the forge lists as larger than [`zip::MAX_WANTED`] bytes is
+//! not downloaded, as archives are read whole into memory: it is named and
+//! counted unreadable, as an archive over that cap would be.
+//!
+//! A run with verdicts is recorded as one history run, with source
+//! [`SOURCE`], its commit and branch, and as `files` the jobs or artifact
+//! files its verdicts came from. It is partial when it does not name the
+//! whole suite: a clojure.test log names only failing tests, and an
+//! unreadable log or artifact file leaves its tests out. An unreadable log
+//! is named, and never counted as green: none of its tests is recorded.
+//! An artifact over the cap makes a run partial only when nothing else in
+//! it gives verdicts, and then the run is not recorded at all; with
+//! verdicts from its other artifacts or logs, which say what ran, the run
+//! is as partial as they make it.
+//!
+//! It is recorded as started when its CI run attempt started (on GitHub,
+//! `run_started_at`, or `created_at` where a listing gives none), so
+//! history orders it among the runs of its time rather than as the newest.
+//!
+//! The run is keyed by the forge run's identity (on GitHub, its id and
+//! attempt), recorded as its one report membership, so backfilling again,
+//! or after the runs went through `history publish` and `restore`,
+//! records it once.
+//!
+//! Nor is a run recorded that greenshift already recorded natively, by
+//! `ingest` or `run` inside it:
+//!
+//! - A native run recorded inside GitHub Actions keeps the digest of its
+//!   run attempt's identity ([`ci_run`]) as its CI run, so a forge run
+//!   with a native run under its own identity, or an earlier attempt's,
+//!   is skipped: a later attempt lists the jobs it did not re-run as its
+//!   own, so it may hold that native run's results again. An attempt that
+//!   re-ran the tests recorded them natively under its own identity.
+//! - A native run with no CI run (recorded before native runs kept it, or
+//!   outside Actions) cannot be matched to a forge run. While the store
+//!   holds one, backfill records only the forge runs that finished
+//!   (last changed, on GitHub `updated_at`) before the store's oldest run
+//!   from any source but [`SOURCE`] was recorded (its `ingested_at`), both
+//!   to the second, UTC. A run that ended later may have recorded that
+//!   native run itself, or one after it. A run whose times cannot be read
+//!   is not recorded then either.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::junit::{self, JunitError, TestCase};
+use crate::report_key::{ReportKey, ReportKeySet};
+use crate::store::{ImportAcknowledgement, NewRun, Store};
+use crate::tainted::Tainted;
+
+pub mod forge;
+pub mod github;
+pub mod log;
+pub mod zip;
+
+use forge::{Fetched, Forge, Run};
+
+/// The source backfilled runs are recorded with, for select to weigh or
+/// leave out.
+pub const SOURCE: &str = "backfill";
+
+/// The prefix of the bytes a backfilled run's key is the digest of, so it
+/// never equals the key of a report file's bytes.
+const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
+
+/// Why a run was not recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Skip {
+    /// It was still running when listed.
+    NotCompleted,
+    /// No push started it: history takes only pushed runs, as `history
+    /// publish` does.
+    NotPushed,
+    /// The store already holds it.
+    AlreadyRecorded,
+    /// The store holds a native run recorded inside it.
+    RecordedNatively,
+    /// It did not finish before the store's oldest native run, while some
+    /// native run has no CI run to match it by.
+    NotBeforeNative,
+    /// Its every log or artifact file with test output was unreadable.
+    Unreadable,
+    /// Its test output named no test: a green clojure.test run.
+    NoneNamed,
+    /// Its test output, naming every test that ran, shows none ran.
+    NoneRan,
+    /// Its logs and artifacts are gone.
+    Expired,
+    /// Nothing it left behind holds test output.
+    NoTestOutput,
+}
+
+impl Skip {
+    /// Why, as `backfill` says it.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Skip::NotCompleted => "not completed",
+            Skip::NotPushed => "not a push: history takes only pushed runs",
+            Skip::AlreadyRecorded => "already recorded",
+            Skip::RecordedNatively => "already recorded natively",
+            Skip::NotBeforeNative => {
+                "not finished before the oldest native run, which has no CI run id"
+            }
+            Skip::Unreadable => "every log or artifact file with test output was unreadable",
+            Skip::NoneNamed => {
+                "no test named: clojure.test names only failing tests, and none failed"
+            }
+            Skip::NoneRan => "its test output shows no test ran",
+            Skip::Expired => "logs and artifacts expired",
+            Skip::NoTestOutput => "no test output",
+        }
+    }
+}
+
+/// What a backfill found and did.
+#[derive(Debug, Default)]
+pub struct Summary {
+    /// Runs the forge listed.
+    pub found: usize,
+    /// Runs read with verdicts to record.
+    pub read: usize,
+    /// Runs recorded (none in a dry run).
+    pub recorded: usize,
+    /// Runs not recorded, by why.
+    pub skipped: BTreeMap<Skip, usize>,
+}
+
+impl Summary {
+    fn skip(&mut self, why: Skip) {
+        *self.skipped.entry(why).or_default() += 1;
+    }
+
+    /// Runs not recorded, for whatever reason.
+    pub fn skipped_total(&self) -> usize {
+        self.skipped.values().sum()
+    }
+}
+
+/// What [`backfill`] tells its caller as it goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event<'a> {
+    /// A log or artifact file with test output could not be read, named
+    /// by run and job or artifact; none of its tests is recorded.
+    Unreadable(&'a str),
+    /// `done` of the `total` runs listed have been gone through.
+    Progress { done: usize, total: usize },
+}
+
+/// How many runs go by between [`Event::Progress`] events.
+pub const PROGRESS_EVERY: usize = 50;
+
+/// A run's verdicts, ready to record.
+struct Verdicts {
+    cases: Vec<TestCase>,
+    files: Vec<PathBuf>,
+    partial: bool,
+}
+
+/// Backfill from `forge` into `store`, writing only when `write` (a dry
+/// run passes false, and the store, if there is one, read only, to count
+/// runs already recorded). `tell` hears each [`Event`] as it happens.
+pub fn backfill(
+    forge: &dyn Forge,
+    mut store: Option<&mut Store>,
+    write: bool,
+    mut tell: impl FnMut(Event<'_>),
+) -> anyhow::Result<Summary> {
+    let mut runs = forge.runs()?;
+    runs.sort_by(|a, b| (&a.created_at, a.id, a.attempt).cmp(&(&b.created_at, b.id, b.attempt)));
+    // A listing read page by page can show a run twice, when runs created
+    // while it is read push it onto the next page; it is one run.
+    runs.dedup_by(|a, b| (a.id, a.attempt) == (b.id, b.attempt));
+    // While a native run has no CI run, runs are recorded only up to the
+    // oldest native run.
+    let cut = match store.as_deref() {
+        Some(store) => store.oldest_run_if_any_lacks_ci_run(SOURCE)?,
+        None => None,
+    };
+    let mut summary = Summary::default();
+    let total = runs.len();
+    for run in &runs {
+        if summary.found != 0 && summary.found % PROGRESS_EVERY == 0 {
+            tell(Event::Progress {
+                done: summary.found,
+                total,
+            });
+        }
+        summary.found += 1;
+        if !run.completed {
+            summary.skip(Skip::NotCompleted);
+            continue;
+        }
+        if !run.pushed {
+            summary.skip(Skip::NotPushed);
+            continue;
+        }
+        let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&forge.run_identity(run)));
+        if let Some(store) = store.as_deref() {
+            if store.has_report(&key)? {
+                summary.skip(Skip::AlreadyRecorded);
+                continue;
+            }
+            if recorded_natively(forge, store, run)? {
+                summary.skip(Skip::RecordedNatively);
+                continue;
+            }
+        }
+        if let Some(cut) = &cut {
+            if !finished_before(run, cut) {
+                summary.skip(Skip::NotBeforeNative);
+                continue;
+            }
+        }
+        let verdicts = match read_run(forge, run, &mut tell)? {
+            Ok(verdicts) => verdicts,
+            Err(why) => {
+                summary.skip(why);
+                continue;
+            }
+        };
+        summary.read += 1;
+        let Some(store) = store.as_deref_mut().filter(|_| write) else {
+            continue;
+        };
+        // When its CI run started, so history orders it among the runs of
+        // its time, not as the newest. Only a time the forge gives in some
+        // other form than UTC RFC 3339 (GitHub gives none) falls back to
+        // the time it is recorded.
+        let started_at = store_time(&run.started_at).or_else(|| store_time(&run.created_at));
+        let new_run = NewRun {
+            commit: run.commit.as_ref(),
+            source: SOURCE,
+            files: &verdicts.files,
+            partial: verdicts.partial,
+            branch: run.branch.as_deref(),
+            tag: None,
+            ci_run: None,
+            started_at: started_at.as_deref(),
+        };
+        match store.record_import(&new_run, &ReportKeySet::new([key])?, &verdicts.cases)? {
+            ImportAcknowledgement::Recorded(_) => summary.recorded += 1,
+            ImportAcknowledgement::AlreadyPresent { .. } => {
+                summary.read -= 1;
+                summary.skip(Skip::AlreadyRecorded);
+            }
+        }
+    }
+    Ok(summary)
+}
+
+/// The most attempts at one run a forge makes: GitHub re-runs a run at
+/// most 50 times.
+const MAX_ATTEMPTS: u64 = 50;
+
+/// Whether the store holds a native run recorded in `run`'s attempt or
+/// an earlier one. A later attempt lists the jobs it did not re-run as
+/// its own, logs and all, so one that re-ran only another job (a publish
+/// that lost its race, say) holds the native run's results again.
+fn recorded_natively(forge: &dyn Forge, store: &Store, run: &Run) -> anyhow::Result<bool> {
+    let first = run
+        .attempt
+        .saturating_sub(MAX_ATTEMPTS)
+        .max(1)
+        .min(run.attempt);
+    for attempt in first..=run.attempt {
+        let identity = forge.run_identity(&Run {
+            attempt,
+            ..run.clone()
+        });
+        if store.has_ci_run(&ci_run(&identity))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The bytes a run attempt with forge identity `identity` is keyed by.
+fn keyed(identity: &str) -> Vec<u8> {
+    let mut bytes = KEY_PREFIX.to_vec();
+    bytes.extend_from_slice(identity.as_bytes());
+    bytes
+}
+
+/// The digest a native run recorded inside the CI run attempt with forge
+/// identity `identity` keeps as its CI run: the digest of the key backfill
+/// records that run attempt by, so backfill finds it whatever commit
+/// either names.
+pub fn ci_run(identity: &str) -> String {
+    ReportKey::from_bytes(None, &keyed(identity))
+        .digest()
+        .to_owned()
+}
+
+/// An RFC 3339 time in UTC, as the store writes its times:
+/// `YYYY-MM-DDTHH:MM:SS.sssZ`, the fraction cut to milliseconds; `None`
+/// for anything [`utc_second`] does not read.
+fn store_time(time: &str) -> Option<String> {
+    let second = utc_second(time)?;
+    let fraction = time[second.len()..].strip_prefix('.').map_or("", |rest| {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        &rest[..digits.min(3)]
+    });
+    Some(format!("{second}.{fraction:0<3}Z"))
+}
+
+/// Whether `run` finished (last changed; when the forge gives no such
+/// time, was created) before `cut`, `YYYY-MM-DDTHH:MM:SS` UTC, to the
+/// second. A time that cannot be read is not before.
+fn finished_before(run: &Run, cut: &str) -> bool {
+    let end = if run.updated_at.is_empty() {
+        &run.created_at
+    } else {
+        &run.updated_at
+    };
+    utc_second(end).is_some_and(|end| end < cut)
+}
+
+/// An RFC 3339 time in UTC (`Z` or `+00:00`, with or without a fraction)
+/// to the second, as `YYYY-MM-DDTHH:MM:SS`; `None` for anything else.
+fn utc_second(time: &str) -> Option<&str> {
+    let shape = b"dddd-dd-ddTdd:dd:dd";
+    let bytes = time.as_bytes();
+    if bytes.len() < shape.len()
+        || !shape.iter().zip(bytes).all(|(want, got)| match want {
+            b'd' => got.is_ascii_digit(),
+            other => other == got,
+        })
+    {
+        return None;
+    }
+    let (second, rest) = time.split_at(shape.len());
+    let zone = match rest.strip_prefix('.') {
+        Some(fraction) => {
+            let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+            if digits == 0 {
+                return None;
+            }
+            &fraction[digits..]
+        }
+        None => rest,
+    };
+    matches!(zone, "Z" | "+00:00").then_some(second)
+}
+
+/// The run's verdicts, from its artifacts' JUnit if they hold any test,
+/// else from its jobs' logs; or why it has none.
+fn read_run(
+    forge: &dyn Forge,
+    run: &Run,
+    tell: &mut impl FnMut(Event<'_>),
+) -> anyhow::Result<Result<Verdicts, Skip>> {
+    let name = format!("run {} attempt {}", run.id, run.attempt);
+    let mut any_unreadable = false;
+    let mut any_output = false;
+    // Output that names only failing tests (clojure.test's) named none.
+    let mut none_named = false;
+    let mut any_gone = false;
+
+    let mut junit = Verdicts {
+        cases: Vec::new(),
+        files: Vec::new(),
+        partial: false,
+    };
+    for artifact in forge.artifacts(run)? {
+        if artifact.expired {
+            any_gone = true;
+            continue;
+        }
+        // An archive is downloaded whole into memory, so one listed as
+        // larger than the most its wanted files may hold is not downloaded
+        // at all, and is unreadable as an archive over that cap is. It
+        // leaves the run partial only when nothing else in it gives
+        // verdicts, and then no run is recorded: a run is recorded only
+        // with verdicts from its other artifacts or logs, which say what
+        // ran, so it is as partial as they make it. Artifacts that size are
+        // most often a build's binaries, with no test output.
+        if let Some(size) = artifact
+            .size_in_bytes
+            .filter(|&size| size > zip::MAX_WANTED)
+        {
+            any_unreadable = true;
+            tell(Event::Unreadable(&format!(
+                "{name}, artifact \"{}\": listed as {size} bytes, more than the {} read from an artifact; not downloaded",
+                artifact.name,
+                zip::MAX_WANTED
+            )));
+            continue;
+        }
+        let archive = match forge.artifact_archive(&artifact)? {
+            Fetched::Got(archive) => archive,
+            Fetched::Gone => {
+                any_gone = true;
+                continue;
+            }
+        };
+        let junit_file = |name: &str| name.to_ascii_lowercase().ends_with(".xml");
+        let entries = match zip::entries(&archive, junit_file) {
+            Ok(entries) => entries,
+            Err(error) => {
+                any_unreadable = true;
+                junit.partial = true;
+                tell(Event::Unreadable(&format!(
+                    "{name}, artifact \"{}\": {error}",
+                    artifact.name
+                )));
+                continue;
+            }
+        };
+        for entry in entries {
+            let parsed = std::str::from_utf8(&entry.bytes)
+                .map_err(|_| JunitError::NotUtf8)
+                .and_then(junit::parse_str);
+            match parsed {
+                Ok(report) => {
+                    any_output = true;
+                    junit.cases.extend(report.into_cases());
+                    junit.files.push(PathBuf::from(format!(
+                        "artifact {} {}/{}",
+                        artifact.id,
+                        artifact.name.as_raw(),
+                        entry.name
+                    )));
+                }
+                // XML that is not JUnit (coverage, say) is no test output.
+                Err(JunitError::WrongRoot(_) | JunitError::Empty) => {}
+                Err(error) => {
+                    any_unreadable = true;
+                    junit.partial = true;
+                    tell(Event::Unreadable(&format!(
+                        "{name}, artifact \"{}\", file \"{}\": {error}",
+                        artifact.name,
+                        Tainted::raw(entry.name)
+                    )));
+                }
+            }
+        }
+    }
+    if !junit.cases.is_empty() {
+        return Ok(Ok(junit));
+    }
+
+    // An unreadable artifact's tests, left out, may be ones no log names
+    // (one over the cap aside, as above).
+    let mut logs = Verdicts {
+        cases: Vec::new(),
+        files: Vec::new(),
+        partial: junit.partial,
+    };
+    for job in forge.jobs(run)? {
+        let bytes = match forge.job_log(&job)? {
+            Fetched::Got(bytes) => bytes,
+            Fetched::Gone => {
+                any_gone = true;
+                continue;
+            }
+        };
+        match log::read(&bytes) {
+            log::Reading::NoTests => {}
+            log::Reading::Read { cases, complete } => {
+                any_output = true;
+                none_named |= !complete && cases.is_empty();
+                logs.partial |= !complete;
+                logs.cases.extend(cases);
+                logs.files.push(PathBuf::from(&job.url));
+            }
+            log::Reading::Unreadable(why) => {
+                any_unreadable = true;
+                logs.partial = true;
+                tell(Event::Unreadable(&format!(
+                    "{name}, job \"{}\": {}",
+                    job.name,
+                    Tainted::raw(why)
+                )));
+            }
+        }
+    }
+    Ok(if !logs.cases.is_empty() {
+        Ok(logs)
+    } else if any_unreadable {
+        Err(Skip::Unreadable)
+    } else if none_named {
+        Err(Skip::NoneNamed)
+    } else if any_output {
+        Err(Skip::NoneRan)
+    } else if any_gone {
+        Err(Skip::Expired)
+    } else {
+        Err(Skip::NoTestOutput)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use forge::{Artifact, ForgeError, Job};
+
+    /// A forge listing `runs`, none of which left anything behind.
+    struct Listed(Vec<Run>);
+
+    impl Forge for Listed {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(self.0.clone())
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "listed".to_owned()
+        }
+    }
+
+    fn run(id: u64, attempt: u64) -> Run {
+        Run {
+            id,
+            attempt,
+            commit: None,
+            branch: None,
+            pushed: true,
+            completed: true,
+            created_at: format!("2026-10-0{id}T00:00:00Z"),
+            started_at: format!("2026-10-0{id}T00:01:00Z"),
+            updated_at: format!("2026-10-0{id}T00:10:00Z"),
+        }
+    }
+
+    /// An environment holding `vars`.
+    fn env(
+        vars: &'static [(&'static str, &'static str)],
+    ) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        move |name| {
+            vars.iter()
+                .find(|(var, _)| *var == name)
+                .map(|(_, value)| (*value).into())
+        }
+    }
+
+    #[test]
+    fn test_native_ci_run_is_the_digest_backfill_keys_the_same_run_attempt_by() {
+        let forge = github::GitHub::new(
+            github::Recorded::new(std::path::Path::new("unread")),
+            "acme/widgets".parse().unwrap(),
+            &github::host_of("https://api.github.com"),
+        );
+        let commit = "0123abc".parse().unwrap();
+        let listed = Run {
+            commit: Some(commit),
+            attempt: 2,
+            ..run(3, 2)
+        };
+        let key =
+            ReportKey::from_bytes(listed.commit.as_ref(), &keyed(&forge.run_identity(&listed)));
+        let native = |vars| github::actions_run_identity(env(vars)).map(|id| ci_run(&id));
+        assert_eq!(
+            native(&[
+                ("GITHUB_RUN_ID", "3"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_SERVER_URL", "https://GitHub.com"),
+            ])
+            .as_deref(),
+            Some(key.digest())
+        );
+        // With no server named, github.com, as Actions there names it.
+        assert_eq!(
+            native(&[("GITHUB_RUN_ID", "3"), ("GITHUB_RUN_ATTEMPT", "2")]).as_deref(),
+            Some(key.digest())
+        );
+        // Another attempt, or another GitHub, is another run attempt.
+        assert_ne!(
+            native(&[("GITHUB_RUN_ID", "3"), ("GITHUB_RUN_ATTEMPT", "1")]).as_deref(),
+            Some(key.digest())
+        );
+        assert_ne!(
+            native(&[
+                ("GITHUB_RUN_ID", "3"),
+                ("GITHUB_RUN_ATTEMPT", "2"),
+                ("GITHUB_SERVER_URL", "https://ghe.example.test"),
+            ])
+            .as_deref(),
+            Some(key.digest())
+        );
+        // No attempt named is the first, as backfill takes a run listed so.
+        assert_eq!(
+            native(&[("GITHUB_RUN_ID", "3")]),
+            native(&[("GITHUB_RUN_ID", "3"), ("GITHUB_RUN_ATTEMPT", "1")])
+        );
+        // Outside Actions, none.
+        assert_eq!(native(&[]), None);
+        assert_eq!(native(&[("GITHUB_RUN_ID", "")]), None);
+        assert_eq!(native(&[("GITHUB_RUN_ID", "three")]), None);
+    }
+
+    #[test]
+    fn test_a_run_is_before_the_cut_only_when_it_finished_before_it() {
+        let cut = "2026-10-02T00:10:00";
+        // Run 2 was created at 00:00 and last changed at 00:10, the cut,
+        // on 2026-10-02.
+        assert!(finished_before(&run(1, 1), cut));
+        assert!(!finished_before(&run(2, 1), cut));
+        assert!(!finished_before(&run(3, 1), cut));
+        // With no time it changed, when it was created.
+        let created_only = Run {
+            updated_at: String::new(),
+            ..run(2, 1)
+        };
+        assert!(finished_before(&created_only, cut));
+        let unreadable = Run {
+            updated_at: "yesterday".to_owned(),
+            ..run(1, 1)
+        };
+        assert!(!finished_before(&unreadable, cut));
+    }
+
+    #[test]
+    fn test_utc_second_reads_rfc_3339_utc_times_only() {
+        for (time, second) in [
+            ("2026-10-03T09:13:52Z", Some("2026-10-03T09:13:52")),
+            ("2026-10-03T09:13:52.123Z", Some("2026-10-03T09:13:52")),
+            ("2026-10-03T09:13:52+00:00", Some("2026-10-03T09:13:52")),
+            ("2026-10-03T09:13:52+02:00", None),
+            ("2026-10-03T09:13:52.Z", None),
+            ("2026-10-03T09:13:52", None),
+            ("2026-10-03 09:13:52Z", None),
+            ("", None),
+        ] {
+            assert_eq!(utc_second(time), second, "{time}");
+        }
+    }
+
+    #[test]
+    fn test_backfill_attempt_after_one_recorded_natively_is_skipped() {
+        // Run 1 recorded natively in attempt 1, listed at attempt 2; run 2
+        // recorded natively only in attempt 3, after the attempt listed.
+        let forge = Listed(vec![run(1, 2), run(2, 2)]);
+        let mut store = Store::open_in_memory().unwrap();
+        for (id, attempt) in [(1, 1), (2, 3)] {
+            let digest = ci_run(&forge.run_identity(&run(id, attempt)));
+            store
+                .record_run(
+                    &NewRun {
+                        commit: None,
+                        source: "nextest",
+                        files: &[],
+                        partial: false,
+                        branch: None,
+                        tag: None,
+                        ci_run: Some(&digest),
+                        started_at: None,
+                    },
+                    &[],
+                )
+                .unwrap();
+        }
+        let summary = backfill(&forge, Some(&mut store), false, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::RecordedNatively), Some(&1));
+        assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
+    }
+
+    #[test]
+    fn test_backfill_run_no_push_started_is_skipped_unread() {
+        let not_pushed = Run {
+            pushed: false,
+            ..run(2, 1)
+        };
+        let forge = Listed(vec![run(1, 1), not_pushed]);
+        let summary = backfill(&forge, None, false, |_| {}).unwrap();
+        assert_eq!(summary.found, 2);
+        assert_eq!(summary.skipped.get(&Skip::NotPushed), Some(&1));
+        assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
+    }
+
+    /// A forge listing one run whose only artifact is not a zip archive.
+    struct UnreadableArtifact;
+
+    impl Forge for UnreadableArtifact {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(vec![Artifact {
+                id: 7,
+                name: Tainted::raw("junit"),
+                expired: false,
+                size_in_bytes: Some(9),
+            }])
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Got(b"not a zip".to_vec()))
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "unreadable artifact".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_whose_only_test_output_is_an_unreadable_artifact_says_so() {
+        let mut told = Vec::new();
+        let summary = backfill(&UnreadableArtifact, None, false, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+        assert_eq!(told.len(), 1);
+        assert!(
+            told[0].starts_with("run 1 attempt 1, artifact \"junit\""),
+            "{}",
+            told[0]
+        );
+        // The reason names what was unreadable: no log was.
+        assert!(
+            Skip::Unreadable.describe().contains("artifact"),
+            "{}",
+            Skip::Unreadable.describe()
+        );
+    }
+
+    /// A forge listing one run with one job, whose log is `log`.
+    struct OneLog(&'static str);
+
+    impl Forge for OneLog {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(vec![Job {
+                id: 11,
+                name: Tainted::raw("test"),
+                url: "https://forge.example/job/11".to_owned(),
+            }])
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Got(self.0.as_bytes().to_vec()))
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "one log".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_whose_output_shows_no_test_ran_is_not_called_a_green_clojure_test_run() {
+        let skipped = |log| {
+            let summary = backfill(&OneLog(log), None, false, |_| {}).unwrap();
+            summary.skipped.into_keys().collect::<Vec<_>>()
+        };
+        // nextest names every test it ran: it ran none.
+        assert_eq!(
+            skipped(
+                "    Starting 0 tests across 1 binary\n\
+                 \x20    Summary [   0.001s] 0 tests run: 0 passed, 0 skipped\n"
+            ),
+            [Skip::NoneRan]
+        );
+        // clojure.test names only failing tests: none failed.
+        assert_eq!(
+            skipped(
+                "lein test a.b-test\n\nRan 4 tests containing 9 assertions.\n0 failures, 0 errors.\n"
+            ),
+            [Skip::NoneNamed]
+        );
+    }
+
+    #[test]
+    fn test_backfill_unreadable_log_is_named_with_its_text_escaped_once() {
+        // Runner output in a group titled as a step's script is, quoting
+        // a path with a backslash and a bell.
+        let log = "##[group]Run tests\n\
+                   Starting 1 test across 1 binary in C:\\w\u{7}\n\
+                   ##[endgroup]\n";
+        let mut told = Vec::new();
+        backfill(&OneLog(log), None, false, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        let [told] = told.as_slice() else {
+            panic!("one unreadable log: {told:?}");
+        };
+        assert!(told.contains(r"across 1 binary in C:\\w\u{7}`"), "{told}");
+    }
+
+    /// A forge listing runs 1 and 2, each with one job whose log is a
+    /// whole nextest run, that refuses run 2's jobs, as a rate limit does.
+    struct RefusedPartway;
+
+    impl Forge for RefusedPartway {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1), run(2, 1)])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            if run.id == 2 {
+                return Err(ForgeError::Status {
+                    request: "jobs of run 2".to_owned(),
+                    status: 403,
+                    hint: "",
+                });
+            }
+            OneLog("").jobs(run)
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Got(
+                b"    Starting 1 test across 1 binary\n\
+                  \x20       PASS [   0.004s] crate-a mod::passes\n\
+                  \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n"
+                    .to_vec(),
+            ))
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "refused partway".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_forge_refusing_partway_keeps_the_runs_recorded_before() {
+        let mut store = Store::open_in_memory().unwrap();
+        let error = backfill(&RefusedPartway, Some(&mut store), true, |_| {}).unwrap_err();
+        assert!(error.to_string().contains("HTTP 403"), "{error:#}");
+        // Run 1 was recorded before run 2 was refused, and stays recorded,
+        // so backfilling again goes on from there.
+        let key =
+            |run: &Run| ReportKey::from_bytes(None, &keyed(&RefusedPartway.run_identity(run)));
+        assert!(store.has_report(&key(&run(1, 1))).unwrap());
+        assert!(!store.has_report(&key(&run(2, 1))).unwrap());
+        let again = backfill(&Listed(vec![run(1, 1)]), Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(again.skipped.get(&Skip::AlreadyRecorded), Some(&1));
+    }
+
+    /// A forge listing one run whose only artifact is not a zip archive
+    /// and whose one job's log is a whole nextest run.
+    struct UnreadableArtifactWholeLog;
+
+    impl Forge for UnreadableArtifactWholeLog {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            UnreadableArtifact.runs()
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            OneLog("").jobs(run)
+        }
+        fn artifacts(&self, run: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            UnreadableArtifact.artifacts(run)
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            RefusedPartway.job_log(job)
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            UnreadableArtifact.artifact_archive(artifact)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "unreadable artifact, whole log".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_read_from_its_logs_past_an_unreadable_artifact_is_partial() {
+        let mut store = Store::open_in_memory().unwrap();
+        let summary =
+            backfill(&UnreadableArtifactWholeLog, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.recorded, 1);
+        let history = store.history(&[]).unwrap();
+        let [recorded] = history.runs() else {
+            panic!("one run recorded: {:?}", history.runs().len());
+        };
+        // The log names every test it ran, but the artifact's tests, left
+        // out unread, may be others.
+        assert_eq!(recorded.results().len(), 1);
+        assert!(recorded.partial());
+    }
+
+    #[test]
+    fn test_backfill_run_is_recorded_as_started_when_its_ci_run_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        // Recorded natively first, at the time it is recorded.
+        store
+            .record_run(
+                &NewRun {
+                    commit: None,
+                    source: "nextest",
+                    files: &[],
+                    partial: false,
+                    branch: None,
+                    tag: None,
+                    ci_run: None,
+                    started_at: None,
+                },
+                &[],
+            )
+            .unwrap();
+        let summary =
+            backfill(&UnreadableArtifactWholeLog, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.recorded, 1);
+        let started: Vec<(String, String)> = rusqlite::Connection::open(&path)
+            .unwrap()
+            .prepare("SELECT source, started_at FROM runs WHERE source = 'backfill'")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            started,
+            [("backfill".to_owned(), "2026-10-01T00:01:00.000Z".to_owned())]
+        );
+        // Started long before the native run, it is not the newest.
+        let history = store.history(&[]).unwrap();
+        assert_eq!(
+            history
+                .runs()
+                .iter()
+                .map(|run| run.source())
+                .collect::<Vec<_>>(),
+            ["backfill", "nextest"]
+        );
+    }
+
+    #[test]
+    fn test_store_time_writes_a_utc_time_as_the_store_does() {
+        for (time, stored) in [
+            ("2026-10-03T09:13:52Z", Some("2026-10-03T09:13:52.000Z")),
+            ("2026-10-03T09:13:52.5Z", Some("2026-10-03T09:13:52.500Z")),
+            (
+                "2026-10-03T09:13:52.123456+00:00",
+                Some("2026-10-03T09:13:52.123Z"),
+            ),
+            ("2026-10-03T09:13:52+02:00", None),
+            ("", None),
+        ] {
+            assert_eq!(store_time(time).as_deref(), stored, "{time}");
+        }
+    }
+
+    /// A forge listing one run with two artifacts, the first listed as
+    /// `size` bytes, the second with no size, and one job. The second
+    /// artifact's archive is `archive` (gone when `None`), and the job's
+    /// log `log` (a whole nextest run, by default). It remembers which
+    /// archives were downloaded.
+    struct ListedSize {
+        size: u64,
+        archive: Option<Vec<u8>>,
+        log: Option<&'static str>,
+        downloaded: std::cell::RefCell<Vec<u64>>,
+    }
+
+    impl ListedSize {
+        fn new(size: u64) -> Self {
+            ListedSize {
+                size,
+                archive: None,
+                log: None,
+                downloaded: Default::default(),
+            }
+        }
+    }
+
+    /// An artifact archive holding one JUnit file of three tests, and
+    /// files that are no test output.
+    fn junit_archive() -> Vec<u8> {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("fixtures/backfill/github/repos/acme/widgets/actions/artifacts/3031/zip"),
+        )
+        .unwrap()
+    }
+
+    /// A job log holding no test runner's output.
+    const NO_TESTS: &str = "Compiling widgets v0.1.0\nFinished release profile\n";
+
+    impl Forge for ListedSize {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            OneLog("").jobs(run)
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(vec![
+                Artifact {
+                    id: 8,
+                    name: Tainted::raw("huge"),
+                    expired: false,
+                    size_in_bytes: Some(self.size),
+                },
+                Artifact {
+                    id: 9,
+                    name: Tainted::raw("unsized"),
+                    expired: false,
+                    size_in_bytes: None,
+                },
+            ])
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            match self.log {
+                Some(log) => OneLog(log).job_log(job),
+                None => RefusedPartway.job_log(job),
+            }
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            self.downloaded.borrow_mut().push(artifact.id);
+            Ok(match &self.archive {
+                Some(archive) => Fetched::Got(archive.clone()),
+                None => Fetched::Gone,
+            })
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "listed size".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_artifact_listed_over_the_cap_is_unreadable_and_not_downloaded() {
+        let forge = ListedSize::new(zip::MAX_WANTED + 1);
+        let mut store = Store::open_in_memory().unwrap();
+        let mut told = Vec::new();
+        let summary = backfill(&forge, Some(&mut store), true, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        // Only the artifact with no listed size was downloaded.
+        assert_eq!(*forge.downloaded.borrow(), [9]);
+        let [told] = told.as_slice() else {
+            panic!("one unreadable artifact: {told:?}");
+        };
+        assert!(
+            told.starts_with("run 1 attempt 1, artifact \"huge\": ")
+                && told.contains("268435457 bytes")
+                && told.contains("268435456"),
+            "{told}"
+        );
+        assert_eq!(summary.recorded, 1);
+    }
+
+    /// The one run `forge` backfills into a fresh store: whether it is
+    /// partial, and how many results it holds.
+    fn backfilled_one(forge: &dyn Forge) -> (bool, usize) {
+        let mut store = Store::open_in_memory().unwrap();
+        let summary = backfill(forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.recorded, 1, "{summary:?}");
+        let history = store.history(&[]).unwrap();
+        let [recorded] = history.runs() else {
+            panic!("one run recorded: {:?}", history.runs().len());
+        };
+        (recorded.partial(), recorded.results().len())
+    }
+
+    #[test]
+    fn test_backfill_run_whose_log_gives_verdicts_past_an_artifact_over_the_cap_is_not_partial() {
+        // The log names every test it ran: the artifact over the cap, a
+        // build's binary, say, leaves nothing out that it would name.
+        let forge = ListedSize::new(zip::MAX_WANTED + 1);
+        assert_eq!(backfilled_one(&forge), (false, 1));
+    }
+
+    #[test]
+    fn test_backfill_run_whose_junit_gives_verdicts_past_an_artifact_over_the_cap_is_not_partial() {
+        let forge = ListedSize {
+            archive: Some(junit_archive()),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        assert_eq!(backfilled_one(&forge), (false, 3));
+        assert_eq!(*forge.downloaded.borrow(), [9]);
+    }
+
+    #[test]
+    fn test_backfill_run_past_an_artifact_over_the_cap_is_partial_as_its_other_output_makes_it() {
+        // Another artifact unreadable: partial, as it would be with no
+        // artifact over the cap.
+        let forge = ListedSize {
+            archive: Some(b"not a zip".to_vec()),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        assert_eq!(backfilled_one(&forge), (true, 1));
+        // A clojure.test log, naming only failing tests: partial too.
+        let forge = ListedSize {
+            log: Some(
+                "lein test widgets.chain-test\n\n\
+                 FAIL in (links-snap) (chain_test.clj:9)\n\
+                 expected: 3\n  actual: 2\n\n\
+                 Ran 3 tests containing 3 assertions.\n1 failures, 0 errors.\n",
+            ),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        assert_eq!(backfilled_one(&forge), (true, 1));
+    }
+
+    #[test]
+    fn test_backfill_run_whose_only_test_output_would_be_an_artifact_over_the_cap_is_not_full() {
+        // Nothing else in the run gives verdicts: the artifact over the
+        // cap may have held all its tests, so no full run is recorded.
+        let forge = ListedSize {
+            log: Some(NO_TESTS),
+            ..ListedSize::new(zip::MAX_WANTED + 1)
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let mut told = Vec::new();
+        let summary = backfill(&forge, Some(&mut store), true, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(summary.recorded, 0);
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+        assert!(store.history(&[]).unwrap().runs().is_empty());
+    }
+
+    #[test]
+    fn test_backfill_artifact_listed_at_the_cap_is_downloaded() {
+        let forge = ListedSize::new(zip::MAX_WANTED);
+        let summary = backfill(&forge, None, false, |_| {}).unwrap();
+        assert_eq!(*forge.downloaded.borrow(), [8, 9]);
+        assert_eq!(summary.read, 1);
+    }
+
+    #[test]
+    fn test_backfill_run_listed_twice_is_found_once() {
+        // Run 2 listed on two pages; run 3 at two attempts, which are two runs.
+        let forge = Listed(vec![run(3, 2), run(2, 1), run(2, 1), run(3, 1), run(1, 1)]);
+        let summary = backfill(&forge, None, false, |_| {}).unwrap();
+        assert_eq!(summary.found, 4);
+        assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&4));
+    }
+}

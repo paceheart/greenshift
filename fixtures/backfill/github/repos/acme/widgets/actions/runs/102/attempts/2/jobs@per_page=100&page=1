@@ -1,0 +1,13 @@
+{
+  "total_count": 1,
+  "jobs": [
+    {
+      "id": 2021,
+      "run_id": 102,
+      "name": "nextest",
+      "status": "completed",
+      "conclusion": "failure",
+      "html_url": "https://github.com/acme/widgets/actions/runs/102/job/2021"
+    }
+  ]
+}

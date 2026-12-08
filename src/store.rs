@@ -38,6 +38,23 @@
 //! or NULL when none names one. A run has at most one of them. Runs
 //! written before version 3 keep NULL in both: what they ran on is not
 //! known.
+//!
+//! Schema version 6 adds `runs.ci_run`: for a run recorded inside a CI run
+//! (a GitHub Actions run attempt), the digest of that CI run's identity,
+//! the digest `backfill` keys the same CI run by, so it does not record a
+//! CI run already recorded here a second time. NULL for a run recorded
+//! outside CI, by `backfill` or `import`, or before version 6. Not unique:
+//! each job of a CI run records its own run.
+//!
+//! Schema version 7 adds `runs.started_at`: when the run's tests started,
+//! as far as greenshift knows, written as `ingested_at` is
+//! (`YYYY-MM-DDTHH:MM:SS.sssZ`, UTC). [`Store::history`] gives runs in its
+//! order, so a run backfilled long after it ran sorts among the runs of
+//! its time rather than as the newest. A backfilled run takes its CI run's
+//! start; a run recorded natively or imported, the time it was recorded
+//! (see [`NewRun::started_at`]). Runs written before version 7 take their
+//! `ingested_at`, the best time known for them, and a store older than
+//! version 7 opened read-only is read as if migrated so.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -45,7 +62,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 
 use crate::junit::{Outcome, TestCase};
-use crate::report_key::ReportKeySet;
+use crate::report_key::{ReportKey, ReportKeySet};
 use crate::tainted::Tainted;
 
 pub use crate::report_key::{CommitId, CommitIdError};
@@ -128,6 +145,17 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (namespace, fingerprint_version, digest)
     ) STRICT, WITHOUT ROWID;
     CREATE INDEX report_memberships_by_run ON report_memberships(run_id);
+    "#,
+    // 6: the CI run a run was recorded in, when known.
+    r#"
+    ALTER TABLE runs ADD COLUMN ci_run TEXT CHECK (ci_run IS NULL OR
+        (length(ci_run) = 64 AND ci_run NOT GLOB '*[^0-9a-f]*'));
+    CREATE INDEX runs_by_ci_run ON runs(ci_run);
+    "#,
+    // 7: when a run started, for history's order.
+    r#"
+    ALTER TABLE runs ADD COLUMN started_at TEXT;
+    UPDATE runs SET started_at = ingested_at;
     "#,
 ];
 
@@ -304,6 +332,13 @@ pub struct NewRun<'a> {
     pub branch: Option<&'a str>,
     /// The tag the tests ran on, if known; never with a branch.
     pub tag: Option<&'a str>,
+    /// The digest of the CI run it was recorded in, if known: 64 lowercase
+    /// hex digits (see `backfill::ci_run`).
+    pub ci_run: Option<&'a str>,
+    /// When the run's tests started, as `YYYY-MM-DDTHH:MM:SS.sssZ` UTC, if
+    /// known: backfill gives its CI run's start. `None` records the time it
+    /// is recorded, which is also its `ingested_at`.
+    pub started_at: Option<&'a str>,
 }
 
 /// What [`Store::record_run`] wrote.
@@ -654,9 +689,72 @@ impl Store {
         })
     }
 
+    /// Whether a run holding the report `key` is recorded. A store read
+    /// at a schema older than report memberships holds none.
+    pub fn has_report(&self, key: &ReportKey) -> Result<bool, StoreError> {
+        if self.version < 5 {
+            return Ok(false);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM report_memberships
+                 WHERE namespace=?1 AND fingerprint_version=?2 AND digest=?3)",
+                params![key.namespace(), key.version(), key.digest()],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err(&self.path))
+    }
+
+    /// Whether a run recorded in the CI run whose digest is `ci_run` is
+    /// recorded. A store read at a schema older than version 6 holds none.
+    pub fn has_ci_run(&self, ci_run: &str) -> Result<bool, StoreError> {
+        if self.version < 6 {
+            return Ok(false);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE ci_run = ?1)",
+                [ci_run],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err(&self.path))
+    }
+
+    /// When the oldest run not from `source` was recorded, if any run not
+    /// from `source` has no CI run (every run, at a schema older than
+    /// version 6): its `ingested_at`, UTC, to the second, as
+    /// `YYYY-MM-DDTHH:MM:SS`. A run whose `ingested_at` is not written so
+    /// (one restored from a hand-made snapshot) is left out of the oldest.
+    pub fn oldest_run_if_any_lacks_ci_run(
+        &self,
+        source: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let lacks = if self.version >= 6 {
+            "ci_run IS NULL"
+        } else {
+            "1"
+        };
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT CASE WHEN EXISTS (SELECT 1 FROM runs WHERE source != ?1 AND {lacks})
+                     THEN (SELECT min(substr(ingested_at, 1, 19)) FROM runs WHERE source != ?1
+                           AND ingested_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*')
+                     END"
+                ),
+                [source],
+                |row| row.get(0),
+            )
+            .map_err(sqlite_err(&self.path))
+    }
+
     /// Every run from `sources` (from every source when `sources` is
     /// empty) with its results, read in one transaction so the runs and
-    /// results agree.
+    /// results agree. Runs come oldest first by when they started
+    /// (`started_at`), runs that started together by run id: a run
+    /// backfilled after newer runs were recorded sorts before them. A store
+    /// older than version 7, opened read-only, has no `started_at`: its runs
+    /// are read as if migrated, by `ingested_at`.
     pub fn history(&self, sources: &[String]) -> Result<History, StoreError> {
         let sqlite = sqlite_err(&self.path);
         let tx = self.conn.unchecked_transaction().map_err(&sqlite)?;
@@ -671,9 +769,14 @@ impl Store {
         // A version 1 store, opened read-only, has no `partial` column:
         // its runs were all recorded as whole.
         let partial = if self.version >= 2 { "u.partial" } else { "0" };
+        let started = if self.version >= 7 {
+            "coalesce(u.started_at, u.ingested_at)"
+        } else {
+            "u.ingested_at"
+        };
         let mut runs: Vec<StoredRunBuilder> = tx
             .prepare(&format!(
-                "SELECT u.id, u.source, {partial} FROM runs u {filter} ORDER BY u.id"
+                "SELECT u.id, u.source, {partial} FROM runs u {filter} ORDER BY {started}, u.id"
             ))
             .and_then(|mut stmt| {
                 stmt.query_map(params_from_iter(sources), |r| {
@@ -722,15 +825,17 @@ impl Store {
             })
             .map_err(&sqlite)?;
         tx.finish().map_err(&sqlite)?;
-        // Both lists are in run id order, so one pass files each result
-        // under its run.
-        let mut next = runs.iter_mut().peekable();
+        // Results come in run id order, the runs in start order, so each
+        // result is filed under its run by id; within a run, results stay in
+        // test id order.
+        let index: HashMap<i64, usize> = runs
+            .iter()
+            .enumerate()
+            .map(|(position, run)| (run.id, position))
+            .collect();
         for (run_id, result) in results {
-            while next.peek().is_some_and(|run| run.id < run_id) {
-                next.next();
-            }
-            if let Some(run) = next.peek_mut().filter(|run| run.id == run_id) {
-                run.results.push(result);
+            if let Some(&position) = index.get(&run_id) {
+                runs[position].results.push(result);
             }
         }
         Ok(History::new(
@@ -761,14 +866,17 @@ fn insert_run(
     merged: &[TestCase],
 ) -> rusqlite::Result<Recorded> {
     tx.execute(
-        "INSERT INTO runs (commit_sha, source, partial, branch, tag, history_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, lower(hex(randomblob(16))))",
+        "INSERT INTO runs (commit_sha, source, partial, branch, tag, ci_run, history_id, started_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, lower(hex(randomblob(16))),
+                 coalesce(?7, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))",
         params![
             run.commit.map(CommitId::as_str),
             run.source,
             run.partial,
             run.branch,
-            run.tag
+            run.tag,
+            run.ci_run,
+            run.started_at
         ],
     )?;
     let run_id = tx.last_insert_rowid();
@@ -929,7 +1037,7 @@ fn path_bytes(path: &Path) -> &[u8] {
 
 /// How much an outcome says about the test; the higher one wins when a test
 /// appears twice in a run.
-fn severity(outcome: Outcome) -> u8 {
+pub(crate) fn severity(outcome: Outcome) -> u8 {
     match outcome {
         Outcome::Skipped => 0,
         Outcome::Passed => 1,
@@ -997,6 +1105,8 @@ mod import_tests {
         partial: false,
         branch: None,
         tag: None,
+        ci_run: None,
+        started_at: None,
     };
 
     fn keys(bytes: &[&[u8]]) -> ReportKeySet {
@@ -1060,6 +1170,7 @@ mod import_tests {
             source: "other",
             partial: false,
             tag: Some("v1"),
+            ci_run: None,
             files: &changed_files,
             ..RUN
         };

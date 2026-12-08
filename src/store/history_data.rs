@@ -88,7 +88,8 @@ impl History {
         Self { runs, tests }
     }
 
-    /// Runs oldest first, by run id when read by [`super::Store::history`].
+    /// Runs oldest first: by when they started, then by run id, when read
+    /// by [`super::Store::history`].
     pub fn runs(&self) -> &[StoredRun] {
         &self.runs
     }
