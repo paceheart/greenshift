@@ -2166,6 +2166,108 @@ fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
     }
 }
 
+/// #97: `--branches` sets the branches pushes run on, over a copied
+/// filter, and the header asks for it again, so that init run again with
+/// the same flags writes the same workflow.
+#[test]
+fn branches_set_the_pushed_branches_and_the_header_asks_for_them_again() {
+    let again = "# Give it the same --branches too, or the new workflow goes without it.\n";
+    for (args, path, dir_name) in [
+        (&ci_args()[..], WORKFLOW, ".github"),
+        (&forgejo_args()[..], FORGEJO_WORKFLOW, ".forgejo"),
+    ] {
+        let dir = clone_whose_origin_head_names("trunk");
+        let workflows = dir.path().join(dir_name).join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("test.yml"),
+            "on:\n  push:\n    branches: [main, develop]\njobs: {}\n",
+        )
+        .unwrap();
+        let flags = [
+            args,
+            &["--branches", "develop", "--branches", "release-next"],
+        ]
+        .concat();
+        let stdout = init_stdout(dir.path(), &flags);
+        assert_eq!(
+            default_branch_line(&stdout),
+            format!("greenshift: default branch: trunk (from origin/HEAD){HINT}")
+        );
+        assert_eq!(
+            yaml(&dir.path().join(path))["on"]["push"]["branches"],
+            serde_json::json!(["develop", "release-next", "trunk"]),
+            "{args:?}"
+        );
+        let text = read(dir.path(), path);
+        assert!(text.contains(again), "{text}");
+        assert!(
+            text.replace("\n# ", " ").contains(
+                "It runs on pushes to develop, release-next and trunk (from --branches, and \
+                 added trunk, the default branch, so that pushes there run and publish the \
+                 history)"
+            ),
+            "{text}"
+        );
+        // The same flags again: nothing to change.
+        init(dir.path(), &flags)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("nothing to change"));
+        // With --default-branch, both are asked for; a branch given twice
+        // is listed once, and the default branch among them stays put.
+        let dir = clone_whose_origin_head_names("trunk");
+        let flags = [
+            args,
+            &[
+                "--branches",
+                "main",
+                "--branches",
+                "develop",
+                "--branches",
+                "main",
+                "--default-branch",
+                "main",
+            ],
+        ]
+        .concat();
+        init_stdout(dir.path(), &flags);
+        assert_eq!(
+            yaml(&dir.path().join(path))["on"]["push"]["branches"],
+            serde_json::json!(["main", "develop"]),
+            "{args:?}"
+        );
+        let text = read(dir.path(), path);
+        assert!(
+            text.contains(
+                "# Give it the same --default-branch and --branches too, or the new workflow\n# \
+                 goes without them.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.replace("\n# ", " ")
+                .contains("It runs on pushes to main and develop (from --branches)"),
+            "{text}"
+        );
+        init(dir.path(), &flags)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("nothing to change"));
+    }
+    // It needs --ci, and names that can go into the workflow.
+    let dir = project(VAELII);
+    for bad in [
+        &["--branches", "main"][..],
+        &[&ci_args()[..], &["--branches", ""]].concat(),
+        &[&ci_args()[..], &["--branches", "two words"]].concat(),
+    ] {
+        init(dir.path(), bad).assert().code(2);
+    }
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+    assert!(!dir.path().join(".github").exists());
+}
+
 /// #96: a test workflow with no push branch filter runs on every branch,
 /// so another one's filter is not the project's CI's and is not copied.
 #[test]

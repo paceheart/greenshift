@@ -296,6 +296,12 @@ pub struct InitLeinArgs {
     #[arg(long, value_name = "NAME", requires = "ci")]
     pub default_branch: Option<crate::init::push::BranchName>,
 
+    /// A branch the workflow runs on for pushes, given once for each:
+    /// these, with the default branch added when they lack it, rather
+    /// than the push branch filter of the repository's test workflows.
+    #[arg(long = "branches", value_name = "NAME", requires = "ci")]
+    pub branches: Vec<crate::init::push::BranchName>,
+
     /// Replace a :greenshift selector or a workflow that exists and differs.
     #[arg(long)]
     pub force: bool,
@@ -881,7 +887,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             .clone()
             .unwrap_or_else(|| forge.default_runner());
         let java = args.java_version.clone().unwrap_or_default();
-        let push = init::push::detect(root, forge, args.default_branch.as_ref());
+        let push = init::push::detect(root, forge, args.default_branch.as_ref(), &args.branches);
         let default = &push.default;
         if let init::push::Found::Guessed { remote } = &default.found {
             let remote = Tainted::raw(remote.as_str());
@@ -890,8 +896,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
                  {remote}/HEAD, and not just one of {remote}/main and {remote}/master), so the \
                  workflow takes {} for it and runs on pushes to {}; if that is not the default \
                  branch, run `git remote set-head {remote} --auto` and init again with --force, \
-                 or init again with --default-branch NAME and --force, or edit `branches` in \
-                 the workflow",
+                 or init again with --default-branch NAME and --force",
                 Tainted::raw(default.branch.as_str()),
                 default.source(),
                 init::push::FALLBACK,

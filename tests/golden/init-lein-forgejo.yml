@@ -15,15 +15,15 @@
 #
 # It runs on pushes to main (taken for the default branch, which git could not
 # name, as the repository's test workflows have no one push branch filter for
-# init to copy; edit `branches` below if main is not the default branch), and
-# by hand, not on pull requests, as a whole-suite run in one job can take a
-# long time; add `pull_request` below to run it there too (pull requests never
-# publish). The test job stops after 120 minutes (--timeout-minutes). The test
-# job's concurrency group, which on GitHub keeps a push from cancelling the
-# default branch's run, has no effect on Forgejo, which follows `concurrency`
-# only for a whole workflow: a push there may cancel the run still going on its
-# branch, the default branch's too (current Forgejo does so by default), and a
-# cancelled run does not publish.
+# init to copy; init again with --default-branch NAME if main is not the
+# default branch), and by hand, not on pull requests, as a whole-suite run in
+# one job can take a long time; add `pull_request` below to run it there too
+# (pull requests never publish). The test job stops after 120 minutes
+# (--timeout-minutes). The test job's concurrency group, which on GitHub keeps
+# a push from cancelling the default branch's run, has no effect on Forgejo,
+# which follows `concurrency` only for a whole workflow: a push there may
+# cancel the run still going on its branch, the default branch's too (current
+# Forgejo does so by default), and a cancelled run does not publish.
 #
 # THIS WORKFLOW IS NOT ISOLATED. greenshift's durable-history design
 # (docs/design/durable-history.md, "Forgejo capability gate") says:

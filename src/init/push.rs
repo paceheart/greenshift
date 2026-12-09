@@ -25,6 +25,9 @@ pub enum Source {
     /// added to it when it was not there (`added`), so that the
     /// publisher, which runs on pushes to the default branch, runs.
     Copied { path: PathBuf, added: bool },
+    /// The branches `--branches` gives, with the default branch
+    /// ([`Push::default`]) added to them when it was not there (`added`).
+    Given { added: bool },
     /// The default branch ([`Push::default`]) alone, as there is no one
     /// filter to copy.
     DefaultBranch,
@@ -203,8 +206,15 @@ fn is_test_workflow(name: &str) -> bool {
 /// test workflow has no filter and may run on every branch, the default
 /// branch alone. The
 /// default branch is `given` (`--default-branch`), when it is, and
-/// otherwise as git names it ([`default_branch`]).
-pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
+/// otherwise as git names it ([`default_branch`]). `branches`
+/// (`--branches`), when there are any, are taken over any filter, once
+/// each, with the default branch added when it is not among them.
+pub fn detect(
+    root: &Path,
+    forge: Forge,
+    given: Option<&BranchName>,
+    branches: &[BranchName],
+) -> Push {
     let mut paths: Vec<PathBuf> = Vec::new();
     for dir in workflows_dirs(forge) {
         let mut names: Vec<String> = std::fs::read_dir(root.join(dir))
@@ -238,6 +248,23 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
         },
         None => default_branch(root, forge),
     };
+    if !branches.is_empty() {
+        let mut listed: Vec<String> = Vec::new();
+        for branch in branches {
+            if !listed.iter().any(|b| b == branch.as_str()) {
+                listed.push(branch.as_str().to_owned());
+            }
+        }
+        let added = !listed.contains(&default.branch);
+        if added {
+            listed.push(default.branch.clone());
+        }
+        return Push {
+            branches: listed,
+            source: Source::Given { added },
+            default,
+        };
+    }
     if let Some((first, Some(branches))) = filters.first() {
         if filters
             .iter()
@@ -482,7 +509,8 @@ impl Git {
     }
 }
 
-/// A branch name given on the command line (`--default-branch`) that can
+/// A branch name given on the command line (`--default-branch` or
+/// `--branches`) that can
 /// go into the workflow as it is ([`branch_ok`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchName(String);

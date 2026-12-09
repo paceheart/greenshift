@@ -327,6 +327,10 @@ pub fn workflow(settings: &Settings<'_>) -> String {
     let given = settings.push.default.found == super::push::Found::Given;
     let flags: Vec<&str> = [
         (given, "--default-branch"),
+        (
+            matches!(settings.push.source, Source::Given { .. }),
+            "--branches",
+        ),
         (settings.setup.is_some(), "--setup"),
         (!project.is_root(), "--project-dir"),
         (settings.test_args.is_some(), "--test-args-file"),
@@ -440,7 +444,7 @@ fn why_these_branches(push: &Push) -> String {
                 format!(
                     "{copied}, and added {branch}, the default branch as far as init can tell \
                      (git could not name it), so that pushes there run and publish the history; \
-                     edit `branches` below if {branch} is not the default branch"
+                     init again with --default-branch NAME if {branch} is not the default branch"
                 )
             } else {
                 format!(
@@ -449,9 +453,27 @@ fn why_these_branches(push: &Push) -> String {
                 )
             }
         }
+        Source::Given { added } => {
+            let branch = &push.default.branch;
+            if !added {
+                "from --branches".to_owned()
+            } else if push.guessed() {
+                format!(
+                    "from --branches, and added {branch}, the default branch as far as init can \
+                     tell (git could not name it), so that pushes there run and publish the \
+                     history; init again with --default-branch NAME if {branch} is not the \
+                     default branch"
+                )
+            } else {
+                format!(
+                    "from --branches, and added {branch}, the default branch, so that pushes \
+                     there run and publish the history"
+                )
+            }
+        }
         Source::DefaultBranch if push.guessed() => format!(
             "taken for the default branch, which git could not name, as {no_filter}; \
-             edit `branches` below if {} is not the default branch",
+             init again with --default-branch NAME if {} is not the default branch",
             push.listed()
         ),
         Source::DefaultBranch => format!("the default branch, as {no_filter}"),
