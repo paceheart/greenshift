@@ -40,7 +40,10 @@
 //! The run is keyed by the forge run's identity (on GitHub, its id and
 //! attempt), recorded as its one report membership, so backfilling again,
 //! or after the runs went through `history publish` and `restore`,
-//! records it once.
+//! records it once. A forge whose listing gives no attempt (Forgejo) is
+//! asked a run's attempt only when the run is read, one run at a time,
+//! and not for a run the store holds at some attempt and that finished
+//! before that attempt was recorded: a re-run finishes later.
 //!
 //! Nor is a run recorded that greenshift already recorded natively, by
 //! `ingest` or `run` inside it:
@@ -92,6 +95,8 @@ pub enum Skip {
     /// No push started it: history takes only pushed runs, as `history
     /// publish` does.
     NotPushed,
+    /// The forge deleted it after listing it.
+    Deleted,
     /// The store already holds it.
     AlreadyRecorded,
     /// The store holds a native run recorded inside it.
@@ -120,6 +125,7 @@ impl Skip {
         match self {
             Skip::NotCompleted => "not completed",
             Skip::NotPushed => "not a push: history takes only pushed runs",
+            Skip::Deleted => "deleted since it was listed",
             Skip::AlreadyRecorded => "already recorded",
             Skip::RecordedNatively => "already recorded natively",
             Skip::NotBeforeNative => {
@@ -203,7 +209,7 @@ pub fn backfill(
     };
     let mut summary = Summary::default();
     let total = runs.len();
-    for run in &runs {
+    for listed in &runs {
         if summary.found != 0 && summary.found % PROGRESS_EVERY == 0 {
             tell(Event::Progress {
                 done: summary.found,
@@ -211,14 +217,38 @@ pub fn backfill(
             });
         }
         summary.found += 1;
-        if !run.completed {
+        if !listed.completed {
             summary.skip(Skip::NotCompleted);
             continue;
         }
-        if !run.pushed {
+        if !listed.pushed {
             summary.skip(Skip::NotPushed);
             continue;
         }
+        // A forge that lists no attempts is asked a run's only when the
+        // store cannot say it is recorded: one run asked at a time, so a
+        // refusal stops backfill with the runs before it recorded.
+        let asked;
+        let run = if forge.lists_attempts() {
+            listed
+        } else {
+            if let Some(why) = match store.as_deref() {
+                Some(store) => recorded_at_some_attempt(forge, store, listed)?,
+                None => None,
+            } {
+                summary.skip(why);
+                continue;
+            }
+            let Some(attempt) = forge.attempt(listed)? else {
+                summary.skip(Skip::Deleted);
+                continue;
+            };
+            asked = Run {
+                attempt,
+                ..listed.clone()
+            };
+            &asked
+        };
         let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&forge.run_identity(run)));
         if let Some(store) = store.as_deref() {
             if store.has_report(&key)? {
@@ -297,6 +327,39 @@ fn recorded_natively(forge: &dyn Forge, store: &Store, run: &Run) -> anyhow::Res
         }
     }
     Ok(false)
+}
+
+/// For a run listed with no attempt, why the store says it is not read,
+/// if it does. A run backfilled at some attempt is at that attempt still
+/// when it finished (last changed) before that attempt was recorded, to
+/// the second, UTC, as the cut compares: a re-run changes it later. A
+/// native run recorded in any attempt at it was recorded in its attempt
+/// or an earlier one, as attempts only grow.
+fn recorded_at_some_attempt(
+    forge: &dyn Forge,
+    store: &Store,
+    run: &Run,
+) -> anyhow::Result<Option<Skip>> {
+    let identity = |attempt| {
+        forge.run_identity(&Run {
+            attempt,
+            ..run.clone()
+        })
+    };
+    for attempt in 1..=MAX_ATTEMPTS {
+        let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&identity(attempt)));
+        if let Some(recorded) = store.report_recorded_at(&key)? {
+            if finished_before(run, &recorded) {
+                return Ok(Some(Skip::AlreadyRecorded));
+            }
+        }
+    }
+    for attempt in 1..=MAX_ATTEMPTS {
+        if store.has_ci_run(&ci_run(&identity(attempt)))? {
+            return Ok(Some(Skip::RecordedNatively));
+        }
+    }
+    Ok(None)
 }
 
 /// The bytes a run attempt with forge identity `identity` is keyed by.

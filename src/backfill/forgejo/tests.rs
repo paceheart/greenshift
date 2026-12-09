@@ -176,15 +176,25 @@ fn a_run_not_started_starts_when_it_was_created_and_unset_times_are_none() {
 }
 
 #[test]
-fn a_completed_pushed_runs_attempt_is_its_latest_jobs() {
+fn a_runs_attempt_is_its_latest_jobs_asked_only_when_it_is_read() {
     let forge = widgets();
+    assert!(!forge.lists_attempts());
     let runs = forge.runs().unwrap();
+    // Listed at attempt 1 each.
+    assert!(runs.iter().all(|run| run.attempt == 1));
     // 7203's job ran again: attempt 2.
-    assert_eq!(find(&runs, 7203).attempt, 2);
-    assert_eq!(find(&runs, 7202).attempt, 1);
-    // Runs backfill does not read are not asked about.
-    assert_eq!(find(&runs, 7205).attempt, 1);
-    assert_eq!(find(&runs, 7206).attempt, 1);
+    assert_eq!(forge.attempt(find(&runs, 7203)).unwrap(), Some(2));
+    assert_eq!(forge.attempt(find(&runs, 7202)).unwrap(), Some(1));
+}
+
+#[test]
+fn listing_the_runs_asks_for_no_jobs() {
+    let forge = one_pushed_run(status(500), status(500));
+    assert_eq!(forge.runs().unwrap().len(), 1);
+    assert_eq!(
+        *forge.transport.asked.borrow(),
+        ["/repos/acme/widgets/actions/runs?limit=50&page=1"]
+    );
 }
 
 #[test]
@@ -505,6 +515,11 @@ fn one_pushed_run(jobs: Response, run: Response) -> Forgejo<Fake> {
     fake_widgets(fake)
 }
 
+/// The attempt `forge`'s one listed run is asked at.
+fn its_attempt(forge: &Forgejo<Fake>) -> Result<Option<u64>, ForgeError> {
+    forge.attempt(&forge.runs().unwrap()[0])
+}
+
 fn status(status: u16) -> Response {
     Response {
         status,
@@ -513,10 +528,15 @@ fn status(status: u16) -> Response {
 }
 
 #[test]
-fn a_run_deleted_after_it_was_listed_is_left_out() {
+fn a_run_deleted_after_it_was_listed_is_gone() {
     for gone in [404, 410] {
         let forge = one_pushed_run(status(gone), status(gone));
-        assert_eq!(forge.runs().unwrap(), []);
+        assert_eq!(its_attempt(&forge).unwrap(), None);
+        let summary = crate::backfill::backfill(&forge, None, false, |_| {}).unwrap();
+        assert_eq!(
+            summary.skipped.get(&crate::backfill::Skip::Deleted),
+            Some(&1)
+        );
     }
 }
 
@@ -524,7 +544,7 @@ fn a_run_deleted_after_it_was_listed_is_left_out() {
 fn a_jobs_listing_not_found_for_a_run_still_there_is_an_error() {
     // A Forgejo with no jobs listing must not read as one with no runs.
     let forge = one_pushed_run(status(404), ok(r#"{"id":5}"#));
-    let error = forge.runs().unwrap_err().to_string();
+    let error = its_attempt(&forge).unwrap_err().to_string();
     assert!(error.contains("/runs/5/jobs"), "{error}");
     assert!(error.contains("HTTP 404"), "{error}");
     // Not the hint for a repository that is not there: it was listed.
@@ -538,7 +558,7 @@ fn a_run_that_cannot_be_asked_for_while_its_jobs_are_not_found_is_that_refusal()
     // The jobs' 404 would be read as the repository missing; the run's
     // own refusal says what happened.
     let forge = one_pushed_run(status(404), status(403));
-    let error = forge.runs().unwrap_err().to_string();
+    let error = its_attempt(&forge).unwrap_err().to_string();
     assert!(error.contains("/runs/5:"), "{error}");
     assert!(error.contains("HTTP 403"), "{error}");
     assert!(!error.contains("HTTP 404"), "{error}");
@@ -547,7 +567,7 @@ fn a_run_that_cannot_be_asked_for_while_its_jobs_are_not_found_is_that_refusal()
 #[test]
 fn a_refused_jobs_listing_is_an_error() {
     let forge = one_pushed_run(status(500), status(404));
-    let error = forge.runs().unwrap_err().to_string();
+    let error = its_attempt(&forge).unwrap_err().to_string();
     assert!(error.contains("HTTP 500"), "{error}");
 }
 
@@ -576,5 +596,138 @@ fn a_job_of_a_run_with_no_page_is_named_not_given_a_guessed_address() {
     assert_eq!(
         jobs[0].url,
         "acme/widgets on forgejo.example.org: run 5 job 40"
+    );
+}
+
+/// A listing of completed pushed runs 5 and 6, created and finished on
+/// the first and second of January 2020, and the answers run 5 gives to
+/// be read: one job, at attempt 1, whose lein log names a failing test,
+/// and no artifacts. Run 6 has no artifacts either, and its jobs are
+/// answered `jobs_6`.
+fn two_pushed_runs(jobs_6: Response) -> Forgejo<Fake> {
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":6,"event":"push","status":"failure","created":"2020-01-02T00:00:00Z","updated":"2020-01-02T00:10:00Z"},
+            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","updated":"2020-01-01T00:10:00Z"}
+        ],"total_count":2}"#),
+    );
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
+        ok(r#"[{"id":40,"name":"test","attempt":1}]"#),
+    );
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/artifacts?limit=50&page=1".to_owned(),
+        ok("[]"),
+    );
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/jobs/40/logs".to_owned(),
+        Response {
+            status: 200,
+            body: std::fs::read(recording().join("repos/acme/widgets/actions/jobs/18302/logs"))
+                .unwrap(),
+        },
+    );
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs/6/artifacts?limit=50&page=1".to_owned(),
+        ok("[]"),
+    );
+    fake.answers
+        .insert("/repos/acme/widgets/actions/runs/6/jobs".to_owned(), jobs_6);
+    fake_widgets(fake)
+}
+
+#[test]
+fn a_run_whose_jobs_cannot_be_read_stops_backfill_after_the_runs_before_it_are_recorded() {
+    let forge = two_pushed_runs(status(500));
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    let error = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {})
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/runs/6/jobs"), "{error}");
+    assert!(error.contains("HTTP 500"), "{error}");
+    // Run 5, read before run 6, stays recorded.
+    assert_eq!(store.history(&[]).unwrap().runs().len(), 1);
+}
+
+#[test]
+fn a_run_already_recorded_and_unchanged_since_is_skipped_without_asking_its_jobs() {
+    // Run 6 has no job: no test output, nothing recorded.
+    let forge = two_pushed_runs(ok("[]"));
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(summary.recorded, 1);
+    forge.transport.asked.borrow_mut().clear();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(
+        summary.skipped.get(&crate::backfill::Skip::AlreadyRecorded),
+        Some(&1)
+    );
+    let asked = forge.transport.asked.borrow();
+    assert!(
+        !asked.iter().any(|request| request.contains("/runs/5/")),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn a_run_changed_since_it_was_recorded_is_asked_its_attempt_and_read_again() {
+    let mut forge = two_pushed_runs(ok("[]"));
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    // Run 5 run again since, at attempt 2, finishing after it was recorded.
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","updated":"2999-01-01T00:10:00Z"}
+        ],"total_count":1}"#),
+    );
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
+        ok(r#"[{"id":40,"name":"test","attempt":2}]"#),
+    );
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(summary.recorded, 1);
+    assert_eq!(store.history(&[]).unwrap().runs().len(), 2);
+}
+
+#[test]
+fn a_run_recorded_natively_in_any_attempt_is_skipped_without_asking_its_jobs() {
+    let forge = two_pushed_runs(ok("[]"));
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    let listed = forge.runs().unwrap();
+    let identity = forge.run_identity(&Run {
+        attempt: 3,
+        ..find(&listed, 5).clone()
+    });
+    let digest = crate::backfill::ci_run(&identity);
+    store
+        .record_run(
+            &crate::store::NewRun {
+                commit: None,
+                source: "nextest",
+                files: &[],
+                partial: false,
+                branch: None,
+                tag: None,
+                ci_run: Some(&digest),
+                started_at: None,
+            },
+            &[],
+        )
+        .unwrap();
+    forge.transport.asked.borrow_mut().clear();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(
+        summary
+            .skipped
+            .get(&crate::backfill::Skip::RecordedNatively),
+        Some(&1)
+    );
+    let asked = forge.transport.asked.borrow();
+    assert!(
+        !asked.iter().any(|request| request.contains("/runs/5/")),
+        "{asked:?}"
     );
 }

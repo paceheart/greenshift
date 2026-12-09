@@ -89,8 +89,20 @@ pub enum ForgeError {
 
 /// A forge's CI, read only.
 pub trait Forge {
-    /// Every run the forge still lists, in any order.
+    /// Every run the forge still lists, in any order. A forge whose
+    /// listing does not give a run's attempt ([`Forge::lists_attempts`])
+    /// lists each run at attempt 1, and [`Forge::attempt`] asks for it.
     fn runs(&self) -> Result<Vec<Run>, ForgeError>;
+    /// Whether [`Forge::runs`] gives each run's attempt.
+    fn lists_attempts(&self) -> bool {
+        true
+    }
+    /// The run's latest attempt; `None` when the run is gone (deleted
+    /// since it was listed). A forge that lists attempts gives the one
+    /// listed.
+    fn attempt(&self, run: &Run) -> Result<Option<u64>, ForgeError> {
+        Ok(Some(run.attempt))
+    }
     /// The jobs of the run's attempt.
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError>;
     /// The artifacts the run uploaded.
