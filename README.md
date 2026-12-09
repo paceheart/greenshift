@@ -975,7 +975,11 @@ is skipped as `deleted since it was listed`.
   recorded. On Forgejo, whose run listing gives no attempt, a run recorded
   at some attempt is skipped without asking for its jobs when it finished
   (`updated`) before that attempt was recorded, to the second, UTC; a
-  re-run finishes later, so its new attempt is read.
+  re-run finishes later, so its new attempt is read. That compares
+  Forgejo's clock with this machine's, and the recording time is taken
+  after the run was read: a re-run that finishes while its run is being
+  read, or within however far Forgejo's clock is behind this machine's,
+  is not read.
 - A run greenshift already recorded natively (`ingest` or `run` inside
   it) is not recorded again. A native run recorded inside Actions keeps
   its run id and attempt (see [Ingest](#ingest); Forgejo's runner sets the
