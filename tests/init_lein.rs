@@ -2103,6 +2103,59 @@ fn the_remote_on_the_ci_forge_or_the_push_remote_names_the_default_branch() {
     );
 }
 
+/// #108: under `--ci forgejo`, a mirror on GitLab or Bitbucket is not the
+/// remote on the forge, push remote or not: the Forgejo remote names the
+/// default branch, and with none, the mirror is taken as what it is.
+#[test]
+fn a_gitlab_or_bitbucket_mirror_is_not_the_remote_on_the_forgejo_forge() {
+    for mirror in [
+        "https://gitlab.com/example-team/project.git",
+        "git@bitbucket.org:example-team/project.git",
+    ] {
+        let dir = mirror_clone_with_remote("mirror", mirror, "trunk");
+        git_in(dir.path(), &["config", "remote.pushDefault", "mirror"]);
+        git_in(
+            dir.path(),
+            &[
+                "remote",
+                "add",
+                "forge",
+                "https://forge.example.org/team/project.git",
+            ],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "symbolic-ref",
+                "refs/remotes/forge/HEAD",
+                "refs/remotes/forge/main",
+            ],
+        );
+        let stdout = init_stdout(dir.path(), &forgejo_args());
+        assert_eq!(
+            default_branch_line(&stdout),
+            format!(
+                "greenshift: default branch: main (from forge/HEAD, the remote on the --ci \
+                 forge){HINT}"
+            ),
+            "{mirror}"
+        );
+        // With no Forgejo remote, the mirror is the branch's push remote,
+        // and init says so rather than that it is on the forge.
+        let dir = mirror_clone_with_remote("mirror", mirror, "trunk");
+        git_in(dir.path(), &["config", "remote.pushDefault", "mirror"]);
+        let stdout = init_stdout(dir.path(), &forgejo_args());
+        assert_eq!(
+            default_branch_line(&stdout),
+            format!(
+                "greenshift: default branch: trunk (from mirror/HEAD, the branch's push \
+                 remote){HINT}"
+            ),
+            "{mirror}"
+        );
+    }
+}
+
 #[test]
 fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
     // vaelii's test.yml, in short, and a release workflow that is not a

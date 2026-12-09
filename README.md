@@ -802,7 +802,9 @@ and commit what it changes:
   and `master` the clone has, if it has just one, or else `main`. The
   remotes are tried in turn: the one on the `--ci` forge (for `github`,
   a remote whose URL's host is `github.com` or `ssh.github.com`; for
-  `forgejo`, one with any other host), taking the current branch's
+  `forgejo`, one with any other host but `gitlab.com` and
+  `bitbucket.org`, as `init` does not know the Forgejo host and asks no
+  host what it serves), taking the current branch's
   push remote or `origin` when more than one is; then the current
   branch's push remote; then `origin`. So a clone whose `origin` is a
   GitHub mirror and whose `forgejo` remote is the forge takes the

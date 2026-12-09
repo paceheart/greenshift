@@ -484,9 +484,15 @@ fn push_remote(git: &Git) -> Option<String> {
         .or_else(|| branch.and_then(|b| config(&format!("branch.{b}.remote"))))
 }
 
+/// Hosts of forges that are not Forgejo, whose remotes, mirrors say, are
+/// never on a Forgejo forge.
+const NOT_FORGEJO: [&str; 2] = ["gitlab.com", "bitbucket.org"];
+
 /// Whether the remote at `url` is on `forge`: for GitHub, a URL whose
 /// host is `github.com` or `ssh.github.com`; for Forgejo, one with any
-/// other host. A local path is on neither.
+/// other host but the [`NOT_FORGEJO`] ones, as init does not know the
+/// Forgejo host and asks no host what it serves. A local path is on
+/// neither.
 fn on_forge(url: &str, forge: Forge) -> bool {
     let Some(host) = url_host(url) else {
         return false;
@@ -494,7 +500,7 @@ fn on_forge(url: &str, forge: Forge) -> bool {
     let github = matches!(host.as_str(), "github.com" | "ssh.github.com");
     match forge {
         Forge::Github => github,
-        Forge::Forgejo => !github,
+        Forge::Forgejo => !github && !NOT_FORGEJO.contains(&host.as_str()),
     }
 }
 
@@ -974,6 +980,15 @@ mod tests {
         assert!(on_forge("https://forge.example.org/o/p", Forge::Forgejo));
         assert!(!on_forge("https://forge.example.org/o/p", Forge::Github));
         assert!(!on_forge("../elsewhere.git", Forge::Forgejo));
+        for mirror in [
+            "https://gitlab.com/o/p.git",
+            "git@GitLab.com:o/p.git",
+            "https://bitbucket.org/o/p.git",
+            "ssh://git@bitbucket.org/o/p.git",
+        ] {
+            assert!(!on_forge(mirror, Forge::Forgejo), "{mirror}");
+            assert!(!on_forge(mirror, Forge::Github), "{mirror}");
+        }
     }
 
     #[test]
