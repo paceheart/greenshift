@@ -795,13 +795,15 @@ and commit what it changes:
   canonical history. The default branch is the one `--default-branch`
   names, else the one `origin/HEAD` names, else the one of `origin/main`
   and `origin/master` the clone has, if it has just one, or else `main`.
-  `init` says on stdout which it took and where from, on a line such as
-  `greenshift: default branch: main (from origin/HEAD)`, and says
-  `(guessed)` when it fell back to `main`. A clone whose `origin` is a
-  mirror may have an `origin/HEAD` that is not the forge's default
-  branch: give `--default-branch` then. The workflow's header says which
-  branches it chose and why, and asks for the same `--default-branch`
-  when init runs again; to change them, edit `branches`.
+  `init` says on stdout which it took and where from, on a line that
+  begins `greenshift: default branch: main (from origin/HEAD)` and, when
+  git named the branch, goes on to suggest `--default-branch NAME` with
+  `--force`; it says `(guessed)` when it fell back to `main`. A clone
+  whose `origin` is a mirror may have an `origin/HEAD` that is not the
+  forge's default branch: give `--default-branch` then. The workflow's
+  header says which branches it chose and why, and asks for the same
+  `--default-branch` when init runs again; to change them, edit
+  `branches`.
   The test job stops after `--timeout-minutes` (default 120), not the
   forge's own limit, and on GitHub runs one at a time on each branch: a push
   cancels the run still going on its branch, but on the default branch,
