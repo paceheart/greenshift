@@ -873,9 +873,9 @@ and commit what it changes:
   [tests/golden/init-lein-forgejo-overlay-test-args.yml](tests/golden/init-lein-forgejo-overlay-test-args.yml)
   is the workflow for such a setup.
 
-  Running `init` again to pin a new release needs the same `--setup`,
-  `--project-dir`, `--test-args-file` and `--timeout-minutes`, as the
-  workflow's header says.
+  Running `init` again to pin a new release needs the same
+  `--default-branch`, `--setup`, `--project-dir`, `--test-args-file` and
+  `--timeout-minutes`, as the workflow's header says.
 
 - **`.gitignore`**, with or without `--ci`: it adds `.greenshift/` as
   `init nextest` does (see **Set up a repo**), in the repository's root,
