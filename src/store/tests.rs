@@ -1530,6 +1530,9 @@ fn a_version_6_store_is_read_and_migrated_in_the_order_its_runs_were_recorded() 
     let read_only = Store::open_read_only(&path).unwrap().unwrap();
     assert_eq!(read_only.schema_version().unwrap(), 6);
     assert_eq!(history_order(&read_only), in_order);
+    // Version 6 has no `started_at` column at all to read.
+    let key = ReportKey::from_bytes(None, b"a run attempt");
+    assert_eq!(read_only.report_started_at(&key).unwrap(), None);
     drop(read_only);
     // Migrated, each run started, as far as is known, when it was recorded.
     let store = Store::open(&path).unwrap();
