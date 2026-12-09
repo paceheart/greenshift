@@ -324,7 +324,9 @@ pub fn workflow(settings: &Settings<'_>) -> String {
             ),
         )
     };
+    let given = settings.push.default.found == super::push::Found::Given;
     let flags: Vec<&str> = [
+        (given, "--default-branch"),
         (settings.setup.is_some(), "--setup"),
         (!project.is_root(), "--project-dir"),
         (settings.test_args.is_some(), "--test-args-file"),
@@ -538,6 +540,10 @@ mod tests {
                 push: &Push {
                     branches: vec!["main".into()],
                     source: Source::Fallback,
+                    default: crate::init::push::DefaultBranch {
+                        branch: "main".into(),
+                        found: crate::init::push::Found::Guessed,
+                    },
                 },
                 timeout_minutes: Some(30),
             });

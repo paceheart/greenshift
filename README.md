@@ -754,7 +754,7 @@ greenshift init lein [--force] [--project-dir DIR]
                      [--ci [github|forgejo] --release TAG --sha256 HEX
                       [--runs-on LABEL] [--java-version VERSION]
                       [--setup CMD] [--test-args-file FILE]
-                      [--timeout-minutes MINUTES]]
+                      [--timeout-minutes MINUTES] [--default-branch NAME]]
 ```
 
 `init lein` sets a Leiningen project up for `greenshift run lein`. Run it
@@ -792,11 +792,16 @@ and commit what it changes:
   or is `ci`; `init` copies its `on.push.branches` list when every
   such workflow that has one has the same, adding the default branch
   when the list lacks it, as only the publisher's runs there publish
-  canonical history. The default branch is the
-  one `origin/HEAD` names, else the one of `origin/main` and
-  `origin/master` the clone has, if it has just one, or else `main`, and
-  then `init` says on stdout that it guessed. The workflow's
-  header says which it chose and why; to change it, edit `branches`.
+  canonical history. The default branch is the one `--default-branch`
+  names, else the one `origin/HEAD` names, else the one of `origin/main`
+  and `origin/master` the clone has, if it has just one, or else `main`.
+  `init` says on stdout which it took and where from, on a line such as
+  `greenshift: default branch: main (from origin/HEAD)`, and says
+  `(guessed)` when it fell back to `main`. A clone whose `origin` is a
+  mirror may have an `origin/HEAD` that is not the forge's default
+  branch: give `--default-branch` then. The workflow's header says which
+  branches it chose and why, and asks for the same `--default-branch`
+  when init runs again; to change them, edit `branches`.
   The test job stops after `--timeout-minutes` (default 120), not the
   forge's own limit, and on GitHub runs one at a time on each branch: a push
   cancels the run still going on its branch, but on the default branch,
