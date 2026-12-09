@@ -21,13 +21,10 @@ use crate::tainted::Tainted;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// The `push` filter of the workflow at `path`, relative to the
-    /// repository root, with the default branch added to it when it was
-    /// not there (`added`), so that the publisher, which runs on pushes
-    /// to the default branch, runs.
-    Copied {
-        path: PathBuf,
-        added: Option<String>,
-    },
+    /// repository root, with the default branch ([`Push::default`])
+    /// added to it when it was not there (`added`), so that the
+    /// publisher, which runs on pushes to the default branch, runs.
+    Copied { path: PathBuf, added: bool },
     /// The default branch ([`Push::default`]) alone, as there is no one
     /// filter to copy.
     DefaultBranch,
@@ -162,7 +159,7 @@ fn is_test_workflow(name: &str) -> bool {
 /// added when it is not in it; otherwise the default branch alone. The
 /// default branch is `given` (`--default-branch`), when it is, and
 /// otherwise as git names it ([`default_branch`]), or [`FALLBACK`].
-pub fn detect(root: &Path, forge: Forge, given: Option<&str>) -> Push {
+pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
     let mut paths: Vec<PathBuf> = Vec::new();
     for dir in workflows_dirs(forge) {
         let mut names: Vec<String> = std::fs::read_dir(root.join(dir))
@@ -187,7 +184,7 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&str>) -> Push {
         .collect();
     let default = match given {
         Some(branch) => DefaultBranch {
-            branch: branch.to_owned(),
+            branch: branch.as_str().to_owned(),
             found: Found::Given,
         },
         None => default_branch(root).unwrap_or_else(|| DefaultBranch {
@@ -198,10 +195,10 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&str>) -> Push {
     if let Some((first, branches)) = filters.first() {
         if filters.iter().all(|(_, other)| other == branches) {
             let mut branches = branches.clone();
-            let added = (!branches.contains(&default.branch)).then(|| {
+            let added = !branches.contains(&default.branch);
+            if added {
                 branches.push(default.branch.clone());
-                default.branch.clone()
-            });
+            }
             return Push {
                 branches,
                 source: Source::Copied {
@@ -283,6 +280,37 @@ fn default_branch(root: &Path) -> Option<DefaultBranch> {
     branch_ok(&branch).then_some(DefaultBranch { branch, found })
 }
 
+/// A branch name given on the command line (`--default-branch`) that can
+/// go into the workflow as it is ([`branch_ok`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchName(String);
+
+impl BranchName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why a branch name was refused: what [`branch_ok`] takes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "expected a branch name of 1 to 255 bytes with no whitespace, `@`, control character, \
+     U+FEFF, U+FFFE or U+FFFF"
+)]
+pub struct BranchNameError;
+
+impl std::str::FromStr for BranchName {
+    type Err = BranchNameError;
+
+    fn from_str(text: &str) -> Result<BranchName, BranchNameError> {
+        if branch_ok(text) {
+            Ok(BranchName(text.to_owned()))
+        } else {
+            Err(BranchNameError)
+        }
+    }
+}
+
 /// Whether `c` is a character YAML may not hold, even in a comment or a
 /// quoted string: a control character (but for tab and the line breaks,
 /// which init never copies either), U+FFFE or U+FFFF, or a byte order
@@ -296,7 +324,7 @@ fn unprintable(c: char) -> bool {
 /// whitespace, character YAML may not hold ([`unprintable`]) or `@`,
 /// which would let it be taken for one of the template's `@NAME@`
 /// placeholders.
-pub fn branch_ok(branch: &str) -> bool {
+fn branch_ok(branch: &str) -> bool {
     !branch.is_empty()
         && branch.len() <= 255
         && branch

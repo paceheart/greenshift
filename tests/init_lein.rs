@@ -1962,8 +1962,42 @@ fn default_branch_overrides_origin_head_and_the_header_asks_for_it_again() {
     ] {
         init(dir.path(), bad).assert().code(2);
     }
+    // The refusal says what a name may not hold, a byte order mark too.
+    init(
+        dir.path(),
+        &[&ci_args()[..], &["--default-branch", "x\u{feff}"]].concat(),
+    )
+    .assert()
+    .code(2)
+    .stderr(predicate::str::contains(
+        "no whitespace, `@`, control character, U+FEFF, U+FFFE or U+FFFF",
+    ));
     assert_eq!(read(dir.path(), "project.clj"), VAELII);
     assert!(!dir.path().join(".github").exists());
+}
+
+/// A given default branch is no guess, even where git names none.
+#[test]
+fn default_branch_given_where_git_names_none_is_no_guess() {
+    let dir = project(VAELII);
+    let stdout = init_stdout(
+        dir.path(),
+        &[&ci_args()[..], &["--default-branch", "trunk"]].concat(),
+    );
+    assert_eq!(
+        default_branch_line(&stdout),
+        "greenshift: default branch: trunk (from --default-branch)"
+    );
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["trunk"])
+    );
+    let header = read(dir.path(), WORKFLOW).replace("\n# ", " ");
+    assert!(!header.contains("could not name"), "{header}");
+    assert!(
+        header.contains("the default branch, as the repository's"),
+        "{header}"
+    );
 }
 
 #[test]

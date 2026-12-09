@@ -292,26 +292,12 @@ pub struct InitLeinArgs {
     /// whose pushes publish the history. Default: the one `origin/HEAD`
     /// names, else the one of `origin/main` and `origin/master` there is,
     /// else main.
-    #[arg(long, value_name = "NAME", requires = "ci", value_parser = default_branch_name)]
-    pub default_branch: Option<String>,
+    #[arg(long, value_name = "NAME", requires = "ci")]
+    pub default_branch: Option<crate::init::push::BranchName>,
 
     /// Replace a :greenshift selector or a workflow that exists and differs.
     #[arg(long)]
     pub force: bool,
-}
-
-/// `--default-branch`'s value: a branch name that can go into the
-/// workflow as it is.
-fn default_branch_name(name: &str) -> Result<String, String> {
-    if crate::init::push::branch_ok(name) {
-        Ok(name.to_owned())
-    } else {
-        Err(
-            "not a branch name the workflow can hold: empty, longer than 255 bytes, \
-             or with whitespace, `@` or a control character"
-                .to_owned(),
-        )
-    }
 }
 
 #[derive(Debug, Args)]
@@ -894,7 +880,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             .clone()
             .unwrap_or_else(|| forge.default_runner());
         let java = args.java_version.clone().unwrap_or_default();
-        let push = init::push::detect(root, forge, args.default_branch.as_deref());
+        let push = init::push::detect(root, forge, args.default_branch.as_ref());
         let default = &push.default;
         if push.guessed() {
             println!(

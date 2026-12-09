@@ -433,17 +433,20 @@ fn why_these_branches(push: &Push) -> String {
                 "as {} does: init copied its push branch filter",
                 path.display()
             );
-            match added {
-                None => copied,
-                Some(branch) if push.guessed() => format!(
+            let branch = &push.default.branch;
+            if !added {
+                copied
+            } else if push.guessed() {
+                format!(
                     "{copied}, and added {branch}, the default branch as far as init can tell \
                      (git could not name it), so that pushes there run and publish the history; \
                      edit `branches` below if {branch} is not the default branch"
-                ),
-                Some(branch) => format!(
+                )
+            } else {
+                format!(
                     "{copied}, and added {branch}, the default branch, so that pushes there \
                      run and publish the history"
-                ),
+                )
             }
         }
         Source::DefaultBranch if push.guessed() => format!(
