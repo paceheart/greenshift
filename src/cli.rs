@@ -894,10 +894,15 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
         }
         if let init::push::Found::Guessed { remote } = &default.found {
             let remote = Tainted::raw(remote.as_str());
+            // A refused HEAD is there: the note above says so, not "no HEAD".
+            let none = if default.refused.is_empty() {
+                format!("no {remote}/HEAD, and not just one of {remote}/main and {remote}/master")
+            } else {
+                "see the note above".to_owned()
+            };
             println!(
-                "greenshift: default branch: {} ({}): git names no default branch here (no \
-                 {remote}/HEAD, and not just one of {remote}/main and {remote}/master), so the \
-                 workflow takes {} for it and runs on pushes to {}; if that is not the default \
+                "greenshift: default branch: {} ({}): git names no default branch here ({none}), \
+                 so the workflow takes {} for it and runs on pushes to {}; if that is not the default \
                  branch, run `git remote set-head {remote} --auto` and init again with --force, \
                  or init again with --default-branch NAME and --force",
                 Tainted::raw(default.branch.as_str()),

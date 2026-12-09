@@ -2317,10 +2317,14 @@ fn a_branch_name_with_filter_syntax_is_refused_with_the_reason() {
             )),
             "{head}: {stdout}"
         );
+        let line = default_branch_line(&stdout);
         assert!(
-            default_branch_line(&stdout).starts_with("greenshift: default branch: main (guessed)"),
+            line.starts_with("greenshift: default branch: main (guessed)"),
             "{head}: {stdout}"
         );
+        // origin/HEAD is there, refused: the guess does not say it is not.
+        assert!(!line.contains("no origin/HEAD"), "{head}: {line}");
+        assert!(line.contains("(see the note above)"), "{head}: {line}");
         assert_eq!(
             yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
             serde_json::json!(["main"]),
