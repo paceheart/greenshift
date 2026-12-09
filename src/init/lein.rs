@@ -541,7 +541,9 @@ mod tests {
                     source: Source::DefaultBranch,
                     default: crate::init::push::DefaultBranch {
                         branch: "main".into(),
-                        found: crate::init::push::Found::Guessed,
+                        found: crate::init::push::Found::Guessed {
+                            remote: "origin".into(),
+                        },
                     },
                 },
                 timeout_minutes: Some(30),

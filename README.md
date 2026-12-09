@@ -793,14 +793,22 @@ and commit what it changes:
   such workflow that has one has the same, adding the default branch
   when the list lacks it, as only the publisher's runs there publish
   canonical history. The default branch is the one `--default-branch`
-  names, else the one `origin/HEAD` names, else the one of `origin/main`
-  and `origin/master` the clone has, if it has just one, or else `main`.
+  names, else the one a remote's `HEAD` names (`origin/HEAD`, say), else
+  the one of the remote's `main` and `master` the clone has, if it has
+  just one, or else `main`. The remotes are tried in turn: the one on the
+  `--ci` forge (for `github`, a remote whose URL's host is `github.com`;
+  for `forgejo`, one with any other host), taking the current branch's
+  push remote or `origin` when more than one is; then the current
+  branch's push remote; then `origin`. So a clone whose `origin` is a
+  GitHub mirror and whose `forgejo` remote is the forge takes the
+  default branch from `forgejo/HEAD` for `--ci forgejo`.
   `init` says on stdout which it took and where from, on a line that
-  begins `greenshift: default branch: main (from origin/HEAD)` and, when
+  begins `greenshift: default branch: main (from origin/HEAD)` (or
+  `(from forgejo/HEAD, the remote on the --ci forge)`) and, when
   git named the branch, goes on to suggest `--default-branch NAME` with
-  `--force`; it says `(guessed)` when it fell back to `main`. A clone
-  whose `origin` is a mirror may have an `origin/HEAD` that is not the
-  forge's default branch: give `--default-branch` then. The workflow's
+  `--force`; it says `(guessed)` when it fell back to `main`. A remote
+  whose `HEAD` is not the forge's default branch, a mirror's say, calls
+  for `--default-branch`. The workflow's
   header says which branches it chose and why, and asks for the same
   `--default-branch` when init runs again; to change them, edit
   `branches`.

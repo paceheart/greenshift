@@ -289,9 +289,10 @@ pub struct InitLeinArgs {
     pub timeout_minutes: Option<u32>,
 
     /// The branch the workflow takes for the default branch, the one
-    /// whose pushes publish the history. Default: the one `origin/HEAD`
-    /// names, else the one of `origin/main` and `origin/master` there is,
-    /// else main.
+    /// whose pushes publish the history. Default: the one a remote's HEAD
+    /// names, else the one of its main and master there is, trying the
+    /// remote on the --ci forge, then the branch's push remote, then
+    /// origin; else main.
     #[arg(long, value_name = "NAME", requires = "ci")]
     pub default_branch: Option<crate::init::push::BranchName>,
 
@@ -882,12 +883,13 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
         let java = args.java_version.clone().unwrap_or_default();
         let push = init::push::detect(root, forge, args.default_branch.as_ref());
         let default = &push.default;
-        if push.guessed() {
+        if let init::push::Found::Guessed { remote } = &default.found {
+            let remote = Tainted::raw(remote.as_str());
             println!(
                 "greenshift: default branch: {} ({}): git names no default branch here (no \
-                 origin/HEAD, and not just one of origin/main and origin/master), so the \
+                 {remote}/HEAD, and not just one of {remote}/main and {remote}/master), so the \
                  workflow takes {} for it and runs on pushes to {}; if that is not the default \
-                 branch, run `git remote set-head origin --auto` and init again with --force, \
+                 branch, run `git remote set-head {remote} --auto` and init again with --force, \
                  or init again with --default-branch NAME and --force, or edit `branches` in \
                  the workflow",
                 Tainted::raw(default.branch.as_str()),

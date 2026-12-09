@@ -2016,6 +2016,93 @@ fn default_branch_given_where_git_names_none_is_no_guess() {
     );
 }
 
+/// A clone whose `origin` is a GitHub mirror with `origin/HEAD` naming
+/// `agent/first-draft`, and with a second remote, `name` at `url`, whose
+/// HEAD names `head`.
+fn mirror_clone_with_remote(name: &str, url: &str, head: &str) -> tempfile::TempDir {
+    let dir = clone_whose_origin_head_names("agent/first-draft");
+    git_in(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example-org/mirror.git",
+        ],
+    );
+    git_in(dir.path(), &["remote", "add", name, url]);
+    git_in(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            &format!("refs/remotes/{name}/HEAD"),
+            &format!("refs/remotes/{name}/{head}"),
+        ],
+    );
+    dir
+}
+
+/// #95: a mirror `origin` whose HEAD names another branch loses to the
+/// remote on the `--ci` forge, and else to the branch's push remote.
+#[test]
+fn the_remote_on_the_ci_forge_or_the_push_remote_names_the_default_branch() {
+    // A Forgejo remote beside a GitHub mirror: --ci forgejo takes the
+    // Forgejo remote's HEAD, --ci github the mirror's.
+    let forge_url = "https://forge.example.org/team/project.git";
+    let dir = mirror_clone_with_remote("forge", forge_url, "main");
+    let stdout = init_stdout(dir.path(), &forgejo_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!("greenshift: default branch: main (from forge/HEAD, the remote on the --ci forge){HINT}")
+    );
+    assert_eq!(
+        yaml(&dir.path().join(FORGEJO_WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["main"])
+    );
+    let dir = mirror_clone_with_remote("forge", forge_url, "main");
+    let stdout = init_stdout(dir.path(), &ci_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!("greenshift: default branch: agent/first-draft (from origin/HEAD){HINT}")
+    );
+    // With no remote on the forge, the branch's push remote is taken
+    // over origin.
+    let dir = mirror_clone_with_remote("upstream", "../elsewhere.git", "trunk");
+    git_in(dir.path(), &["config", "remote.pushDefault", "upstream"]);
+    let stdout = init_stdout(dir.path(), &forgejo_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!(
+            "greenshift: default branch: trunk (from upstream/HEAD, the branch's push remote){HINT}"
+        )
+    );
+    // The remote on the forge comes first, push remote or not; with no
+    // HEAD there, the one of its main and master there is.
+    let dir = mirror_clone_with_remote("upstream", "../elsewhere.git", "trunk");
+    git_in(dir.path(), &["config", "remote.pushDefault", "upstream"]);
+    git_in(dir.path(), &["remote", "add", "forge", forge_url]);
+    git_in(
+        dir.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "first"],
+    );
+    git_in(
+        dir.path(),
+        &["update-ref", "refs/remotes/forge/develop", "HEAD"],
+    );
+    git_in(
+        dir.path(),
+        &["update-ref", "refs/remotes/forge/master", "HEAD"],
+    );
+    let stdout = init_stdout(dir.path(), &forgejo_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!(
+            "greenshift: default branch: master (from forge/master, the remote on the --ci \
+             forge, as there is no forge/HEAD){HINT}"
+        )
+    );
+}
+
 #[test]
 fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
     // vaelii's test.yml, in short, and a release workflow that is not a
