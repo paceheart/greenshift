@@ -431,6 +431,16 @@ pub fn workflow(settings: &Settings<'_>) -> String {
 fn why_these_branches(push: &Push) -> String {
     let no_filter =
         "the repository's test workflows have no one push branch filter for init to copy";
+    // A remote HEAD init refused is one git named: say so, not that git
+    // could not name one.
+    let (unnamed, which) = if push.default.refused.is_empty() {
+        ("git could not name it", "which git could not name")
+    } else {
+        (
+            "git named none init can take",
+            "which git named none init can take",
+        )
+    };
     match &push.source {
         Source::Copied { path, added } => {
             let copied = format!(
@@ -443,7 +453,7 @@ fn why_these_branches(push: &Push) -> String {
             } else if push.guessed() {
                 format!(
                     "{copied}, and added {branch}, the default branch as far as init can tell \
-                     (git could not name it), so that pushes there run and publish the history; \
+                     ({unnamed}), so that pushes there run and publish the history; \
                      init again with --default-branch NAME if {branch} is not the default branch"
                 )
             } else {
@@ -460,7 +470,7 @@ fn why_these_branches(push: &Push) -> String {
             } else if push.guessed() {
                 format!(
                     "from --branches, and added {branch}, the default branch as far as init can \
-                     tell (git could not name it), so that pushes there run and publish the \
+                     tell ({unnamed}), so that pushes there run and publish the \
                      history; init again with --default-branch NAME if {branch} is not the \
                      default branch"
                 )
@@ -472,7 +482,7 @@ fn why_these_branches(push: &Push) -> String {
             }
         }
         Source::DefaultBranch if push.guessed() => format!(
-            "taken for the default branch, which git could not name, as {no_filter}; \
+            "taken for the default branch, {which}, as {no_filter}; \
              init again with --default-branch NAME if {} is not the default branch",
             push.listed()
         ),

@@ -2324,7 +2324,17 @@ fn a_branch_name_with_filter_syntax_is_refused_with_the_reason() {
         );
         // origin/HEAD is there, refused: the guess does not say it is not.
         assert!(!line.contains("no origin/HEAD"), "{head}: {line}");
-        assert!(line.contains("(see the note above)"), "{head}: {line}");
+        assert!(
+            line.contains("git names no default branch init can take here (see the note above)"),
+            "{head}: {line}"
+        );
+        // Nor does the header say git could not name one.
+        let header = read(dir.path(), WORKFLOW).replace("\n# ", " ");
+        assert!(!header.contains("could not name"), "{head}: {header}");
+        assert!(
+            header.contains("taken for the default branch, which git named none init can take, as"),
+            "{head}: {header}"
+        );
         assert_eq!(
             yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
             serde_json::json!(["main"]),
@@ -2375,6 +2385,19 @@ fn a_remote_head_naming_an_otherwise_unusable_branch_is_refused_with_the_reason(
     assert_eq!(
         yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
         serde_json::json!(["main"])
+    );
+    // With --branches, the header does not say git could not name it.
+    let dir = clone_whose_origin_head_names("rel@1");
+    init_stdout(
+        dir.path(),
+        &[&ci_args()[..], &["--branches", "develop"]].concat(),
+    );
+    let header = read(dir.path(), WORKFLOW).replace("\n# ", " ");
+    assert!(!header.contains("could not name"), "{header}");
+    assert!(
+        header
+            .contains("the default branch as far as init can tell (git named none init can take)"),
+        "{header}"
     );
 }
 

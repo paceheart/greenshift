@@ -47,8 +47,8 @@ pub enum Found {
     /// The one of the remote's `main` and `master` there is, as there is
     /// no `HEAD` for it.
     OnlyOne(Remote),
-    /// None: [`FALLBACK`], as git names no default branch; `remote` is
-    /// the one init would have taken it from first.
+    /// None: [`FALLBACK`], as git names no default branch init can take;
+    /// `remote` is the one init would have taken it from first.
     Guessed { remote: String },
 }
 
