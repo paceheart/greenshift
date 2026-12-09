@@ -137,7 +137,9 @@ impl<T: Transport> Forgejo<T> {
                 200 => Err(ForgeError::Status {
                     request,
                     status: response.status,
-                    hint: " (the run is there, but this Forgejo lists no jobs for it)",
+                    hint: " (the run is there, but this Forgejo lists no jobs for it: \
+                           backfill needs a Forgejo whose API lists a run's jobs, \
+                           Forgejo 16 or later)",
                 }),
                 status => Err(status_error(&run_request, status)),
             };

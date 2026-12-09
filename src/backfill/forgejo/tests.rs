@@ -503,6 +503,7 @@ fn a_jobs_listing_not_found_for_a_run_still_there_is_an_error() {
     // Not the hint for a repository that is not there: it was listed.
     assert!(!error.contains("no such repository"), "{error}");
     assert!(error.contains("lists no jobs"), "{error}");
+    assert!(error.contains("Forgejo 16 or later"), "{error}");
 }
 
 #[test]

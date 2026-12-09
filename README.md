@@ -919,7 +919,11 @@ FORGEJO_TOKEN=... greenshift backfill --ci forgejo \
 ```
 
 `--ci` is `github` by default. `--ci forgejo` reads a Forgejo's Actions
-through its API, which `--api-url` must name (`https://HOST/api/v1`). On
+through its API, which `--api-url` must name (`https://HOST/api/v1`). It
+needs a Forgejo whose API lists a run's jobs
+(`GET /repos/{owner}/{repo}/actions/runs/{id}/jobs`: Forgejo 16 or
+later); with an older one, backfill stops at the first completed
+pushed run, naming the jobs listing it lacks. On
 Forgejo a run's `status` is its outcome once it has finished: a run is
 completed when it is `success`, `failure`, `cancelled` or `skipped`, and
 not while it is `waiting`, `running` or `blocked` (or any status Forgejo
