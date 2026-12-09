@@ -384,6 +384,24 @@ fn a_refused_listing_is_an_error_naming_the_status_and_forgejos_token() {
 }
 
 #[test]
+fn a_runs_listing_not_found_names_the_api_url_and_the_forgejo_that_lists_runs() {
+    // `--api-url https://HOST` (no `/api/v1`) asks the web router, which
+    // answers 404 as a missing repository would; so does a Forgejo whose
+    // API lists no runs (before 12). The hint says both.
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        status(404),
+    );
+    let error = fake_widgets(fake).runs().unwrap_err().to_string();
+    assert!(error.contains("HTTP 404"), "{error}");
+    assert!(error.contains("no such repository"), "{error}");
+    assert!(error.contains("--api-url"), "{error}");
+    assert!(error.contains("https://HOST/api/v1"), "{error}");
+    assert!(error.contains("Forgejo 12 or later"), "{error}");
+}
+
+#[test]
 fn a_run_attempt_is_the_one_a_native_run_inside_it_names() {
     // Forgejo's runner sets the GitHub variables: GITHUB_RUN_ID is the
     // run's id (not its number in the repository), GITHUB_SERVER_URL the

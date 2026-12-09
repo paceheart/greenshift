@@ -174,7 +174,14 @@ fn status_error(request: &str, status: u16) -> ForgeError {
         403 | 429 => {
             " (rate limited, or not allowed; runs already recorded are kept, so backfill again later)"
         }
-        404 => " (no such repository, or the token cannot see it)",
+        // A Forgejo's web pages answer 404 to the API's paths too, as does
+        // a Forgejo whose API lists no runs: both read as the repository
+        // missing, so the hint names them.
+        404 => {
+            " (no such repository, or the token cannot see it; or --api-url is not the \
+             Forgejo's API, https://HOST/api/v1, or this Forgejo's API lists no Actions \
+             runs: backfill needs Forgejo 12 or later)"
+        }
         _ => "",
     };
     ForgeError::Status {
