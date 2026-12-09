@@ -814,7 +814,13 @@ and commit what it changes:
   whose `HEAD` is not the forge's default branch, a mirror's say, calls
   for `--default-branch`. `--branches NAME`, given once for each
   branch, sets the branches instead of any copied list, each listed once,
-  with the default branch added when they lack it. The workflow's
+  with the default branch added when they lack it. A branch name may
+  not begin with `!` or hold `*`, `?`, `[`, `]`, `+` or `\`, which
+  GitHub and Forgejo read in a push branch filter as pattern syntax, so
+  that it would not match that branch alone: `init` refuses such a name
+  in `--default-branch` or `--branches` (exit 2), and takes none from a
+  remote's `HEAD`, saying why on stdout. A copied list is patterns
+  already, and is copied as it is. The workflow's
   header says which branches it chose and why, and asks for the same
   `--default-branch` and `--branches` when init runs again; to change
   the branches, run init again with `--branches` and `--force` rather

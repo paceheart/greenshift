@@ -889,6 +889,9 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
         let java = args.java_version.clone().unwrap_or_default();
         let push = init::push::detect(root, forge, args.default_branch.as_ref(), &args.branches);
         let default = &push.default;
+        for refused in &default.refused {
+            println!("greenshift: note: {refused}");
+        }
         if let init::push::Found::Guessed { remote } = &default.found {
             let remote = Tainted::raw(remote.as_str());
             println!(

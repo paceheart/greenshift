@@ -566,6 +566,7 @@ mod tests {
                         found: crate::init::push::Found::Guessed {
                             remote: "origin".into(),
                         },
+                        refused: Vec::new(),
                     },
                 },
                 timeout_minutes: Some(30),

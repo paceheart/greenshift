@@ -2268,6 +2268,81 @@ fn branches_set_the_pushed_branches_and_the_header_asks_for_them_again() {
     assert!(!dir.path().join(".github").exists());
 }
 
+/// #104: a branch name that GitHub or Forgejo would read in `branches`
+/// as filter syntax (a leading `!`, or a pattern character) would match
+/// other branches than the one it names, or none: it is refused, from
+/// the command line and from git, with the reason said.
+#[test]
+fn a_branch_name_with_filter_syntax_is_refused_with_the_reason() {
+    let reason = "GitHub and Forgejo read in a push branch filter as pattern syntax";
+    let dir = project(VAELII);
+    for (flag, name) in [
+        ("--default-branch", "!main"),
+        ("--default-branch", "v*"),
+        ("--default-branch", "what?"),
+        ("--branches", "fix+more"),
+        ("--branches", "rel[1]"),
+        ("--branches", "rel]"),
+        ("--branches", r"a\b"),
+    ] {
+        init(dir.path(), &[&ci_args()[..], &[flag, name]].concat())
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(reason));
+    }
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+    assert!(!dir.path().join(".github").exists());
+    // A `!` or `+` within a name is a plain character.
+    let dir = project(VAELII);
+    init_stdout(
+        dir.path(),
+        &[
+            &ci_args()[..],
+            &["--default-branch", "wow!", "--branches", "c"],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["c", "wow!"])
+    );
+    // A remote HEAD naming such a branch is not taken, and init says why.
+    for head in ["!main", "+hotfix"] {
+        let dir = clone_whose_origin_head_names(head);
+        let stdout = init_stdout(dir.path(), &ci_args());
+        assert!(
+            stdout.contains(&format!(
+                "greenshift: note: origin/HEAD names {head}, which {reason}, not as that \
+                 branch alone, so init does not take it for the default branch"
+            )),
+            "{head}: {stdout}"
+        );
+        assert!(
+            default_branch_line(&stdout).starts_with("greenshift: default branch: main (guessed)"),
+            "{head}: {stdout}"
+        );
+        assert_eq!(
+            yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+            serde_json::json!(["main"]),
+            "{head}"
+        );
+    }
+    // A test workflow's filter holds patterns, and is copied as it is.
+    let dir = clone_whose_origin_head_names("main");
+    let workflows = dir.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("test.yml"),
+        "on:\n  push:\n    branches: [main, 'release/**', '!release/old']\njobs: {}\n",
+    )
+    .unwrap();
+    init_stdout(dir.path(), &ci_args());
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["main", "release/**", "!release/old"])
+    );
+}
+
 /// #96: a test workflow with no push branch filter runs on every branch,
 /// so another one's filter is not the project's CI's and is not copied.
 #[test]

@@ -90,6 +90,10 @@ impl Remote {
 pub struct DefaultBranch {
     pub branch: String,
     pub found: Found,
+    /// What init said no to on the way, for it to say on the terminal:
+    /// a remote's `HEAD` naming a branch with filter syntax, say
+    /// ([`filter_syntax`]).
+    pub refused: Vec<String>,
 }
 
 impl DefaultBranch {
@@ -245,6 +249,7 @@ pub fn detect(
         Some(branch) => DefaultBranch {
             branch: branch.as_str().to_owned(),
             found: Found::Given,
+            refused: Vec::new(),
         },
         None => default_branch(root, forge),
     };
@@ -304,27 +309,30 @@ fn default_branch(root: &Path, forge: Forge) -> DefaultBranch {
         .as_ref()
         .map(|git| remotes(git, forge))
         .unwrap_or_default();
-    let guessed = DefaultBranch {
+    let mut refused = Vec::new();
+    let first = remotes
+        .first()
+        .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone());
+    if let Some(git) = git {
+        for remote in remotes {
+            if let Some(found) = remote_default(&git, remote, &mut refused) {
+                return DefaultBranch { refused, ..found };
+            }
+        }
+    }
+    DefaultBranch {
         branch: FALLBACK.to_owned(),
-        found: Found::Guessed {
-            remote: remotes
-                .first()
-                .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone()),
-        },
-    };
-    let Some(git) = git else {
-        return guessed;
-    };
-    remotes
-        .into_iter()
-        .find_map(|remote| remote_default(&git, remote))
-        .unwrap_or(guessed)
+        found: Found::Guessed { remote: first },
+        refused,
+    }
 }
 
 /// The default branch the remote names: its `HEAD`, or else the one of
-/// its `main` and `master` there is.
-fn remote_default(git: &Git, remote: Remote) -> Option<DefaultBranch> {
-    let prefix = format!("{}/", remote.name);
+/// its `main` and `master` there is. A `HEAD` naming a branch with
+/// filter syntax ([`filter_syntax`]) is none, and is said in `refused`.
+fn remote_default(git: &Git, remote: Remote, refused: &mut Vec<String>) -> Option<DefaultBranch> {
+    let name = remote.name.clone();
+    let prefix = format!("{name}/");
     let head = git.run(&[
         "symbolic-ref",
         "--quiet",
@@ -363,7 +371,34 @@ fn remote_default(git: &Git, remote: Remote) -> Option<DefaultBranch> {
             }
         }
     };
-    branch_ok(&branch).then_some(DefaultBranch { branch, found })
+    if !branch_ok(&branch) {
+        return None;
+    }
+    if filter_syntax(&branch) {
+        refused.push(format!(
+            "{}/HEAD names {}, which {FILTER_SYNTAX}, not as that branch alone, so init does not \
+             take it for the default branch",
+            Tainted::raw(name.as_str()),
+            Tainted::raw(branch.as_str())
+        ));
+        return None;
+    }
+    Some(DefaultBranch {
+        branch,
+        found,
+        refused: Vec::new(),
+    })
+}
+
+/// What [`filter_syntax`] finds, as init says it.
+const FILTER_SYNTAX: &str = "GitHub and Forgejo read in a push branch filter as pattern syntax";
+
+/// Whether GitHub or Forgejo would read `name` in `on.push.branches` as
+/// filter pattern syntax rather than as the one branch it names: a
+/// leading `!`, which negates, or one of `*`, `?`, `[`, `]` and `+`, or
+/// `\`, which escapes one (git allows none of `* ? [ \` in a branch).
+fn filter_syntax(name: &str) -> bool {
+    name.starts_with('!') || name.contains(['*', '?', '[', ']', '+', '\\'])
 }
 
 /// The remotes the default branch is taken from, in the order they are
@@ -510,8 +545,8 @@ impl Git {
 }
 
 /// A branch name given on the command line (`--default-branch` or
-/// `--branches`) that can
-/// go into the workflow as it is ([`branch_ok`]).
+/// `--branches`) that can go into the workflow as it is ([`branch_ok`])
+/// and matches that branch alone there ([`filter_syntax`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchName(String);
 
@@ -521,22 +556,33 @@ impl BranchName {
     }
 }
 
-/// Why a branch name was refused: what [`branch_ok`] takes.
+/// Why a branch name was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "expected a branch name of 1 to 255 bytes with no whitespace, `@`, control character, \
-     U+FEFF, U+FFFE or U+FFFF"
-)]
-pub struct BranchNameError;
+pub enum BranchNameError {
+    /// What [`branch_ok`] refuses.
+    #[error(
+        "expected a branch name of 1 to 255 bytes with no whitespace, `@`, control character, \
+         U+FEFF, U+FFFE or U+FFFF"
+    )]
+    Unusable,
+    /// What [`filter_syntax`] finds.
+    #[error(
+        "a leading `!`, and `*`, `?`, `[`, `]`, `+` and `\\` anywhere, are what {FILTER_SYNTAX}, \
+         so in `branches` the name would not match that branch alone"
+    )]
+    FilterSyntax,
+}
 
 impl std::str::FromStr for BranchName {
     type Err = BranchNameError;
 
     fn from_str(text: &str) -> Result<BranchName, BranchNameError> {
-        if branch_ok(text) {
-            Ok(BranchName(text.to_owned()))
+        if !branch_ok(text) {
+            Err(BranchNameError::Unusable)
+        } else if filter_syntax(text) {
+            Err(BranchNameError::FilterSyntax)
         } else {
-            Err(BranchNameError)
+            Ok(BranchName(text.to_owned()))
         }
     }
 }
@@ -914,6 +960,7 @@ mod tests {
                 found: Found::Guessed {
                     remote: "origin".into(),
                 },
+                refused: Vec::new(),
             },
         };
         assert_eq!(push.yaml(), "['main', 'it''s', 'v*']");
