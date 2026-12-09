@@ -2242,6 +2242,16 @@ fn a_copied_filter_without_the_default_branch_gets_it_added_so_the_publisher_run
                 )),
                 "{forge} git={with_git}: {text}"
             );
+            // Without git the branch is a guess, and the header says so.
+            let how = if with_git {
+                format!("and added {default}, the default branch, so that pushes there")
+            } else {
+                format!(
+                    "and added {default}, the default branch as far as init can tell (git could \
+                     not name it)"
+                )
+            };
+            assert!(text.contains(&how), "{forge} git={with_git}: {text}");
             // A second run finds its own workflow as it would write it.
             init(
                 dir.path(),
