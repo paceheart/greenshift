@@ -1,0 +1,7 @@
+2026-10-11T09:14:05.0011201Z Current runner version: '2.329.0'
+2026-10-11T09:14:51.3310012Z 
+2026-10-11T09:14:51.3310701Z lein test widgets.gearbox-integration-test
+2026-10-11T09:14:51.4420034Z 
+2026-10-11T09:14:51.4420703Z lein test widgets.chain-integration-test
+2026-10-11T09:14:58.0001001Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-10-11T09:14:58.1101203Z ##[error]The operation was canceled.

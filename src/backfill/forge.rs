@@ -25,6 +25,9 @@ pub struct Run {
     pub pushed: bool,
     /// Whether it has finished. Runs still going are not read.
     pub completed: bool,
+    /// Whether it finished cancelled (a newer push superseding it, say): a
+    /// log it cut off stops partway through its tests.
+    pub cancelled: bool,
     /// When it was created, as the forge writes it (RFC 3339), for order.
     pub created_at: String,
     /// When this attempt at it started, as the forge writes it (RFC 3339):

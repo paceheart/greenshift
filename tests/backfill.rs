@@ -15,6 +15,8 @@
 //! - 107: a job whose log has expired.
 //! - 108: a lint job only.
 //! - 109: two nextest jobs, one whole and one cancelled before its summary.
+//! - 110: cancelled, its one lein log cut off partway.
+//! - 111: cancelled, one lein job whole (a failure) and one cut off.
 
 use std::path::{Path, PathBuf};
 
@@ -27,6 +29,8 @@ const RUN_102: &str = "406d3a0678406d3a0678406d3a0678406d3a0678";
 const RUN_103: &str = "410eecca4c410eecca4c410eecca4c410eecca4c";
 const RUN_104: &str = "41b09f8e2041b09f8e2041b09f8e2041b09f8e20";
 const RUN_109: &str = "44d91d614444d91d614444d91d614444d91d6144";
+const RUN_110: &str = "4573a1c0de4573a1c0de4573a1c0de4573a1c0de";
+const RUN_111: &str = "46b2e8f1a346b2e8f1a346b2e8f1a346b2e8f1a3";
 
 fn recording() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/backfill/github")
@@ -95,8 +99,8 @@ fn backfill_records_runs_whose_verdicts_match_the_logs() {
     let db = dir.path().join("history.sqlite");
     backfill(&db, &[])
         .success()
-        .stdout(predicate::str::contains("found 9 runs; read 4; skipped 5"))
-        .stdout(predicate::str::contains("recorded 4 runs"));
+        .stdout(predicate::str::contains("found 11 runs; read 5; skipped 6"))
+        .stdout(predicate::str::contains("recorded 5 runs"));
     let conn = Connection::open(&db).unwrap();
 
     // clojure.test names only failing tests: the run holds those, and is
@@ -224,17 +228,56 @@ fn an_unreadable_log_is_named_and_never_counted_as_green() {
 }
 
 #[test]
+fn a_cancelled_runs_cut_off_log_is_skipped_as_cancelled_not_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    backfill(&db, &[])
+        .success()
+        .stdout(predicate::str::contains(
+            "1 cancelled before its tests finished",
+        ))
+        // 104, cut off by a crash in a run that was not cancelled, is
+        // still the one unreadable run.
+        .stdout(predicate::str::contains(
+            "1 every log or artifact file with test output was unreadable",
+        ))
+        .stderr(predicate::str::contains("run 110").not())
+        .stderr(predicate::str::contains("run 111").not());
+    let conn = Connection::open(&db).unwrap();
+    // 110's one log stops partway: nothing of it is recorded, not even
+    // the failure it showed before it was cancelled.
+    assert_eq!(run(&conn, RUN_110), None);
+    // 111 keeps the job whose tests finished, as a partial run; the job
+    // cut off leaves its tests out.
+    assert_eq!(
+        run(&conn, RUN_111),
+        Some(("backfill".into(), true, Some("main".into())))
+    );
+    assert_eq!(
+        verdicts(&conn, RUN_111),
+        [verdict(
+            "widgets.spring-test",
+            "winds-twice",
+            "failed",
+            None
+        )]
+    );
+}
+
+#[test]
 fn backfilling_again_adds_no_duplicate_runs() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.sqlite");
     backfill(&db, &[]).success();
-    assert_eq!(count_runs(&db), 4);
+    assert_eq!(count_runs(&db), 5);
     backfill(&db, &[])
         .success()
-        .stdout(predicate::str::contains("found 9 runs; read 0; skipped 9"))
-        .stdout(predicate::str::contains("4 already recorded"))
+        .stdout(predicate::str::contains(
+            "found 11 runs; read 0; skipped 11",
+        ))
+        .stdout(predicate::str::contains("5 already recorded"))
         .stdout(predicate::str::contains("recorded 0 runs"));
-    assert_eq!(count_runs(&db), 4);
+    assert_eq!(count_runs(&db), 5);
 }
 
 #[test]
@@ -243,7 +286,9 @@ fn a_dry_run_counts_what_it_found_read_and_skipped_and_writes_nothing() {
     let db = dir.path().join("history.sqlite");
     backfill(&db, &["--dry-run"])
         .success()
-        .stdout(predicate::str::contains("found 9 runs; read 4; skipped 5:"))
+        .stdout(predicate::str::contains(
+            "found 11 runs; read 5; skipped 6:",
+        ))
         .stdout(predicate::str::contains("1 not completed"))
         .stdout(predicate::str::contains(
             "1 every log or artifact file with test output was unreadable",
@@ -254,7 +299,7 @@ fn a_dry_run_counts_what_it_found_read_and_skipped_and_writes_nothing() {
         .stdout(predicate::str::contains("1 logs and artifacts expired"))
         .stdout(predicate::str::contains("1 no test output"))
         .stdout(predicate::str::contains(
-            "dry run: would record 4 runs; nothing written",
+            "dry run: would record 5 runs; nothing written",
         ))
         .stderr(predicate::str::contains("run 104 attempt 1, job \"test\""));
     assert!(!db.exists(), "a dry run creates no store");
@@ -263,9 +308,9 @@ fn a_dry_run_counts_what_it_found_read_and_skipped_and_writes_nothing() {
     backfill(&db, &[]).success();
     backfill(&db, &["--dry-run"])
         .success()
-        .stdout(predicate::str::contains("4 already recorded"))
+        .stdout(predicate::str::contains("5 already recorded"))
         .stdout(predicate::str::contains("would record 0 runs"));
-    assert_eq!(count_runs(&db), 4);
+    assert_eq!(count_runs(&db), 5);
 }
 
 #[test]
@@ -338,16 +383,18 @@ fn a_run_recorded_natively_is_skipped_by_its_run_id_and_attempt() {
     }
     backfill(&db, &["--dry-run"])
         .success()
-        .stdout(predicate::str::contains("found 9 runs; read 2; skipped 7:"))
+        .stdout(predicate::str::contains(
+            "found 11 runs; read 3; skipped 8:",
+        ))
         .stdout(predicate::str::contains("2 already recorded natively"))
-        .stdout(predicate::str::contains("would record 2 runs"));
+        .stdout(predicate::str::contains("would record 3 runs"));
     backfill(&db, &[])
         .success()
         .stdout(predicate::str::contains("2 already recorded natively"))
-        .stdout(predicate::str::contains("recorded 2 runs"));
-    // Every native run has its run id: nothing is cut by date, so 109,
-    // created before the native runs were recorded, is recorded too.
-    assert_eq!(backfilled(&db), [RUN_101, RUN_109]);
+        .stdout(predicate::str::contains("recorded 3 runs"));
+    // Every native run has its run id: nothing is cut by date, so 109 and
+    // 111, created before the native runs were recorded, are recorded too.
+    assert_eq!(backfilled(&db), [RUN_101, RUN_109, RUN_111]);
 }
 
 #[test]
@@ -364,10 +411,12 @@ fn a_native_run_with_no_run_id_cuts_backfill_at_its_time() {
             [],
         )
         .unwrap();
-    let cut = "6 not finished before the oldest native run, which has no CI run id";
+    let cut = "8 not finished before the oldest native run, which has no CI run id";
     backfill(&db, &["--dry-run"])
         .success()
-        .stdout(predicate::str::contains("found 9 runs; read 2; skipped 7:"))
+        .stdout(predicate::str::contains(
+            "found 11 runs; read 2; skipped 9:",
+        ))
         .stdout(predicate::str::contains(cut))
         .stdout(predicate::str::contains("1 not completed"))
         .stdout(predicate::str::contains("would record 2 runs"));
@@ -395,7 +444,7 @@ fn a_run_still_going_when_a_native_run_with_no_run_id_was_recorded_is_cut() {
     backfill(&db, &[])
         .success()
         .stdout(predicate::str::contains(
-            "7 not finished before the oldest native run, which has no CI run id",
+            "9 not finished before the oldest native run, which has no CI run id",
         ))
         .stdout(predicate::str::contains("recorded 1 run "));
     assert_eq!(backfilled(&db), [RUN_101]);

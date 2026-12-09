@@ -1,0 +1,16 @@
+2026-10-11T09:14:05.0011201Z Current runner version: '2.329.0'
+2026-10-11T09:14:41.0083412Z 
+2026-10-11T09:14:41.0084120Z lein test widgets.gearbox-test
+2026-10-11T09:14:41.0084508Z 
+2026-10-11T09:14:41.0084771Z lein test widgets.spring-test
+2026-10-11T09:14:41.0085023Z 
+2026-10-11T09:14:41.0085350Z lein test :only widgets.spring-test/winds-twice
+2026-10-11T09:14:41.0085712Z 
+2026-10-11T09:14:41.0086104Z FAIL in (winds-twice) (spring_test.clj:14)
+2026-10-11T09:14:41.0086440Z expected: (= 2 (turns spring))
+2026-10-11T09:14:41.0086801Z   actual: (not (= 2 1))
+2026-10-11T09:14:41.0087203Z 
+2026-10-11T09:14:41.0087611Z Ran 5 tests containing 11 assertions.
+2026-10-11T09:14:41.0087930Z 1 failures, 0 errors.
+2026-10-11T09:14:41.1101203Z Tests failed.
+2026-10-11T09:14:41.2101203Z ##[error]Process completed with exit code 1.

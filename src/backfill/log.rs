@@ -15,9 +15,11 @@
 //!
 //! A log either holds no test runner's output at all ([`Reading::NoTests`]:
 //! a lint job, say), or output a reader understood end to end
-//! ([`Reading::Read`]), or output it could not ([`Reading::Unreadable`]),
-//! such as a run cut off before its summary. An unreadable log yields no
-//! verdicts at all, so none of its tests is ever counted as passing.
+//! ([`Reading::Read`]), or output that ends before its runner's summary
+//! ([`Reading::CutOff`]: a job cancelled or crashed partway), or output it
+//! could not read otherwise ([`Reading::Unreadable`]). A cut off or
+//! unreadable log yields no verdicts at all, so none of its tests is ever
+//! counted as passing.
 
 use std::collections::BTreeMap;
 
@@ -40,6 +42,9 @@ pub enum Reading {
         /// for clojure.test, which names only the tests that fail.
         complete: bool,
     },
+    /// Test output that ends inside a runner's run, before its summary,
+    /// and why: a job cancelled partway stops so, as does one that crashed.
+    CutOff(String),
     /// Test output that could not be read, and why: raw, quoting the log
     /// as it is, for whoever shows it to escape once.
     Unreadable(String),
@@ -61,10 +66,15 @@ pub fn read(bytes: &[u8]) -> Reading {
     let mut cases = Vec::new();
     let mut complete = true;
     let mut any = false;
+    // Output one runner cut off, unless another's is unreadable.
+    let mut cut_off = None;
     for reading in readings {
         match reading {
             Reading::NoTests => {}
             Reading::Unreadable(why) => return Reading::Unreadable(why),
+            Reading::CutOff(why) => {
+                cut_off.get_or_insert(why);
+            }
             Reading::Read {
                 cases: read,
                 complete: whole,
@@ -75,7 +85,9 @@ pub fn read(bytes: &[u8]) -> Reading {
             }
         }
     }
-    if any {
+    if let Some(why) = cut_off {
+        Reading::CutOff(why)
+    } else if any {
         Reading::Read { cases, complete }
     } else {
         Reading::NoTests

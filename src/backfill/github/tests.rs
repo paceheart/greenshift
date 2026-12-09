@@ -59,7 +59,7 @@ fn repo_is_owner_slash_name() {
 #[test]
 fn runs_are_read_from_the_recording() {
     let runs = widgets().runs().unwrap();
-    assert_eq!(runs.len(), 9);
+    assert_eq!(runs.len(), 11);
     let second = runs.iter().find(|run| run.id == 102).unwrap();
     assert_eq!(second.attempt, 2);
     assert!(second.completed);
@@ -69,6 +69,11 @@ fn runs_are_read_from_the_recording() {
         Some(40)
     );
     assert!(!runs.iter().find(|run| run.id == 106).unwrap().completed);
+    // A run is cancelled by its conclusion, not by a job's: 109's second
+    // job was cancelled, the run failed.
+    let cancelled = |id| runs.iter().find(|run| run.id == id).unwrap().cancelled;
+    assert!(cancelled(110) && cancelled(111));
+    assert!(!cancelled(109) && !cancelled(106));
 }
 
 #[test]

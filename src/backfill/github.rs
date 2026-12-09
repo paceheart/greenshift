@@ -184,6 +184,7 @@ impl<T: Transport> Forge for GitHub<T> {
                     branch: text(run, "head_branch").filter(|branch| !branch.is_empty()),
                     pushed: text(run, "event").as_deref() == Some("push"),
                     completed: text(run, "status").as_deref() == Some("completed"),
+                    cancelled: text(run, "conclusion").as_deref() == Some("cancelled"),
                     created_at: text(run, "created_at").unwrap_or_default(),
                     // A re-run attempt starts after its run was created:
                     // its own start is when its tests ran.

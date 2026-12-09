@@ -1,0 +1,13 @@
+{
+  "total_count": 1,
+  "jobs": [
+    {
+      "id": 2101,
+      "run_id": 110,
+      "name": "test",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "html_url": "https://github.com/acme/widgets/actions/runs/110/job/2101"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+{
+  "total_count": 2,
+  "jobs": [
+    {
+      "id": 2111,
+      "run_id": 111,
+      "name": "test (unit)",
+      "status": "completed",
+      "conclusion": "failure",
+      "html_url": "https://github.com/acme/widgets/actions/runs/111/job/2111"
+    },
+    {
+      "id": 2112,
+      "run_id": 111,
+      "name": "test (integration)",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "html_url": "https://github.com/acme/widgets/actions/runs/111/job/2112"
+    }
+  ]
+}

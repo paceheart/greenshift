@@ -1,0 +1,15 @@
+2026-10-10T09:14:05.0011201Z Current runner version: '2.329.0'
+2026-10-10T09:14:51.3310012Z 
+2026-10-10T09:14:51.3310701Z lein test widgets.chain-test
+2026-10-10T09:14:51.4420034Z 
+2026-10-10T09:14:51.4420703Z lein test widgets.pulley-test
+2026-10-10T09:14:51.4421102Z 
+2026-10-10T09:14:51.4421503Z lein test :only widgets.pulley-test/lifts-a-load
+2026-10-10T09:14:51.4421904Z 
+2026-10-10T09:14:51.4422302Z FAIL in (lifts-a-load) (pulley_test.clj:30)
+2026-10-10T09:14:51.4422701Z expected: (= :up (direction load))
+2026-10-10T09:14:51.4423103Z   actual: (not (= :up :down))
+2026-10-10T09:14:52.0010023Z 
+2026-10-10T09:14:52.0010702Z lein test widgets.ratchet-test
+2026-10-10T09:14:58.0001001Z ##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped, or a manually started runner is canceled.
+2026-10-10T09:14:58.1101203Z ##[error]The operation was canceled.

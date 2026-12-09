@@ -941,10 +941,16 @@ the latest of its jobs', and its jobs are named by their place on its page.
 - clojure.test names only failing tests, so a run read from `lein test`
   logs holds its failures and errors, and is partial; a green one names no
   test and is skipped. nextest names every test it ran.
-- A log that cannot be read (cut off before the runner's summary, or with
-  counts that disagree with it) is named on stderr and none of its tests is
-  recorded, so none counts as passing; the run's other jobs still are, as
-  a partial run.
+- A log that cannot be read (cut off before the runner's summary in a run
+  not cancelled, or with counts that disagree with it) is named on stderr
+  and none of its tests is recorded, so none counts as passing; the run's
+  other jobs still are, as a partial run.
+- A run the forge lists as cancelled (GitHub's `conclusion`, Forgejo's
+  `status`: `cancelled`), as when a newer push supersedes it, stops its
+  logs partway: a log cut off before the runner's summary is not named on
+  stderr, and none of its tests is recorded. The run's jobs that finished
+  their tests are still recorded, as a partial run; with none, the run is
+  skipped as `cancelled before its tests finished`.
 - An artifact the forge lists as over 256 MiB is not downloaded, as archives
   are read whole into memory: it is named on stderr, with its listed size
   and the cap, and counted unreadable. It makes the run partial only when
