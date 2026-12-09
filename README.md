@@ -97,9 +97,10 @@ greenshift ingest target/nextest/default/junit.xml \
   `run nextest` records every actual execution separately, even with identical
   reports. Older history has no raw report fingerprints and stays unkeyed;
   its first new keyed import may coexist with an equivalent legacy observation.
-- Stores opened for writing and exported snapshots use schema 7 (5 added
+- Stores opened for writing and exported snapshots use schema 8 (5 added
   report memberships, 6 the Actions run attempt a run was recorded in, 7 when
-  each run started, which orders history), even
+  each run started, which orders history, 8 the runs `backfill` read and
+  skipped, which no snapshot carries), even
   for unkeyed executions. Read-only opens and snapshot export do not migrate
   their input. Upgrade every importer, runner and trusted
   publisher sharing the store or history ref together; older binaries reject
@@ -108,7 +109,7 @@ greenshift ingest target/nextest/default/junit.xml \
   A stale or rolled-back CI pin can leave the job green while printing
   ⚠ warnings containing `unsupported snapshot schema version` and
   `History was not published`: history publication stops and that run's artifact
-  is not recovered automatically. Move the pin forward to a schema-7-capable release; do not
+  is not recovered automatically. Move the pin forward to a schema-8-capable release; do not
   downgrade the database.
   Membership survives snapshot export, merge and restore. Publication keeps
   the remote destination's grouping/provenance; restore into an existing store
@@ -665,9 +666,9 @@ greenshift init nextest --release v0.2.0 \
   --sha256 36a30034902f29885c9763d868aae1ea773ca79ddc710465c025a9f4c524074b
 ```
 
-That example pins a schema-4 release. Before writing or publishing schema-7
+That example pins a schema-4 release. Before writing or publishing schema-8
 history, upgrade all its writers and trusted publishers
-to a schema-7-capable release. Regenerate installed workflows with that
+to a schema-8-capable release. Regenerate installed workflows with that
 release's independently checked checksum and `--force`. Init validates the
 tag and checksum format, not the downloaded binary's schema support. Both
 jobs use the same pin; do not substitute a publisher built by the test job

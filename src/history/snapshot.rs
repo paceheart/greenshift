@@ -1314,6 +1314,34 @@ mod import_tests {
         }
     }
 
+    /// The runs backfill skipped are the store's own bookkeeping: no
+    /// snapshot carries them, and a restore empties them.
+    #[test]
+    fn test_snapshot_and_restore_carry_no_backfill_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let whole = dir.path().join("whole");
+        let delta = dir.path().join("delta");
+        record(&db, &[A]);
+        Store::open(&db)
+            .unwrap()
+            .record_backfill_skip(&"cd".repeat(32), 1, "none-named")
+            .unwrap();
+        let id: String = Connection::open(&db)
+            .unwrap()
+            .query_row("SELECT history_id FROM runs WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        snapshot(&db, &whole).unwrap();
+        snapshot_run(&db, &id, &delta).unwrap();
+        for output in [&whole, &delta] {
+            validate(output).unwrap();
+            assert_eq!(count(output, "SELECT count(*) FROM backfill_skips"), 0);
+        }
+        restore_existing(&db, &whole, || false).unwrap();
+        assert_eq!(count(&db, "SELECT count(*) FROM runs"), 1);
+        assert_eq!(count(&db, "SELECT count(*) FROM backfill_skips"), 0);
+    }
+
     #[test]
     fn test_snapshot_run_merges_into_history_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -1582,7 +1610,7 @@ fn restore_existing_transaction(
     }
     let canonical = store::canonical_schema(SCHEMA_VERSION)?;
     let definitions = schema(&canonical)?;
-    tx.execute_batch("DROP TABLE IF EXISTS report_memberships; DROP TABLE IF EXISTS results; DROP TABLE IF EXISTS run_files; DROP TABLE IF EXISTS runs; DROP TABLE IF EXISTS tests;")?;
+    tx.execute_batch("DROP TABLE IF EXISTS backfill_skips; DROP TABLE IF EXISTS report_memberships; DROP TABLE IF EXISTS results; DROP TABLE IF EXISTS run_files; DROP TABLE IF EXISTS runs; DROP TABLE IF EXISTS tests;")?;
     for kind in ["table", "index"] {
         for (object_kind, _, _, sql) in &definitions {
             if object_kind == kind {
@@ -2071,9 +2099,11 @@ mod tests {
             .map(|object| object.1)
             .collect();
         tables.sort();
+        // `backfill_skips` is the store's own bookkeeping, never copied.
         assert_eq!(
             tables,
             vec![
+                "backfill_skips",
                 "report_memberships",
                 "results",
                 "run_files",
@@ -2107,6 +2137,7 @@ mod tests {
                 "report_memberships",
                 vec!["run_id", "namespace", "fingerprint_version", "digest"],
             ),
+            ("backfill_skips", vec!["forge_run", "reader", "reason"]),
         ] {
             let columns = conn
                 .prepare(&format!("PRAGMA table_info({table})"))

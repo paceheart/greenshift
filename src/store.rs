@@ -55,6 +55,14 @@
 //! (see [`NewRun::started_at`]). Runs written before version 7 take their
 //! `ingested_at`, the best time known for them, and a store older than
 //! version 7 opened read-only is read as if migrated so.
+//!
+//! Schema version 8 adds `backfill_skips`: one row per forge run attempt
+//! `backfill` read and skipped for good (no test output, no test named,
+//! none ran, or its logs expired), keyed by the same digest as
+//! `runs.ci_run`, with the version of backfill's readers that read it and
+//! why it was skipped, so a later backfill does not fetch it again. It is
+//! this store's own bookkeeping, not history: a snapshot carries none of
+//! it, and a restore empties it, so at worst those runs are read again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -156,6 +164,15 @@ const MIGRATIONS: &[&str] = &[
     r#"
     ALTER TABLE runs ADD COLUMN started_at TEXT;
     UPDATE runs SET started_at = ingested_at;
+    "#,
+    // 8: the forge runs backfill read and skipped, so it does not read them again.
+    r#"
+    CREATE TABLE backfill_skips (
+        forge_run TEXT PRIMARY KEY CHECK (length(forge_run) = 64 AND
+            forge_run NOT GLOB '*[^0-9a-f]*'),
+        reader INTEGER NOT NULL CHECK (reader >= 1),
+        reason TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;
     "#,
 ];
 
@@ -737,6 +754,47 @@ impl Store {
                 [ci_run],
                 |row| row.get(0),
             )
+            .map_err(sqlite_err(&self.path))
+    }
+
+    /// Why backfill, with readers at version `reader`, skipped the forge
+    /// run attempt whose digest is `forge_run`, if it did. A skip noted by
+    /// readers at another version is none. A store read at a schema older
+    /// than version 8 holds none.
+    pub fn backfill_skip(
+        &self,
+        forge_run: &str,
+        reader: i64,
+    ) -> Result<Option<String>, StoreError> {
+        if self.version < 8 {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT reason FROM backfill_skips WHERE forge_run = ?1 AND reader = ?2",
+                params![forge_run, reader],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err(&self.path))
+    }
+
+    /// Note that backfill, with readers at version `reader`, skipped the
+    /// forge run attempt whose digest is `forge_run`, for `reason`,
+    /// replacing what an earlier backfill noted for it.
+    pub fn record_backfill_skip(
+        &mut self,
+        forge_run: &str,
+        reader: i64,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO backfill_skips (forge_run, reader, reason)
+                 VALUES (?1, ?2, ?3)",
+                params![forge_run, reader, reason],
+            )
+            .map(drop)
             .map_err(sqlite_err(&self.path))
     }
 

@@ -72,7 +72,7 @@ fn row(suite: &str, name: &str, outcome: &str, ms: Option<i64>) -> Row {
 fn fresh_store_is_at_the_current_schema_version() {
     let store = Store::open_in_memory().unwrap();
     assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 7);
+    assert_eq!(SCHEMA_VERSION, 8);
 }
 
 #[test]
@@ -84,6 +84,7 @@ fn schema_has_runs_tests_and_results() {
             "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name"
         ),
         [
+            "backfill_skips",
             "report_memberships",
             "results",
             "run_files",
@@ -1542,4 +1543,51 @@ fn a_version_6_store_is_read_and_migrated_in_the_order_its_runs_were_recorded() 
         ["2026-03-03T03:03:03.000Z", "2026-02-02T02:02:02.000Z"]
     );
     assert_eq!(history_order(&store), in_order);
+}
+
+#[test]
+fn a_backfill_skip_is_found_by_its_digest_and_reader_version() {
+    let mut store = Store::open_in_memory().unwrap();
+    assert_eq!(store.backfill_skip(CI_RUN, 1).unwrap(), None);
+    store.record_backfill_skip(CI_RUN, 1, "none-named").unwrap();
+    assert_eq!(
+        store.backfill_skip(CI_RUN, 1).unwrap().as_deref(),
+        Some("none-named")
+    );
+    // Readers at another version have not read it.
+    assert_eq!(store.backfill_skip(CI_RUN, 2).unwrap(), None);
+    assert_eq!(store.backfill_skip(&"0".repeat(64), 1).unwrap(), None);
+    // Noting it again replaces what was noted.
+    store.record_backfill_skip(CI_RUN, 2, "expired").unwrap();
+    assert_eq!(store.backfill_skip(CI_RUN, 1).unwrap(), None);
+    assert_eq!(
+        store.backfill_skip(CI_RUN, 2).unwrap().as_deref(),
+        Some("expired")
+    );
+    // A digest that is not 64 lowercase hex digits is refused.
+    assert!(store.record_backfill_skip("C1", 1, "expired").is_err());
+}
+
+#[test]
+fn a_version_7_store_read_only_holds_no_backfill_skip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    for sql in &MIGRATIONS[..7] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", 7).unwrap();
+    conn.pragma_update(None, "application_id", APPLICATION_ID)
+        .unwrap();
+    drop(conn);
+    let read_only = Store::open_read_only(&path).unwrap().unwrap();
+    assert_eq!(read_only.schema_version().unwrap(), 7);
+    assert_eq!(read_only.backfill_skip(CI_RUN, 1).unwrap(), None);
+    drop(read_only);
+    let mut store = Store::open(&path).unwrap();
+    store.record_backfill_skip(CI_RUN, 1, "none-ran").unwrap();
+    assert_eq!(
+        store.backfill_skip(CI_RUN, 1).unwrap().as_deref(),
+        Some("none-ran")
+    );
 }
