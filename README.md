@@ -939,7 +939,8 @@ branch is its `prettyref` (a pull request's `#N` is none), and it started
 at `started`, or, when that is unset, when it was created. Its attempt is
 the latest of its jobs', asked for only when the run is read, and its jobs
 are named by their place on its page. A run deleted after it was listed
-is skipped as `deleted since it was listed`.
+is skipped as `deleted since it was listed`, and one run again since it
+was listed, with a job not yet finished, as not completed.
 
 - Each run read is recorded as one run with source `backfill`, its commit
   and branch, and as files the jobs or artifact files it came from.

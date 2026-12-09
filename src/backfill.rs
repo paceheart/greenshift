@@ -41,7 +41,8 @@
 //! attempt), recorded as its one report membership, so backfilling again,
 //! or after the runs went through `history publish` and `restore`,
 //! records it once. A forge whose listing gives no attempt (Forgejo) is
-//! asked a run's attempt only when the run is read, one run at a time,
+//! asked a run's attempt only when the run is read, one run at a time
+//! (a run again since it was listed is read once that attempt finishes),
 //! and not for a run the store holds at some attempt that started when
 //! the run listed did, by the forge's own clock: a re-run starts anew. A
 //! run listed with no start of its own is not taken as started when it
@@ -241,14 +242,18 @@ pub fn backfill(
                 summary.skip(why);
                 continue;
             }
-            let Some(attempt) = forge.attempt(listed)? else {
+            let Some(latest) = forge.latest_attempt(listed)? else {
                 summary.skip(Skip::Deleted);
                 continue;
             };
-            asked = Run {
-                attempt,
-                ..listed.clone()
-            };
+            // Run again since it was listed, and not finished yet: read
+            // once it has, not now, or its unfinished results would be
+            // recorded as that attempt's for good.
+            if !latest.completed {
+                summary.skip(Skip::NotCompleted);
+                continue;
+            }
+            asked = latest;
             &asked
         };
         let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&forge.run_identity(run)));

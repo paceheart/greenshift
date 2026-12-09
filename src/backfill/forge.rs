@@ -91,17 +91,19 @@ pub enum ForgeError {
 pub trait Forge {
     /// Every run the forge still lists, in any order. A forge whose
     /// listing does not give a run's attempt ([`Forge::lists_attempts`])
-    /// lists each run at attempt 1, and [`Forge::attempt`] asks for it.
+    /// lists each run at attempt 1, and [`Forge::latest_attempt`] asks for
+    /// it.
     fn runs(&self) -> Result<Vec<Run>, ForgeError>;
     /// Whether [`Forge::runs`] gives each run's attempt.
     fn lists_attempts(&self) -> bool {
         true
     }
-    /// The run's latest attempt; `None` when the run is gone (deleted
-    /// since it was listed). A forge that lists attempts gives the one
-    /// listed.
-    fn attempt(&self, run: &Run) -> Result<Option<u64>, ForgeError> {
-        Ok(Some(run.attempt))
+    /// The run at its latest attempt as the forge has it now, `completed`
+    /// only if that attempt has finished (a re-run since the run was
+    /// listed may not have); `None` when the run is gone (deleted since it
+    /// was listed). A forge that lists attempts gives the run as listed.
+    fn latest_attempt(&self, run: &Run) -> Result<Option<Run>, ForgeError> {
+        Ok(Some(run.clone()))
     }
     /// The jobs of the run's attempt.
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError>;

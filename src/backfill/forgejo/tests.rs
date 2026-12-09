@@ -183,8 +183,14 @@ fn a_runs_attempt_is_its_latest_jobs_asked_only_when_it_is_read() {
     // Listed at attempt 1 each.
     assert!(runs.iter().all(|run| run.attempt == 1));
     // 7203's job ran again: attempt 2.
-    assert_eq!(forge.attempt(find(&runs, 7203)).unwrap(), Some(2));
-    assert_eq!(forge.attempt(find(&runs, 7202)).unwrap(), Some(1));
+    let attempt = |id| {
+        forge
+            .latest_attempt(find(&runs, id))
+            .unwrap()
+            .map(|run| run.attempt)
+    };
+    assert_eq!(attempt(7203), Some(2));
+    assert_eq!(attempt(7202), Some(1));
 }
 
 #[test]
@@ -517,7 +523,9 @@ fn one_pushed_run(jobs: Response, run: Response) -> Forgejo<Fake> {
 
 /// The attempt `forge`'s one listed run is asked at.
 fn its_attempt(forge: &Forgejo<Fake>) -> Result<Option<u64>, ForgeError> {
-    forge.attempt(&forge.runs().unwrap()[0])
+    Ok(forge
+        .latest_attempt(&forge.runs().unwrap()[0])?
+        .map(|run| run.attempt))
 }
 
 fn status(status: u16) -> Response {
@@ -758,4 +766,37 @@ fn a_run_recorded_natively_in_any_attempt_is_skipped_without_asking_its_jobs() {
         !asked.iter().any(|request| request.contains("/runs/5/")),
         "{asked:?}"
     );
+}
+
+#[test]
+fn a_run_run_again_since_it_was_listed_is_not_read_until_the_new_attempt_finishes() {
+    // Listed finished at attempt 1, but re-run while backfill went through
+    // the runs before it: by the time it is read, its jobs are at attempt
+    // 2 and still running. Recording that attempt now would keep its
+    // unfinished results as attempt 2 for good.
+    let mut forge = two_pushed_runs(ok("[]"));
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
+        ok(r#"[{"id":40,"name":"test","attempt":2,"status":"running"}]"#),
+    );
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(summary.recorded, 0, "{summary:?}");
+    assert_eq!(
+        summary.skipped.get(&crate::backfill::Skip::NotCompleted),
+        Some(&1)
+    );
+    // Once the re-run has finished, it is read.
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:15:00Z","updated":"2020-01-01T00:20:00Z"}
+        ],"total_count":1}"#),
+    );
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
+        ok(r#"[{"id":40,"name":"test","attempt":2,"status":"failure"}]"#),
+    );
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(summary.recorded, 1, "{summary:?}");
 }

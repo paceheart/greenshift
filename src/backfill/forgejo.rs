@@ -27,7 +27,9 @@
 //!   the list (`/actions/runs/N/jobs/I`). The run attempt is the latest
 //!   of its jobs', so the runs are listed at attempt 1 and a run's attempt
 //!   is asked for only when backfill reads it. A run deleted after it is
-//!   listed (its jobs and the run itself not found) is gone.
+//!   listed (its jobs and the run itself not found) is gone; one with a
+//!   job whose `status` is not finished (run again since it was listed)
+//!   is not completed.
 //! - A run's artifacts are a bare list (as Forgejo v16 answers) or under
 //!   `artifacts` (as Forgejo's API documentation gives them); both are
 //!   read, page by page, as the runs are.
@@ -358,12 +360,14 @@ impl<T: Transport> Forge for Forgejo<T> {
         false
     }
 
-    /// Its jobs' latest; `None` when the run is gone (deleted since it was
-    /// listed). A jobs listing that is not found for a run the forge still
+    /// At its jobs' latest attempt, finished only while none of its jobs
+    /// has a status that is not finished (a re-run since it was listed);
+    /// `None` when the run is gone (deleted since it was listed). A jobs
+    /// listing that is not found for a run the forge still
     /// has is an error, not a run gone: a Forgejo with no such listing
     /// would otherwise read no run. When the run cannot be asked for
     /// either, that refusal is the error.
-    fn attempt(&self, run: &Run) -> Result<Option<u64>, ForgeError> {
+    fn latest_attempt(&self, run: &Run) -> Result<Option<Run>, ForgeError> {
         let request = self.jobs_request(run);
         let response = self.transport.get(&request)?;
         if matches!(response.status, 404 | 410) {
@@ -380,14 +384,20 @@ impl<T: Transport> Forge for Forgejo<T> {
                 status => Err(status_error(&run_request, status)),
             };
         }
-        Ok(Some(
-            items(&request, answer(&request, response)?, "jobs")?
+        let jobs = items(&request, answer(&request, response)?, "jobs")?;
+        Ok(Some(Run {
+            attempt: jobs
                 .iter()
                 .filter_map(|job| job.get("attempt").and_then(Value::as_u64))
                 .max()
                 .unwrap_or(1)
                 .max(1),
-        ))
+            completed: run.completed
+                && jobs
+                    .iter()
+                    .all(|job| text(job, "status").is_none_or(|status| finished(&status))),
+            ..run.clone()
+        }))
     }
 
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
