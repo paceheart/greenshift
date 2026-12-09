@@ -17,8 +17,9 @@
 //! The reading is checked against lein's own counts: a `lein test` whose
 //! `FAIL` and `ERROR` lines are not exactly its summary's failures and
 //! errors is unreadable, and one that never reaches its summary (the JVM
-//! died, the job timed out or was cancelled) is cut off. Passing tests are never named, so the reading is
-//! never [complete](super::Reading::Read).
+//! died, the job timed out or was cancelled) is cut off. Passing tests
+//! are never named, so the reading is never
+//! [complete](super::Reading::Read).
 
 use super::{Reading, Verdicts};
 use crate::junit::Outcome;

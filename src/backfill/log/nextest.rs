@@ -16,8 +16,8 @@
 //!
 //! A run whose tests named do not number its summary's `N tests run` is
 //! unreadable, and one that never reaches its summary is cut off: either
-//! way its tests are not recorded, so a test seen passing before the log was cut off is never
-//! counted as green.
+//! way its tests are not recorded, so a test seen passing before the log
+//! was cut off is never counted as green.
 
 use super::{Reading, Verdicts};
 use crate::junit::Outcome;
