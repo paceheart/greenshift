@@ -25,8 +25,13 @@
 //! - A run's jobs are a bare list, each with the `attempt` it is at, and
 //!   no link of its own: a job is seen on its run's page, at its place in
 //!   the list (`/actions/runs/N/jobs/I`). The run attempt is the latest
-//!   of its jobs'. A run deleted after it is listed (its jobs and the run
-//!   itself not found) is left out.
+//!   of its jobs', so the runs are listed at attempt 1 and a run's attempt
+//!   is asked for only when backfill reads it; a run at a later attempt
+//!   than its first is asked for again, for that attempt's start, as the
+//!   listing may give an earlier one's. A run deleted after it is
+//!   listed (its jobs and the run itself not found) is gone; one with a
+//!   job whose `status` is not finished (run again since it was listed)
+//!   is not completed.
 //! - A run's artifacts are a bare list (as Forgejo v16 answers) or under
 //!   `artifacts` (as Forgejo's API documentation gives them); both are
 //!   read, page by page, as the runs are.
@@ -120,38 +125,6 @@ impl<T: Transport> Forgejo<T> {
             }
         }
         Ok(all)
-    }
-
-    /// The run's latest attempt: its jobs' latest; `None` when the run is
-    /// gone (deleted since it was listed). A jobs listing that is not
-    /// found for a run the forge still has is an error, not a run gone:
-    /// a Forgejo with no such listing would otherwise read no run. When
-    /// the run cannot be asked for either, that refusal is the error.
-    fn attempt(&self, run: &Run) -> Result<Option<u64>, ForgeError> {
-        let request = self.jobs_request(run);
-        let response = self.transport.get(&request)?;
-        if matches!(response.status, 404 | 410) {
-            let run_request = format!("/repos/{}/actions/runs/{}", self.repo, run.id);
-            return match self.transport.get(&run_request)?.status {
-                404 | 410 => Ok(None),
-                200 => Err(ForgeError::Status {
-                    request,
-                    status: response.status,
-                    hint: " (the run is there, but this Forgejo lists no jobs for it: \
-                           backfill needs a Forgejo whose API lists a run's jobs, \
-                           Forgejo 16 or later)",
-                }),
-                status => Err(status_error(&run_request, status)),
-            };
-        }
-        Ok(Some(
-            items(&request, answer(&request, response)?, "jobs")?
-                .iter()
-                .filter_map(|job| job.get("attempt").and_then(Value::as_u64))
-                .max()
-                .unwrap_or(1)
-                .max(1),
-        ))
     }
 
     fn jobs_request(&self, run: &Run) -> String {
@@ -367,7 +340,9 @@ fn run(item: &Value, request: &str) -> Result<Run, ForgeError> {
             && text(item, "trigger_event").is_none_or(|event| event == "push"),
         completed: text(item, "status").is_some_and(|status| finished(&status)),
         cancelled: text(item, "status").as_deref() == Some("cancelled"),
-        started_at: time(item, "started").unwrap_or_else(|| created_at.clone()),
+        // Unset until a job of this attempt starts: backfill then takes it
+        // as started when it was created.
+        started_at: time(item, "started").unwrap_or_default(),
         updated_at: time(item, "updated")
             .or_else(|| time(item, "stopped"))
             .unwrap_or_default(),
@@ -379,20 +354,75 @@ fn run(item: &Value, request: &str) -> Result<Run, ForgeError> {
 impl<T: Transport> Forge for Forgejo<T> {
     fn runs(&self) -> Result<Vec<Run>, ForgeError> {
         let request = format!("/repos/{}/actions/runs", self.repo);
-        let mut runs = Vec::new();
-        for item in self.listed(&request, "workflow_runs")? {
-            let mut run = run(&item, &request)?;
-            // Only a run backfill reads needs its attempt asked for.
-            if run.completed && run.pushed {
-                match self.attempt(&run)? {
-                    Some(attempt) => run.attempt = attempt,
-                    // Deleted since it was listed: not there to read.
-                    None => continue,
-                }
-            }
-            runs.push(run);
+        self.listed(&request, "workflow_runs")?
+            .iter()
+            .map(|item| run(item, &request))
+            .collect()
+    }
+
+    fn lists_attempts(&self) -> bool {
+        false
+    }
+
+    /// At its jobs' latest attempt, finished only while none of its jobs
+    /// has a status that is not finished (a re-run since it was listed);
+    /// `None` when the run is gone (deleted since it was listed). A run at
+    /// a later attempt than its first may have been run again since it was
+    /// listed, so its listed start may be an earlier attempt's: the run is
+    /// asked for once more, for the start (and status) of the attempt read.
+    /// Asked after its jobs, the run can only be at that attempt or a later
+    /// one, never started earlier. A jobs listing that is not found for a
+    /// run the forge still has is an error, not a run gone: a Forgejo with
+    /// no such listing would otherwise read no run. When the run cannot be
+    /// asked for either, that refusal is the error.
+    fn latest_attempt(&self, listed: &Run) -> Result<Option<Run>, ForgeError> {
+        let request = self.jobs_request(listed);
+        let response = self.transport.get(&request)?;
+        let run_request = format!("/repos/{}/actions/runs/{}", self.repo, listed.id);
+        if matches!(response.status, 404 | 410) {
+            return match self.transport.get(&run_request)?.status {
+                404 | 410 => Ok(None),
+                200 => Err(ForgeError::Status {
+                    request,
+                    status: response.status,
+                    hint: " (the run is there, but this Forgejo lists no jobs for it: \
+                           backfill needs a Forgejo whose API lists a run's jobs, \
+                           Forgejo 16 or later)",
+                }),
+                status => Err(status_error(&run_request, status)),
+            };
         }
-        Ok(runs)
+        let jobs = items(&request, answer(&request, response)?, "jobs")?;
+        let attempt = jobs
+            .iter()
+            .filter_map(|job| job.get("attempt").and_then(Value::as_u64))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let completed = listed.completed
+            && jobs
+                .iter()
+                .all(|job| text(job, "status").is_none_or(|status| finished(&status)));
+        if attempt == 1 || !completed {
+            return Ok(Some(Run {
+                attempt,
+                completed,
+                ..listed.clone()
+            }));
+        }
+        let response = self.transport.get(&run_request)?;
+        if matches!(response.status, 404 | 410) {
+            return Ok(None);
+        }
+        let now = run(&answer(&run_request, response)?, &run_request)?;
+        Ok(Some(Run {
+            attempt,
+            completed: completed && now.completed,
+            cancelled: now.cancelled,
+            started_at: now.started_at,
+            updated_at: now.updated_at,
+            ..listed.clone()
+        }))
     }
 
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {

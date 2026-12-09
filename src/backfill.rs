@@ -40,7 +40,13 @@
 //! The run is keyed by the forge run's identity (on GitHub, its id and
 //! attempt), recorded as its one report membership, so backfilling again,
 //! or after the runs went through `history publish` and `restore`,
-//! records it once.
+//! records it once. A forge whose listing gives no attempt (Forgejo) is
+//! asked a run's attempt only when the run is read, one run at a time
+//! (a run again since it was listed is read once that attempt finishes),
+//! and not for a run the store holds at some attempt that started when
+//! the run listed did, by the forge's own clock: a re-run starts anew. A
+//! run listed with no start of its own is not taken as started when it
+//! was created for this: a re-run not yet started would read the same.
 //!
 //! Nor is a run recorded that greenshift already recorded natively, by
 //! `ingest` or `run` inside it:
@@ -92,6 +98,8 @@ pub enum Skip {
     /// No push started it: history takes only pushed runs, as `history
     /// publish` does.
     NotPushed,
+    /// The forge deleted it after listing it.
+    Deleted,
     /// The store already holds it.
     AlreadyRecorded,
     /// The store holds a native run recorded inside it.
@@ -120,6 +128,7 @@ impl Skip {
         match self {
             Skip::NotCompleted => "not completed",
             Skip::NotPushed => "not a push: history takes only pushed runs",
+            Skip::Deleted => "deleted since it was listed",
             Skip::AlreadyRecorded => "already recorded",
             Skip::RecordedNatively => "already recorded natively",
             Skip::NotBeforeNative => {
@@ -203,7 +212,7 @@ pub fn backfill(
     };
     let mut summary = Summary::default();
     let total = runs.len();
-    for run in &runs {
+    for listed in &runs {
         if summary.found != 0 && summary.found % PROGRESS_EVERY == 0 {
             tell(Event::Progress {
                 done: summary.found,
@@ -211,14 +220,42 @@ pub fn backfill(
             });
         }
         summary.found += 1;
-        if !run.completed {
+        if !listed.completed {
             summary.skip(Skip::NotCompleted);
             continue;
         }
-        if !run.pushed {
+        if !listed.pushed {
             summary.skip(Skip::NotPushed);
             continue;
         }
+        // A forge that lists no attempts is asked a run's only when the
+        // store cannot say it is recorded: one run asked at a time, so a
+        // refusal stops backfill with the runs before it recorded.
+        let asked;
+        let run = if forge.lists_attempts() {
+            listed
+        } else {
+            if let Some(why) = match store.as_deref() {
+                Some(store) => recorded_at_some_attempt(forge, store, listed)?,
+                None => None,
+            } {
+                summary.skip(why);
+                continue;
+            }
+            let Some(latest) = forge.latest_attempt(listed)? else {
+                summary.skip(Skip::Deleted);
+                continue;
+            };
+            // Run again since it was listed, and not finished yet: read
+            // once it has, not now, or its unfinished results would be
+            // recorded as that attempt's for good.
+            if !latest.completed {
+                summary.skip(Skip::NotCompleted);
+                continue;
+            }
+            asked = latest;
+            &asked
+        };
         let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&forge.run_identity(run)));
         if let Some(store) = store.as_deref() {
             if store.has_report(&key)? {
@@ -251,7 +288,7 @@ pub fn backfill(
         // its time, not as the newest. Only a time the forge gives in some
         // other form than UTC RFC 3339 (GitHub gives none) falls back to
         // the time it is recorded.
-        let started_at = store_time(&run.started_at).or_else(|| store_time(&run.created_at));
+        let started_at = started_at(run);
         let new_run = NewRun {
             commit: run.commit.as_ref(),
             source: SOURCE,
@@ -299,6 +336,45 @@ fn recorded_natively(forge: &dyn Forge, store: &Store, run: &Run) -> anyhow::Res
     Ok(false)
 }
 
+/// For a run listed with no attempt, why the store says it is not read,
+/// if it does. A run backfilled at some attempt is at that attempt still
+/// when it started when that attempt did, by the forge's own clock: a
+/// re-run starts anew (Forgejo sets a run's start again when a re-run's
+/// first job starts), so no clock here is compared with the forge's. A
+/// run listed with no start of its own is recorded as started when it was
+/// created, the same reading a re-run not yet started gives too (Forgejo
+/// resets only the start, not the creation time), so it is not matched by
+/// that: only a start the forge gave this attempt is. A start the forge
+/// gave in the second the run was created is one it gave.
+/// A native run recorded in any attempt at it was recorded in its attempt
+/// or an earlier one, as attempts only grow.
+fn recorded_at_some_attempt(
+    forge: &dyn Forge,
+    store: &Store,
+    run: &Run,
+) -> anyhow::Result<Option<Skip>> {
+    let identity = |attempt| {
+        forge.run_identity(&Run {
+            attempt,
+            ..run.clone()
+        })
+    };
+    if let Some(started) = store_time(&run.started_at) {
+        for attempt in 1..=MAX_ATTEMPTS {
+            let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&identity(attempt)));
+            if store.report_started_at(&key)?.as_deref() == Some(started.as_str()) {
+                return Ok(Some(Skip::AlreadyRecorded));
+            }
+        }
+    }
+    for attempt in 1..=MAX_ATTEMPTS {
+        if store.has_ci_run(&ci_run(&identity(attempt)))? {
+            return Ok(Some(Skip::RecordedNatively));
+        }
+    }
+    Ok(None)
+}
+
 /// The bytes a run attempt with forge identity `identity` is keyed by.
 fn keyed(identity: &str) -> Vec<u8> {
     let mut bytes = KEY_PREFIX.to_vec();
@@ -314,6 +390,14 @@ pub fn ci_run(identity: &str) -> String {
     ReportKey::from_bytes(None, &keyed(identity))
         .digest()
         .to_owned()
+}
+
+/// When `run`'s attempt started, as it is recorded: its start, or, when
+/// the forge gives none, when it was created; `None` when neither is a
+/// time [`store_time`] reads (the run is then recorded as started when it
+/// is recorded).
+fn started_at(run: &Run) -> Option<String> {
+    store_time(&run.started_at).or_else(|| store_time(&run.created_at))
 }
 
 /// An RFC 3339 time in UTC, as the store writes its times:
@@ -700,6 +784,50 @@ mod tests {
         let summary = backfill(&forge, Some(&mut store), false, |_| {}).unwrap();
         assert_eq!(summary.skipped.get(&Skip::RecordedNatively), Some(&1));
         assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
+    }
+
+    #[test]
+    fn test_recorded_at_some_attempt_is_not_fooled_by_a_run_that_never_started_twice() {
+        // A run cancelled before any job of it started reads as started
+        // when it was created, for want of a start of its own. A re-run of
+        // it, also cancelled before any job started, reads the same way:
+        // Forgejo resets only the start on a re-run, not the creation
+        // time, so the two are not told apart by it. The re-run must not
+        // be read as the first already recorded.
+        let forge = Listed(vec![]);
+        let never_started = Run {
+            started_at: String::new(),
+            ..run(1, 1)
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let recorded_identity = forge.run_identity(&Run {
+            attempt: 1,
+            ..never_started.clone()
+        });
+        let key = ReportKey::from_bytes(never_started.commit.as_ref(), &keyed(&recorded_identity));
+        // As backfill itself would have recorded it: `started_at`, store
+        // normalized.
+        let recorded_started_at = started_at(&never_started).unwrap();
+        store
+            .record_import(
+                &NewRun {
+                    commit: never_started.commit.as_ref(),
+                    source: SOURCE,
+                    files: &[],
+                    partial: false,
+                    branch: never_started.branch.as_deref(),
+                    tag: None,
+                    ci_run: None,
+                    started_at: Some(&recorded_started_at),
+                },
+                &ReportKeySet::new([key]).unwrap(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            recorded_at_some_attempt(&forge, &store, &never_started).unwrap(),
+            None
+        );
     }
 
     #[test]

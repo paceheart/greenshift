@@ -930,14 +930,19 @@ through its API, which `--api-url` must name (`https://HOST/api/v1`). It
 needs a Forgejo whose API lists a run's jobs
 (`GET /repos/{owner}/{repo}/actions/runs/{id}/jobs`: Forgejo 16 or
 later); with an older one, backfill stops at the first completed
-pushed run, naming the jobs listing it lacks. On
+pushed run it reads, naming the jobs listing it lacks. On
 Forgejo a run's `status` is its outcome once it has finished: a run is
 completed when it is `success`, `failure`, `cancelled` or `skipped`, and
 not while it is `waiting`, `running` or `blocked` (or any status Forgejo
 adds). It was pushed when its `event` (and `trigger_event`) is `push`. Its
 branch is its `prettyref` (a pull request's `#N` is none), and it started
 at `started`, or, when that is unset, when it was created. Its attempt is
-the latest of its jobs', and its jobs are named by their place on its page.
+the latest of its jobs', asked for only when the run is read (a run at a
+later attempt than its first is asked for again, for that attempt's
+start), and its jobs are named by their place on its page. A run deleted
+after it was listed is skipped as `deleted since it was listed`, and one
+run again since it was listed, with a job not yet finished, as not
+completed.
 
 - Each run read is recorded as one run with source `backfill`, its commit
   and branch, and as files the jobs or artifact files it came from.
@@ -970,7 +975,15 @@ the latest of its jobs', and its jobs are named by their place on its page.
   runs of its time, not as the newest.
 - Runs are keyed by their run id and attempt: backfilling again,
   even after a history publish and restore, adds only runs not yet
-  recorded.
+  recorded. On Forgejo, whose run listing gives no attempt, a run recorded
+  at some attempt is skipped without asking for its jobs when it is listed
+  as started (`started`, or, when that is unset, `created`) when that
+  attempt was recorded as started. Forgejo starts a re-run anew, so its
+  new attempt is read; both times are Forgejo's, so no other clock is
+  compared with Forgejo's. A run listed with no `started` of its own does
+  not count as listed started when it was created, since a re-run not yet
+  started would be listed the same way: it is read instead of trusted as
+  the attempt already recorded.
 - A run greenshift already recorded natively (`ingest` or `run` inside
   it) is not recorded again. A native run recorded inside Actions keeps
   its run id and attempt (see [Ingest](#ingest); Forgejo's runner sets the

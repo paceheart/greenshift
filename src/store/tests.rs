@@ -1301,6 +1301,26 @@ fn ingested(store: &Store, source: &str, at: &str) {
 }
 
 #[test]
+fn when_a_run_holding_a_report_started_is_read_as_written() {
+    let mut store = Store::open_in_memory().unwrap();
+    let key = ReportKey::from_bytes(None, b"one run attempt");
+    assert_eq!(store.report_started_at(&key).unwrap(), None);
+    let run = NewRun {
+        started_at: Some("2026-03-04T05:06:07.000Z"),
+        ..RUN
+    };
+    store
+        .record_import(&run, &ReportKeySet::new([key.clone()]).unwrap(), &[])
+        .unwrap();
+    assert_eq!(
+        store.report_started_at(&key).unwrap().as_deref(),
+        Some("2026-03-04T05:06:07.000Z")
+    );
+    let other = ReportKey::from_bytes(None, b"another run attempt");
+    assert_eq!(store.report_started_at(&other).unwrap(), None);
+}
+
+#[test]
 fn a_run_recorded_in_a_ci_run_is_found_by_its_digest() {
     let mut store = Store::open_in_memory().unwrap();
     assert!(!store.has_ci_run(CI_RUN).unwrap());
@@ -1510,6 +1530,9 @@ fn a_version_6_store_is_read_and_migrated_in_the_order_its_runs_were_recorded() 
     let read_only = Store::open_read_only(&path).unwrap().unwrap();
     assert_eq!(read_only.schema_version().unwrap(), 6);
     assert_eq!(history_order(&read_only), in_order);
+    // Version 6 has no `started_at` column at all to read.
+    let key = ReportKey::from_bytes(None, b"a run attempt");
+    assert_eq!(read_only.report_started_at(&key).unwrap(), None);
     drop(read_only);
     // Migrated, each run started, as far as is known, when it was recorded.
     let store = Store::open(&path).unwrap();

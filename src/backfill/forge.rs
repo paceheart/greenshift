@@ -32,7 +32,8 @@ pub struct Run {
     pub created_at: String,
     /// When this attempt at it started, as the forge writes it (RFC 3339):
     /// on GitHub `run_started_at`, or `created_at` when a listing gives no
-    /// start. Empty when the forge gives neither.
+    /// start; on Forgejo `started`, empty while the attempt has not started
+    /// (backfill then takes `created_at`). Empty when the forge gives none.
     pub started_at: String,
     /// When it last changed, as the forge writes it (RFC 3339): for a
     /// completed run, when it finished. Empty when the forge gives none.
@@ -89,8 +90,22 @@ pub enum ForgeError {
 
 /// A forge's CI, read only.
 pub trait Forge {
-    /// Every run the forge still lists, in any order.
+    /// Every run the forge still lists, in any order. A forge whose
+    /// listing does not give a run's attempt ([`Forge::lists_attempts`])
+    /// lists each run at attempt 1, and [`Forge::latest_attempt`] asks for
+    /// it.
     fn runs(&self) -> Result<Vec<Run>, ForgeError>;
+    /// Whether [`Forge::runs`] gives each run's attempt.
+    fn lists_attempts(&self) -> bool {
+        true
+    }
+    /// The run at its latest attempt as the forge has it now, `completed`
+    /// only if that attempt has finished (a re-run since the run was
+    /// listed may not have); `None` when the run is gone (deleted since it
+    /// was listed). A forge that lists attempts gives the run as listed.
+    fn latest_attempt(&self, run: &Run) -> Result<Option<Run>, ForgeError> {
+        Ok(Some(run.clone()))
+    }
     /// The jobs of the run's attempt.
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError>;
     /// The artifacts the run uploaded.
