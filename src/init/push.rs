@@ -158,6 +158,18 @@ impl Push {
             [init @ .., last] => format!("{} and {last}", init.join(", ")),
         }
     }
+
+    /// What pushes run on, as a sentence says it after `pushes to`: the
+    /// branches ([`Push::listed`]), or, when any is a pattern
+    /// ([`filter_syntax`]), as a copied filter's may be, `branches
+    /// matching the filter` and the entries.
+    pub fn pushed_to(&self) -> String {
+        if self.branches.iter().any(|branch| filter_syntax(branch)) {
+            format!("branches matching the filter {}", self.listed())
+        } else {
+            self.listed()
+        }
+    }
 }
 
 /// The directories of workflows read for `forge`: for GitHub,
@@ -979,6 +991,15 @@ mod tests {
         };
         assert_eq!(push.yaml(), "['main', 'it''s', 'v*']");
         assert_eq!(push.listed(), "main, it's and v*");
+        assert_eq!(
+            push.pushed_to(),
+            "branches matching the filter main, it's and v*"
+        );
+        let plain = Push {
+            branches: vec!["main".into(), "it's".into()],
+            ..push.clone()
+        };
+        assert_eq!(plain.pushed_to(), "main and it's");
         for bad in [
             "",
             "a b",

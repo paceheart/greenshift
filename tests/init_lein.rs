@@ -2166,6 +2166,47 @@ fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
     }
 }
 
+/// #107: a copied filter holding a pattern is not called a list of
+/// branches: the header and the guessed default branch's line say the
+/// pushes run on the branches matching the filter.
+#[test]
+fn a_copied_filter_with_patterns_is_called_a_filter_not_branches() {
+    let filter = "main, release/** and !release/old";
+    for (forge, dir_name) in [("github", ".github"), ("forgejo", ".forgejo")] {
+        let dir = project(VAELII);
+        let workflows = dir.path().join(dir_name).join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("test.yml"),
+            "on:\n  push:\n    branches: [main, 'release/**', '!release/old']\njobs: {}\n",
+        )
+        .unwrap();
+        let stdout = init_stdout(
+            dir.path(),
+            &["--ci", forge, "--release", RELEASE, "--sha256", SHA256],
+        );
+        let path = if forge == "forgejo" {
+            FORGEJO_WORKFLOW
+        } else {
+            WORKFLOW
+        };
+        let text = words(&read(dir.path(), path));
+        assert!(
+            text.contains(&format!(
+                "It runs on pushes to branches matching the filter {filter} (as \
+                 {dir_name}/workflows/test.yml does: init copied its push branch filter)"
+            )),
+            "{forge}: {text}"
+        );
+        assert!(
+            default_branch_line(&stdout).contains(&format!(
+                "runs on pushes to branches matching the filter {filter};"
+            )),
+            "{forge}: {stdout}"
+        );
+    }
+}
+
 /// #97: `--branches` sets the branches pushes run on, over a copied
 /// filter, and the header asks for it again, so that init run again with
 /// the same flags writes the same workflow.
@@ -2650,7 +2691,8 @@ fn a_copied_filter_without_the_default_branch_gets_it_added_so_the_publisher_run
             );
             assert!(
                 text.contains(&format!(
-                    "It runs on pushes to develop, release/** and {default} (as \
+                    "It runs on pushes to branches matching the filter develop, release/** and \
+                     {default} (as \
                      {dir_name}/workflows/test.yml does: init copied its push branch filter, \
                      and added {default}, the default branch"
                 )),
