@@ -930,14 +930,16 @@ through its API, which `--api-url` must name (`https://HOST/api/v1`). It
 needs a Forgejo whose API lists a run's jobs
 (`GET /repos/{owner}/{repo}/actions/runs/{id}/jobs`: Forgejo 16 or
 later); with an older one, backfill stops at the first completed
-pushed run, naming the jobs listing it lacks. On
+pushed run it reads, naming the jobs listing it lacks. On
 Forgejo a run's `status` is its outcome once it has finished: a run is
 completed when it is `success`, `failure`, `cancelled` or `skipped`, and
 not while it is `waiting`, `running` or `blocked` (or any status Forgejo
 adds). It was pushed when its `event` (and `trigger_event`) is `push`. Its
 branch is its `prettyref` (a pull request's `#N` is none), and it started
 at `started`, or, when that is unset, when it was created. Its attempt is
-the latest of its jobs', and its jobs are named by their place on its page.
+the latest of its jobs', asked for only when the run is read, and its jobs
+are named by their place on its page. A run deleted after it was listed
+is skipped as `deleted since it was listed`.
 
 - Each run read is recorded as one run with source `backfill`, its commit
   and branch, and as files the jobs or artifact files it came from.
@@ -970,7 +972,10 @@ the latest of its jobs', and its jobs are named by their place on its page.
   runs of its time, not as the newest.
 - Runs are keyed by their run id and attempt: backfilling again,
   even after a history publish and restore, adds only runs not yet
-  recorded.
+  recorded. On Forgejo, whose run listing gives no attempt, a run recorded
+  at some attempt is skipped without asking for its jobs when it finished
+  (`updated`) before that attempt was recorded, to the second, UTC; a
+  re-run finishes later, so its new attempt is read.
 - A run greenshift already recorded natively (`ingest` or `run` inside
   it) is not recorded again. A native run recorded inside Actions keeps
   its run id and attempt (see [Ingest](#ingest); Forgejo's runner sets the
