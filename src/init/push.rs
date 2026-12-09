@@ -485,8 +485,13 @@ fn push_remote(git: &Git) -> Option<String> {
 }
 
 /// Hosts of forges that are not Forgejo, whose remotes, mirrors say, are
-/// never on a Forgejo forge.
-const NOT_FORGEJO: [&str; 2] = ["gitlab.com", "bitbucket.org"];
+/// never on a Forgejo forge: each with its SSH host on port 443.
+const NOT_FORGEJO: [&str; 4] = [
+    "gitlab.com",
+    "altssh.gitlab.com",
+    "bitbucket.org",
+    "altssh.bitbucket.org",
+];
 
 /// Whether the remote at `url` is on `forge`: for GitHub, a URL whose
 /// host is `github.com` or `ssh.github.com`; for Forgejo, one with any
@@ -985,6 +990,8 @@ mod tests {
             "git@GitLab.com:o/p.git",
             "https://bitbucket.org/o/p.git",
             "ssh://git@bitbucket.org/o/p.git",
+            "ssh://git@altssh.gitlab.com:443/o/p.git",
+            "ssh://git@altssh.bitbucket.org:443/o/p.git",
         ] {
             assert!(!on_forge(mirror, Forge::Forgejo), "{mirror}");
             assert!(!on_forge(mirror, Forge::Github), "{mirror}");
