@@ -16,8 +16,8 @@
 //!
 //! The reading is checked against lein's own counts: a `lein test` whose
 //! `FAIL` and `ERROR` lines are not exactly its summary's failures and
-//! errors, or that never reaches its summary (the JVM died, the job timed
-//! out), is unreadable. Passing tests are never named, so the reading is
+//! errors is unreadable, and one that never reaches its summary (the JVM
+//! died, the job timed out or was cancelled) is cut off. Passing tests are never named, so the reading is
 //! never [complete](super::Reading::Read).
 
 use super::{Reading, Verdicts};
@@ -97,7 +97,7 @@ pub fn read(lines: &[String]) -> Reading {
         }
     }
     if open {
-        return Reading::Unreadable(
+        return Reading::CutOff(
             "the log ends inside a `lein test` run, before its summary".to_owned(),
         );
     }
@@ -217,11 +217,11 @@ mod tests {
     }
 
     #[test]
-    fn a_run_cut_off_before_its_summary_is_unreadable() {
+    fn a_run_cut_off_before_its_summary_is_cut_off() {
         let log =
             "lein test a.b-test\nlein test :only a.b-test/adds\nFAIL in (adds) (b_test.clj:3)\n\
                    # A fatal error has been detected by the Java Runtime Environment:\n";
-        assert!(matches!(read(&lines(log)), Reading::Unreadable(_)));
+        assert!(matches!(read(&lines(log)), Reading::CutOff(_)));
     }
 
     #[test]

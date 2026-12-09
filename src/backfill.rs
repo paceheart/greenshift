@@ -23,6 +23,11 @@
 //! whole suite: a clojure.test log names only failing tests, and an
 //! unreadable log or artifact file leaves its tests out. An unreadable log
 //! is named, and never counted as green: none of its tests is recorded.
+//! A log that stops before its runner's summary in a run the forge lists
+//! as cancelled (a newer push superseded it, say) is not named: the run
+//! stopped it, and none of its tests is recorded either. A cancelled run
+//! with no verdicts from its other logs or artifacts is skipped as
+//! cancelled.
 //! An artifact over the cap makes a run partial only when nothing else in
 //! it gives verdicts, and then the run is not recorded at all; with
 //! verdicts from its other artifacts or logs, which say what ran, the run
@@ -96,6 +101,9 @@ pub enum Skip {
     NotBeforeNative,
     /// Its every log or artifact file with test output was unreadable.
     Unreadable,
+    /// It was cancelled before its tests finished: its logs with test
+    /// output stop before their runner's summary.
+    Cancelled,
     /// Its test output named no test: a green clojure.test run.
     NoneNamed,
     /// Its test output, naming every test that ran, shows none ran.
@@ -118,6 +126,7 @@ impl Skip {
                 "not finished before the oldest native run, which has no CI run id"
             }
             Skip::Unreadable => "every log or artifact file with test output was unreadable",
+            Skip::Cancelled => "cancelled before its tests finished",
             Skip::NoneNamed => {
                 "no test named: clojure.test names only failing tests, and none failed"
             }
@@ -367,6 +376,8 @@ fn read_run(
 ) -> anyhow::Result<Result<Verdicts, Skip>> {
     let name = format!("run {} attempt {}", run.id, run.attempt);
     let mut any_unreadable = false;
+    // A log the run's cancelling cut off, not named unreadable.
+    let mut any_cancelled = false;
     let mut any_output = false;
     // Output that names only failing tests (clojure.test's) named none.
     let mut none_named = false;
@@ -479,7 +490,11 @@ fn read_run(
                 logs.cases.extend(cases);
                 logs.files.push(PathBuf::from(&job.url));
             }
-            log::Reading::Unreadable(why) => {
+            log::Reading::CutOff(_) if run.cancelled => {
+                any_cancelled = true;
+                logs.partial = true;
+            }
+            log::Reading::CutOff(why) | log::Reading::Unreadable(why) => {
                 any_unreadable = true;
                 logs.partial = true;
                 tell(Event::Unreadable(&format!(
@@ -494,6 +509,8 @@ fn read_run(
         Ok(logs)
     } else if any_unreadable {
         Err(Skip::Unreadable)
+    } else if any_cancelled {
+        Err(Skip::Cancelled)
     } else if none_named {
         Err(Skip::NoneNamed)
     } else if any_output {
@@ -545,6 +562,7 @@ mod tests {
             branch: None,
             pushed: true,
             completed: true,
+            cancelled: false,
             created_at: format!("2026-10-0{id}T00:00:00Z"),
             started_at: format!("2026-10-0{id}T00:01:00Z"),
             updated_at: format!("2026-10-0{id}T00:10:00Z"),
@@ -825,6 +843,66 @@ mod tests {
             panic!("one unreadable log: {told:?}");
         };
         assert!(told.contains(r"across 1 binary in C:\\w\u{7}`"), "{told}");
+    }
+
+    /// A forge listing one cancelled run with one job, whose log is `log`.
+    struct CancelledLog(&'static str);
+
+    impl Forge for CancelledLog {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![Run {
+                cancelled: true,
+                ..run(1, 1)
+            }])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            OneLog(self.0).jobs(run)
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(Vec::new())
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            OneLog(self.0).job_log(job)
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "cancelled log".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_cancelled_run_names_only_a_log_unreadable_for_another_reason() {
+        let backfilled = |log| {
+            let mut told = Vec::new();
+            let summary = backfill(&CancelledLog(log), None, false, |event| {
+                if let Event::Unreadable(what) = event {
+                    told.push(what.to_owned());
+                }
+            })
+            .unwrap();
+            (summary.skipped.into_keys().collect::<Vec<_>>(), told.len())
+        };
+        // Cut off by the cancelling: skipped as cancelled, not named.
+        assert_eq!(
+            backfilled(
+                "    Starting 3 tests across 1 binary\n\
+                 \x20       PASS [   0.003s] crate-a passes\n"
+            ),
+            (vec![Skip::Cancelled], 0)
+        );
+        // Counts that disagree with the summary are no cancelling's doing.
+        assert_eq!(
+            backfilled(
+                "lein test a.b-test\nFAIL in (adds) (b_test.clj:3)\n\
+                 Ran 2 tests containing 2 assertions.\n2 failures, 0 errors.\n"
+            ),
+            (vec![Skip::Unreadable], 1)
+        );
     }
 
     /// A forge listing runs 1 and 2, each with one job whose log is a

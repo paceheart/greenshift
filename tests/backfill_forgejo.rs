@@ -13,6 +13,8 @@
 //!   as a bare list.
 //! - 7203: a push to main, success, its job run again (attempt 2): a green
 //!   lein log, which names no test.
+//! - 7204: a push to main, cancelled by a newer push: its lein log stops
+//!   inside a `lein test` run.
 //! - 7205: a pull request's run (`#12`).
 //! - 7206: a push still running.
 
@@ -24,6 +26,7 @@ use rusqlite::Connection;
 
 const RUN_7201: &str = "1c2b3a49581c2b3a49581c2b3a49581c2b3a4958";
 const RUN_7202: &str = "2d3c4b5a692d3c4b5a692d3c4b5a692d3c4b5a69";
+const RUN_7204: &str = "3f4e5d6c7b3f4e5d6c7b3f4e5d6c7b3f4e5d6c7b";
 
 const API: &str = "https://forgejo.example.org/api/v1";
 
@@ -94,7 +97,7 @@ fn backfill_reads_forgejos_runs() {
         .stdout(predicate::str::contains(
             "backfill from acme/widgets on forgejo.example.org (Forgejo)",
         ))
-        .stdout(predicate::str::contains("found 5 runs; read 2; skipped 3:"))
+        .stdout(predicate::str::contains("found 6 runs; read 2; skipped 4:"))
         .stdout(predicate::str::contains("1 not completed"))
         .stdout(predicate::str::contains("1 not a push"))
         .stdout(predicate::str::contains("1 no test named"))
@@ -135,6 +138,22 @@ fn backfill_reads_forgejos_runs() {
         .success()
         .stdout(predicate::str::contains("2 already recorded"))
         .stdout(predicate::str::contains("recorded 0 runs"));
+}
+
+#[test]
+fn a_cancelled_run_is_skipped_as_cancelled_not_warned_as_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    backfill(&db, &[])
+        .success()
+        .stdout(predicate::str::contains(
+            "1 cancelled before its tests finished",
+        ))
+        .stdout(predicate::str::contains("unreadable").not())
+        .stderr(predicate::str::contains("unreadable").not())
+        .stderr(predicate::str::contains("run 7204").not());
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(run(&conn, RUN_7204), None);
 }
 
 #[test]

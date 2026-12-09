@@ -366,6 +366,7 @@ fn run(item: &Value, request: &str) -> Result<Run, ForgeError> {
         pushed: text(item, "event").as_deref() == Some("push")
             && text(item, "trigger_event").is_none_or(|event| event == "push"),
         completed: text(item, "status").is_some_and(|status| finished(&status)),
+        cancelled: text(item, "status").as_deref() == Some("cancelled"),
         started_at: time(item, "started").unwrap_or_else(|| created_at.clone()),
         updated_at: time(item, "updated")
             .or_else(|| time(item, "stopped"))

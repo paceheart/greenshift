@@ -14,9 +14,9 @@
 //! (`FAIL`, `TIMEOUT`, `LEAK-FAIL`, `SIGSEGV`, `ABORT`, ...) failed.
 //! Skipped tests are only counted, never named, so they are left out.
 //!
-//! A run whose tests named do not number its summary's `N tests run`, or
-//! that never reaches its summary, is unreadable: its tests are not
-//! recorded, so a test seen passing before the log was cut off is never
+//! A run whose tests named do not number its summary's `N tests run` is
+//! unreadable, and one that never reaches its summary is cut off: either
+//! way its tests are not recorded, so a test seen passing before the log was cut off is never
 //! counted as green.
 
 use super::{Reading, Verdicts};
@@ -61,9 +61,7 @@ pub fn read(lines: &[String]) -> Reading {
         }
     }
     if run.is_some() {
-        return Reading::Unreadable(
-            "the log ends inside a nextest run, before its summary".to_owned(),
-        );
+        return Reading::CutOff("the log ends inside a nextest run, before its summary".to_owned());
     }
     if !seen {
         return Reading::NoTests;
@@ -160,9 +158,9 @@ mod tests {
     }
 
     #[test]
-    fn a_run_cut_off_before_its_summary_is_unreadable() {
+    fn a_run_cut_off_before_its_summary_is_cut_off() {
         let log = "    Starting 3 tests across 1 binary\n        PASS [   0.003s] crate-a passes\n";
-        assert!(matches!(read(&clean(log)), Reading::Unreadable(_)));
+        assert!(matches!(read(&clean(log)), Reading::CutOff(_)));
     }
 
     #[test]

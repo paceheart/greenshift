@@ -1,0 +1,15 @@
+2026-12-04T10:00:04.0000000Z Runner 00000000-0000-4000-8000-000000000001 (version:v13.0.0) received task 9341 of job test, triggered by event: push
+2026-12-04T10:00:04.0000001Z workflow prepared
+2026-12-04T10:00:04.0000002Z 🚀  Start image=node:20-bookworm
+2026-12-04T10:00:04.0000003Z ⭐ Run Main https://forgejo.example.org/actions/checkout@v4
+2026-12-04T10:00:04.0000004Z ##[group]Getting Git version info
+2026-12-04T10:00:04.0000005Z git version 2.39.5
+2026-12-04T10:00:04.0000006Z ##[endgroup]
+2026-12-04T10:00:04.0000007Z   ✅  Success - Main https://forgejo.example.org/actions/checkout@v4
+2026-12-04T10:00:04.0000008Z ⭐ Run Main Run the tests
+2026-12-04T10:00:31.0000009Z 
+2026-12-04T10:00:31.0000010Z lein test widgets.gearbox-test
+2026-12-04T10:00:31.0000011Z 
+2026-12-04T10:00:31.0000012Z lein test widgets.pulley-test
+2026-12-04T10:03:10.0000013Z ⚙️ [runner]: context canceled
+2026-12-04T10:03:10.0000014Z 🏁  Job cancelled

@@ -56,7 +56,7 @@ fn runs_are_read_from_the_recording() {
     let runs = widgets().runs().unwrap();
     assert_eq!(
         runs.iter().map(|run| run.id).collect::<Vec<_>>(),
-        [7206, 7205, 7203, 7202, 7201]
+        [7206, 7205, 7204, 7203, 7202, 7201]
     );
     let red = find(&runs, 7202);
     assert_eq!(
@@ -64,7 +64,9 @@ fn runs_are_read_from_the_recording() {
         Some("2d3c4b5a692d3c4b5a692d3c4b5a692d3c4b5a69")
     );
     assert_eq!(red.branch.as_deref(), Some("main"));
-    assert!(red.pushed && red.completed);
+    assert!(red.pushed && red.completed && !red.cancelled);
+    let superseded = find(&runs, 7204);
+    assert!(superseded.pushed && superseded.completed && superseded.cancelled);
     assert_eq!(red.created_at, "2026-12-02T10:00:15Z");
     assert_eq!(red.started_at, "2026-12-02T10:12:28Z");
     assert_eq!(red.updated_at, "2026-12-02T10:34:08Z");
@@ -101,14 +103,20 @@ fn a_finished_runs_status_is_its_outcome_and_any_other_is_not_completed() {
             statuses.len()
         )),
     );
-    let completed: Vec<u64> = fake_widgets(fake)
-        .runs()
-        .unwrap()
+    let runs = fake_widgets(fake).runs().unwrap();
+    let completed: Vec<u64> = runs
         .iter()
         .filter(|run| run.completed)
         .map(|run| run.id)
         .collect();
     assert_eq!(completed, [1, 2, 3, 4]);
+    // Only `cancelled` is a cancelled run.
+    let cancelled: Vec<u64> = runs
+        .iter()
+        .filter(|run| run.cancelled)
+        .map(|run| run.id)
+        .collect();
+    assert_eq!(cancelled, [3]);
 }
 
 #[test]
@@ -338,6 +346,7 @@ fn artifacts_are_read_page_by_page_until_a_page_is_empty() {
         branch: None,
         pushed: true,
         completed: true,
+        cancelled: false,
         created_at: String::new(),
         started_at: String::new(),
         updated_at: String::new(),
@@ -557,6 +566,7 @@ fn a_job_of_a_run_with_no_page_is_named_not_given_a_guessed_address() {
         branch: None,
         pushed: true,
         completed: true,
+        cancelled: false,
         created_at: String::new(),
         started_at: String::new(),
         updated_at: String::new(),
