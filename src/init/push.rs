@@ -484,7 +484,7 @@ fn push_remote(git: &Git) -> Option<String> {
         .or_else(|| branch.and_then(|b| config(&format!("branch.{b}.remote"))))
 }
 
-/// Hosts of forges that are not Forgejo, whose remotes, mirrors say, are
+/// Hosts of forges that are not Forgejo, whose remotes (mirrors, say) are
 /// never on a Forgejo forge: each with its SSH host on port 443.
 const NOT_FORGEJO: [&str; 4] = [
     "gitlab.com",
