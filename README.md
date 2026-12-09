@@ -787,12 +787,15 @@ and commit what it changes:
   `paths-ignore` filter beside it: every push to those branches runs it,
   whatever the push changes. A test workflow is one in the forge's
   workflow directory (on Forgejo, any of `.forgejo/workflows`,
-  `.gitea/workflows` and `.github/workflows`) whose name has `test` in
-  it (not counting `latest`, `attest`, `contest`, `protest` or `detest`)
-  or is `ci`; `init` copies its `on.push.branches` list when every
-  such workflow that has one has the same, adding the default branch
-  when the list lacks it, as only the publisher's runs there publish
-  canonical history. The default branch is the one `--default-branch`
+  `.gitea/workflows` and `.github/workflows`) whose file name, less
+  `.yml` or `.yaml`, has `test` in it (not counting `latest`, `attest`,
+  `contest`, `protest` or `detest`) or is `ci`, whatever its `name:`;
+  `init` copies their `on.push.branches` list when every such workflow
+  has one and all have the same. A test workflow with no such list
+  (`on: [push, pull_request]`, say) may run on pushes to every branch,
+  and then `init` copies none and takes the default branch alone. A
+  copied list gets the default branch added when it lacks it, as only
+  the publisher's runs there publish canonical history. The default branch is the one `--default-branch`
   names, else the one a remote's `HEAD` names (`origin/HEAD`, say), else
   the one of the remote's `main` and `master` the clone has, if it has
   just one, or else `main`. The remotes are tried in turn: the one on the

@@ -1,6 +1,6 @@
 //! The branches a workflow `init lein --ci` writes runs on for pushes: the
-//! `push` branch filter of the repository's own test workflow, when it has
-//! one, and otherwise the default branch alone, so that the whole-suite
+//! `push` branch filter of the repository's own test workflows, when each
+//! has the same one, and otherwise the default branch alone, so that the whole-suite
 //! run goes to no more branches than the project's own CI. A copied
 //! filter gets the default branch added when it lacks it, as only the
 //! publisher's runs there publish canonical history. Only the branches
@@ -197,9 +197,11 @@ fn is_test_workflow(name: &str) -> bool {
 
 /// The branches the workflow `init` writes for `forge` under `root` runs
 /// on for pushes: the filter of the repository's test workflows
-/// ([`is_test_workflow`], in [`workflows_dirs`]) when every one with a
-/// filter has the same, read through no symlink, with the default branch
-/// added when it is not in it; otherwise the default branch alone. The
+/// ([`is_test_workflow`], in [`workflows_dirs`]) when every one has a
+/// filter, read through no symlink, and all have the same, with the
+/// default branch added when it is not in it; otherwise, and so when a
+/// test workflow has no filter and may run on every branch, the default
+/// branch alone. The
 /// default branch is `given` (`--default-branch`), when it is, and
 /// otherwise as git names it ([`default_branch`]).
 pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
@@ -216,13 +218,17 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
         names.sort();
         paths.extend(names.into_iter().map(|name| Path::new(dir).join(name)));
     }
-    let filters: Vec<(PathBuf, Vec<String>)> = paths
+    // A test workflow with no filter this reader follows may run on
+    // pushes to every branch: then no filter is the project's CI's.
+    let filters: Vec<(PathBuf, Option<Vec<String>>)> = paths
         .into_iter()
-        .filter_map(|path| {
-            let bytes = super::read_existing(root, &path).ok()??;
-            let text = String::from_utf8(bytes).ok()?;
-            let branches = push_branches(&text)?;
-            Some((path, branches))
+        .map(|path| {
+            let branches = super::read_existing(root, &path)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| push_branches(&text));
+            (path, branches)
         })
         .collect();
     let default = match given {
@@ -232,8 +238,11 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
         },
         None => default_branch(root, forge),
     };
-    if let Some((first, branches)) = filters.first() {
-        if filters.iter().all(|(_, other)| other == branches) {
+    if let Some((first, Some(branches))) = filters.first() {
+        if filters
+            .iter()
+            .all(|(_, other)| other.as_ref() == Some(branches))
+        {
             let mut branches = branches.clone();
             let added = !branches.contains(&default.branch);
             if added {

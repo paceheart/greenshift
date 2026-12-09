@@ -2166,6 +2166,40 @@ fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
     }
 }
 
+/// #96: a test workflow with no push branch filter runs on every branch,
+/// so another one's filter is not the project's CI's and is not copied.
+#[test]
+fn a_test_workflow_with_no_branch_filter_keeps_another_ones_from_being_copied() {
+    for unfiltered in [
+        "name: tests\non: [push, pull_request, workflow_dispatch]\njobs: {}\n",
+        "on:\n  push:\n  pull_request:\njobs: {}\n",
+        "on: push\njobs: {}\n",
+    ] {
+        let dir = project(VAELII);
+        let workflows = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("test.yml"), unfiltered).unwrap();
+        // Its `name:` has no `test` in it: the file name is what counts.
+        std::fs::write(
+            workflows.join("ci.yml"),
+            "name: Report probe\non:\n  push:\n    branches: [main, stale-pin]\njobs: {}\n",
+        )
+        .unwrap();
+        let (workflow, text) = written(dir.path(), "github");
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main"]),
+            "{unfiltered}"
+        );
+        assert!(
+            text.contains(
+                "as the repository's test workflows have no one push branch filter for init to copy"
+            ),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn test_workflows_whose_filters_differ_run_on_the_default_branch_and_say_why() {
     let dir = project(VAELII);
