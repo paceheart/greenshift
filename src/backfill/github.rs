@@ -192,6 +192,7 @@ impl<T: Transport> Forge for GitHub<T> {
                         .or_else(|| text(run, "created_at"))
                         .unwrap_or_default(),
                     updated_at: text(run, "updated_at").unwrap_or_default(),
+                    url: text(run, "html_url"),
                 })
             })
             .collect()
@@ -301,10 +302,13 @@ pub fn host_of(api: &str) -> String {
 
 /// The API, asked with `curl`. A token goes to curl on its standard input,
 /// never on its command line, and curl sends it to the API's host only, not
-/// to the storage a log or archive download is redirected to.
+/// to the storage a log or archive download is redirected to. GitHub's API
+/// by default; Forgejo's, which takes the same requests but its own
+/// headers, with [`Curl::forgejo`].
 pub struct Curl {
     api: String,
     token: Option<SecretString>,
+    forgejo: bool,
 }
 
 /// Why an API URL or token cannot be used.
@@ -341,6 +345,16 @@ impl Curl {
         Ok(Curl {
             api: api.trim_end_matches('/').to_owned(),
             token,
+            forgejo: false,
+        })
+    }
+
+    /// Ask Forgejo's API at `api` (`https://HOST/api/v1`), with `token` if
+    /// given, sent as Forgejo takes it: `Authorization: token TOKEN`.
+    pub fn forgejo(api: &str, token: Option<SecretString>) -> Result<Curl, CurlError> {
+        Ok(Curl {
+            forgejo: true,
+            ..Curl::new(api, token)?
         })
     }
 
@@ -348,7 +362,7 @@ impl Curl {
     /// `--disable` comes first, so curl reads no `.curlrc`: one there could
     /// turn a 404 into a failure (`fail`) or print the token's header
     /// (`verbose`) into an error message.
-    fn args(&self, request: &str, out: &Path) -> Vec<std::ffi::OsString> {
+    pub(crate) fn args(&self, request: &str, out: &Path) -> Vec<std::ffi::OsString> {
         let mut args: Vec<std::ffi::OsString> = [
             "--disable",
             "--silent",
@@ -377,16 +391,22 @@ impl Curl {
     }
 
     /// The headers curl reads from its standard input, the token's among them.
-    fn config(&self) -> String {
-        let mut config = format!(
+    pub(crate) fn config(&self) -> String {
+        let mut config = if self.forgejo {
+            "header = \"Accept: application/json\"\n".to_owned()
+        } else {
             "header = \"Accept: application/vnd.github+json\"\n\
-             header = \"X-GitHub-Api-Version: 2022-11-28\"\n\
-             user-agent = \"greenshift/{}\"\n",
+             header = \"X-GitHub-Api-Version: 2022-11-28\"\n"
+                .to_owned()
+        };
+        config.push_str(&format!(
+            "user-agent = \"greenshift/{}\"\n",
             env!("CARGO_PKG_VERSION")
-        );
+        ));
         if let Some(token) = &self.token {
+            let scheme = if self.forgejo { "token" } else { "Bearer" };
             config.push_str(&format!(
-                "header = \"Authorization: Bearer {}\"\n",
+                "header = \"Authorization: {scheme} {}\"\n",
                 token.expose_secret()
             ));
         }

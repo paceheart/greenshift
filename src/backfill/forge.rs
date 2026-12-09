@@ -1,6 +1,7 @@
 //! What backfill needs from a forge's CI: its runs, each run's jobs and
 //! artifacts, and a job's log or an artifact's archive. GitHub Actions is
-//! [`super::github`]; another forge's Actions implements [`Forge`] too.
+//! [`super::github`] and Forgejo Actions [`super::forgejo`]; another
+//! forge's Actions implements [`Forge`] too.
 
 use crate::store::CommitId;
 use crate::tainted::Tainted;
@@ -33,6 +34,8 @@ pub struct Run {
     /// When it last changed, as the forge writes it (RFC 3339): for a
     /// completed run, when it finished. Empty when the forge gives none.
     pub updated_at: String,
+    /// Where the run can be seen, if the listing says.
+    pub url: Option<String>,
 }
 
 /// One job of a run.

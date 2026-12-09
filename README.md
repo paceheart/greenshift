@@ -900,24 +900,41 @@ the plugin. It is on Clojars as `org.clojars.paceheart/lein-greenshift`.
 ## Backfill
 
 ```
-greenshift backfill --repo OWNER/REPO [--db PATH] [--dry-run] [--api-url URL]
+greenshift backfill --repo OWNER/REPO [--ci github|forgejo] [--db PATH] [--dry-run] [--api-url URL]
 ```
 
-Records the test results that past GitHub Actions runs left behind, from
-before greenshift was there, as history runs. Nothing is re-run: for each
-completed pushed run, oldest first, it reads the JUnit XML files in the
-run's artifacts, as `ingest` reads them, or, when they hold no test, each
-job's log, for `lein test` (clojure.test) or `cargo nextest run` output. It
-reads every run GitHub still lists, as far back as its logs and artifacts
-are kept (90 days by default); there is no option to read less.
+Records the test results that past GitHub Actions or Forgejo Actions runs
+left behind, from before greenshift was there, as history runs. Nothing is
+re-run: for each completed pushed run, oldest first, it reads the JUnit XML
+files in the run's artifacts, as `ingest` reads them, or, when they hold no
+test, each job's log, for `lein test` (clojure.test) or `cargo nextest run`
+output. It reads every run the forge still lists, as far back as its logs
+and artifacts are kept (90 days by default on GitHub); there is no option
+to read less.
 
 ```
 GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-run
+FORGEJO_TOKEN=... greenshift backfill --ci forgejo \
+  --api-url https://forgejo.example.org/api/v1 --repo acme/widgets --dry-run
 ```
+
+`--ci` is `github` by default. `--ci forgejo` reads a Forgejo's Actions
+through its API, which `--api-url` must name (`https://HOST/api/v1`). It
+needs a Forgejo whose API lists a run's jobs
+(`GET /repos/{owner}/{repo}/actions/runs/{id}/jobs`: Forgejo 16 or
+later); with an older one, backfill stops at the first completed
+pushed run, naming the jobs listing it lacks. On
+Forgejo a run's `status` is its outcome once it has finished: a run is
+completed when it is `success`, `failure`, `cancelled` or `skipped`, and
+not while it is `waiting`, `running` or `blocked` (or any status Forgejo
+adds). It was pushed when its `event` (and `trigger_event`) is `push`. Its
+branch is its `prettyref` (a pull request's `#N` is none), and it started
+at `started`, or, when that is unset, when it was created. Its attempt is
+the latest of its jobs', and its jobs are named by their place on its page.
 
 - Each run read is recorded as one run with source `backfill`, its commit
   and branch, and as files the jobs or artifact files it came from.
-- Only a run a push started (GitHub's `push` event) is read: history
+- Only a run a push started (the `push` event) is read: history
   takes only pushed runs, as `history publish` does. A run for any other
   event (a pull request, a schedule, `workflow_dispatch`, `merge_group`,
   `workflow_run`, a comment) is skipped unread, as `not a push`.
@@ -928,42 +945,49 @@ GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-ru
   counts that disagree with it) is named on stderr and none of its tests is
   recorded, so none counts as passing; the run's other jobs still are, as
   a partial run.
-- An artifact GitHub lists as over 256 MiB is not downloaded, as archives
+- An artifact the forge lists as over 256 MiB is not downloaded, as archives
   are read whole into memory: it is named on stderr, with its listed size
   and the cap, and counted unreadable. It makes the run partial only when
   nothing else in the run gives verdicts, and then the run is skipped as
   unreadable. When the run's other artifacts or logs give verdicts, they
   say what ran, so the run is partial only if they make it so (a big build
   binary uploaded every run still leaves full runs).
-- Each run is recorded as started when its GitHub run attempt started
-  (`run_started_at`), so history orders it among the runs of its time,
-  not as the newest.
-- Runs are keyed by their GitHub run id and attempt: backfilling again,
+- Each run is recorded as started when its run attempt started (GitHub's
+  `run_started_at`, Forgejo's `started`), so history orders it among the
+  runs of its time, not as the newest.
+- Runs are keyed by their run id and attempt: backfilling again,
   even after a history publish and restore, adds only runs not yet
   recorded.
 - A run greenshift already recorded natively (`ingest` or `run` inside
   it) is not recorded again. A native run recorded inside Actions keeps
-  its run id and attempt (see [Ingest](#ingest)), and backfill skips the
+  its run id and attempt (see [Ingest](#ingest); Forgejo's runner sets the
+  same variables, `GITHUB_RUN_ID` to the run's id), and backfill skips the
   run attempt with that id and attempt, and any later attempt at that run:
   GitHub lists the jobs a re-run did not run again (a test job, when only
   the publish job was re-run) in the new attempt, so it holds the native
   run's results again. A native run with no run id
   (recorded before greenshift kept one, or outside Actions) cannot be
-  matched to its GitHub run, so while the store holds one, backfill
-  records only the runs that finished (GitHub's `updated_at`) before the
+  matched to its forge run, so while the store holds one, backfill
+  records only the runs that finished (GitHub's `updated_at`, Forgejo's
+  `updated`) before the
   store's oldest run from any source but `backfill` was recorded (its
   `ingested_at`), both to the second, UTC; a run that ended later may be
   the one that recorded it. The store is taken to be this repository's:
-  its runs do not say which repository they came from. If GitHub refuses (a rate limit, say), backfill stops with
+  its runs do not say which repository they came from. On Forgejo, a
+  native run is matched only when the host of `--api-url` is the host of
+  the `GITHUB_SERVER_URL` its runner was given: a runner that reaches the
+  Forgejo at another address (inside a cluster, say) records runs backfill
+  cannot match. If the forge refuses (a rate limit, say), backfill stops with
   exit 1; what it recorded stays, so run it again later.
 - `--dry-run` reads everything and writes nothing. Either way backfill
   says how many runs it found, how many it could read, and why the rest
   were skipped, among them `already recorded natively` and `not finished
   before the oldest native run, which has no CI run id`.
-- A token that can read the repository's Actions goes in `GITHUB_TOKEN`;
-  it is handed to `curl`, which backfill asks the API with, on its
-  standard input. `--api-url` is a GitHub Enterprise server's
-  `https://HOST/api/v3`.
+- A token that can read the repository's Actions goes in `GITHUB_TOKEN`,
+  or on Forgejo in `FORGEJO_TOKEN`; it is handed to `curl`, which backfill
+  asks the API with, on its standard input. `--api-url` is a GitHub
+  Enterprise server's `https://HOST/api/v3`, or a Forgejo's
+  `https://HOST/api/v1`.
 
 ## Durable CI history
 

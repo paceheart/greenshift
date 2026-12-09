@@ -119,10 +119,10 @@ pub enum Command {
     Run(RunArgs),
     /// Restore or publish durable history, or print its immutable cache key.
     History(HistoryArgs),
-    /// Record the test results past CI runs left behind (JUnit artifacts,
-    /// else job logs), as far back as the forge keeps them, as history
-    /// runs with source `backfill`. Backfilling again adds only runs not
-    /// yet recorded.
+    /// Record the test results past GitHub or Forgejo Actions runs left
+    /// behind (JUnit artifacts, else job logs), as far back as the forge
+    /// keeps them, as history runs with source `backfill`. Backfilling
+    /// again adds only runs not yet recorded.
     Backfill(BackfillArgs),
     /// Set the repository up to run its tests with greenshift in CI: write
     /// the CI workflow, pinned to a greenshift release, and add
@@ -174,10 +174,23 @@ pub struct RtptorrentArgs {
 
 #[derive(Debug, Args)]
 pub struct BackfillArgs {
-    /// The GitHub repository whose Actions runs to read, as OWNER/REPO.
-    /// A token that can read its Actions goes in GITHUB_TOKEN.
+    /// The repository whose Actions runs to read, as OWNER/REPO. A token
+    /// that can read its Actions goes in GITHUB_TOKEN on GitHub, or
+    /// FORGEJO_TOKEN on Forgejo.
     #[arg(long, value_name = "OWNER/REPO")]
     pub repo: crate::backfill::github::Repo,
+
+    /// The forge whose Actions to read: github, or forgejo (which needs
+    /// --api-url).
+    // The values' own help is the one init gives them: not shown here.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "FORGE",
+        default_value = "github",
+        hide_possible_values = true
+    )]
+    pub ci: crate::init::Forge,
 
     /// History store to record the runs in (created if missing).
     #[arg(long, value_name = "PATH", default_value = store::DEFAULT_PATH)]
@@ -188,9 +201,10 @@ pub struct BackfillArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// The GitHub API to ask; for GitHub Enterprise, https://HOST/api/v3.
-    #[arg(long, value_name = "URL", default_value = crate::backfill::github::DEFAULT_API)]
-    pub api_url: String,
+    /// The API to ask. GitHub's by default; for GitHub Enterprise,
+    /// https://HOST/api/v3; for Forgejo, required: https://HOST/api/v1.
+    #[arg(long, value_name = "URL")]
+    pub api_url: Option<String>,
 
     /// Answer from a recording of the API saved under DIR, laid out as
     /// its paths, instead of asking it. For tests.
@@ -898,38 +912,69 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
 /// that cannot be read is an error, and the runs recorded before it stay
 /// recorded.
 pub fn backfill(args: &BackfillArgs) -> anyhow::Result<ExitCode> {
-    use crate::backfill::github::{self, Curl, GitHub, Recorded};
+    use crate::backfill::forgejo::Forgejo;
+    use crate::backfill::github::{self, Curl, GitHub, Recorded, Transport};
     use crate::backfill::{Event, Skip};
+    use crate::init::Forge;
 
-    let forge: Box<dyn crate::backfill::forge::Forge> = match &args.recorded {
-        Some(dir) => Box::new(GitHub::new(
-            Recorded::new(dir),
-            args.repo.clone(),
-            &github::host_of(&args.api_url),
-        )),
+    /// The forge `ci` names, asked through `transport`.
+    fn forge_of<T: Transport + 'static>(
+        ci: Forge,
+        transport: T,
+        args: &BackfillArgs,
+        host: &str,
+    ) -> Box<dyn crate::backfill::forge::Forge> {
+        match ci {
+            Forge::Github => Box::new(GitHub::new(transport, args.repo.clone(), host)),
+            Forge::Forgejo => Box::new(Forgejo::new(transport, args.repo.clone(), host)),
+        }
+    }
+
+    let api_url = match (args.ci, &args.api_url) {
+        (_, Some(url)) => url.as_str(),
+        (Forge::Github, None) => github::DEFAULT_API,
+        (Forge::Forgejo, None) => {
+            eprintln!(
+                "greenshift: usage error: backfill --ci forgejo needs --api-url \
+                 https://HOST/api/v1, the Forgejo's API"
+            );
+            return Ok(ExitCode::from(2));
+        }
+    };
+    let host = github::host_of(api_url);
+    let forge = match &args.recorded {
+        Some(dir) => forge_of(args.ci, Recorded::new(dir), args, &host),
         None => {
-            let token = std::env::var("GITHUB_TOKEN")
+            let (var, name) = match args.ci {
+                Forge::Github => ("GITHUB_TOKEN", "GitHub"),
+                Forge::Forgejo => ("FORGEJO_TOKEN", "Forgejo"),
+            };
+            let token = std::env::var(var)
                 .ok()
                 .filter(|token| !token.is_empty())
                 .map(secrecy::SecretString::from);
             if token.is_none() {
                 eprintln!(
-                    "greenshift: ⚠ GITHUB_TOKEN is not set: asking GitHub unauthenticated, \
-                     which may refuse job logs and allows few requests an hour"
+                    "greenshift: ⚠ {var} is not set: asking {name} unauthenticated, \
+                     which may refuse job logs or a private repository{}",
+                    if args.ci == Forge::Github {
+                        " and allows few requests an hour"
+                    } else {
+                        ""
+                    }
                 );
             }
-            let curl = match Curl::new(&args.api_url, token) {
-                Ok(curl) => curl,
+            let curl = match args.ci {
+                Forge::Github => Curl::new(api_url, token),
+                Forge::Forgejo => Curl::forgejo(api_url, token),
+            };
+            match curl {
+                Ok(curl) => forge_of(args.ci, curl, args, &host),
                 Err(error) => {
                     eprintln!("greenshift: usage error: {error}");
                     return Ok(ExitCode::from(2));
                 }
-            };
-            Box::new(GitHub::new(
-                curl,
-                args.repo.clone(),
-                &github::host_of(&args.api_url),
-            ))
+            }
         }
     };
     let mut store = if args.dry_run {

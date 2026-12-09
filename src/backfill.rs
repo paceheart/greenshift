@@ -64,6 +64,7 @@ use crate::store::{ImportAcknowledgement, NewRun, Store};
 use crate::tainted::Tainted;
 
 pub mod forge;
+pub mod forgejo;
 pub mod github;
 pub mod log;
 pub mod zip;
@@ -547,6 +548,7 @@ mod tests {
             created_at: format!("2026-10-0{id}T00:00:00Z"),
             started_at: format!("2026-10-0{id}T00:01:00Z"),
             updated_at: format!("2026-10-0{id}T00:10:00Z"),
+            url: None,
         }
     }
 
