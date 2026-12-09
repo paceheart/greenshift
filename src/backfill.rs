@@ -341,10 +341,11 @@ fn recorded_natively(forge: &dyn Forge, store: &Store, run: &Run) -> anyhow::Res
 /// when it started when that attempt did, by the forge's own clock: a
 /// re-run starts anew (Forgejo sets a run's start again when a re-run's
 /// first job starts), so no clock here is compared with the forge's. A
-/// run listed with no start of its own reads as started when it was
+/// run listed with no start of its own is recorded as started when it was
 /// created, the same reading a re-run not yet started gives too (Forgejo
-/// resets only the start, not the creation time), so such a reading is
-/// not trusted as a match: it is not a start the forge gave this attempt.
+/// resets only the start, not the creation time), so it is not matched by
+/// that: only a start the forge gave this attempt is. A start the forge
+/// gave in the second the run was created is one it gave.
 /// A native run recorded in any attempt at it was recorded in its attempt
 /// or an earlier one, as attempts only grow.
 fn recorded_at_some_attempt(
@@ -358,9 +359,7 @@ fn recorded_at_some_attempt(
             ..run.clone()
         })
     };
-    let started =
-        started_at(run).filter(|started| Some(started) != store_time(&run.created_at).as_ref());
-    if let Some(started) = started {
+    if let Some(started) = store_time(&run.started_at) {
         for attempt in 1..=MAX_ATTEMPTS {
             let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&identity(attempt)));
             if store.report_started_at(&key)?.as_deref() == Some(started.as_str()) {
@@ -797,7 +796,7 @@ mod tests {
         // be read as the first already recorded.
         let forge = Listed(vec![]);
         let never_started = Run {
-            started_at: run(1, 1).created_at.clone(),
+            started_at: String::new(),
             ..run(1, 1)
         };
         let mut store = Store::open_in_memory().unwrap();

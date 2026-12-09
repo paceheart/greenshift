@@ -153,10 +153,11 @@ fn a_pull_requests_pretty_ref_is_no_branch() {
 }
 
 #[test]
-fn a_run_not_started_starts_when_it_was_created_and_unset_times_are_none() {
+fn a_run_not_started_has_no_start_and_unset_times_are_none() {
     let runs = widgets().runs().unwrap();
-    // 7201's start is Forgejo's unset time, 1970-01-01T00:00:00Z.
-    assert_eq!(find(&runs, 7201).started_at, "2026-12-01T10:00:00Z");
+    // 7201's start is Forgejo's unset time, 1970-01-01T00:00:00Z: no start
+    // (backfill records such a run as started when it was created).
+    assert_eq!(find(&runs, 7201).started_at, "");
     let mut fake = Fake::default();
     fake.answers.insert(
         "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
@@ -169,7 +170,7 @@ fn a_run_not_started_starts_when_it_was_created_and_unset_times_are_none() {
         ],"total_count":2}"#),
     );
     let runs = fake_widgets(fake).runs().unwrap();
-    assert_eq!(runs[0].started_at, "2026-12-06T10:00:00Z");
+    assert_eq!(runs[0].started_at, "");
     assert_eq!(runs[0].updated_at, "");
     // With no time it last changed, when it stopped.
     assert_eq!(runs[1].updated_at, "2026-12-06T10:05:00Z");
@@ -496,7 +497,7 @@ fn times_at_another_offset_are_moved_to_utc() {
     );
     let runs = fake_widgets(fake).runs().unwrap();
     assert_eq!(runs[0].created_at, "2026-12-06T10:00:00Z");
-    assert_eq!(runs[0].started_at, "2026-12-06T10:00:00Z");
+    assert_eq!(runs[0].started_at, "");
     assert_eq!(runs[0].updated_at, "");
     assert_eq!(runs[1].created_at, "2027-01-01T00:30:00.250Z");
     assert_eq!(runs[1].started_at, "2027-01-01T00:30:01.250Z");
@@ -666,6 +667,34 @@ fn a_run_already_recorded_and_unchanged_since_is_skipped_without_asking_its_jobs
     let mut store = crate::store::Store::open_in_memory().unwrap();
     let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
     assert_eq!(summary.recorded, 1);
+    forge.transport.asked.borrow_mut().clear();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(
+        summary.skipped.get(&crate::backfill::Skip::AlreadyRecorded),
+        Some(&1)
+    );
+    let asked = forge.transport.asked.borrow();
+    assert!(
+        !asked.iter().any(|request| request.contains("/runs/5/")),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn a_run_that_started_the_second_it_was_created_is_skipped_without_asking_its_jobs() {
+    // Forgejo keeps its times in whole seconds: a runner that picks a
+    // run's first job up at once starts it the second the run was created.
+    // That is a start Forgejo gave, not a run listed with none.
+    let mut forge = two_pushed_runs(ok("[]"));
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:00:00Z","updated":"2020-01-01T00:10:00Z"}
+        ],"total_count":1}"#),
+    );
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(summary.recorded, 1, "{summary:?}");
     forge.transport.asked.borrow_mut().clear();
     let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
     assert_eq!(

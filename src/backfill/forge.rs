@@ -32,7 +32,8 @@ pub struct Run {
     pub created_at: String,
     /// When this attempt at it started, as the forge writes it (RFC 3339):
     /// on GitHub `run_started_at`, or `created_at` when a listing gives no
-    /// start. Empty when the forge gives neither.
+    /// start; on Forgejo `started`, empty while the attempt has not started
+    /// (backfill then takes `created_at`). Empty when the forge gives none.
     pub started_at: String,
     /// When it last changed, as the forge writes it (RFC 3339): for a
     /// completed run, when it finished. Empty when the forge gives none.
