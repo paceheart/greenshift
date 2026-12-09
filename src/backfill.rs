@@ -334,7 +334,11 @@ fn recorded_natively(forge: &dyn Forge, store: &Store, run: &Run) -> anyhow::Res
 /// when it started when that attempt did, by the forge's own clock: a
 /// re-run starts anew (Forgejo sets a run's start again when a re-run's
 /// first job starts), so no clock here is compared with the forge's. A
-/// native run recorded in any attempt at it was recorded in its attempt
+/// run listed with no start of its own reads as started when it was
+/// created, the same reading a re-run not yet started gives too (Forgejo
+/// resets only the start, not the creation time), so such a reading is
+/// not trusted as a match: it is not a start the forge gave this attempt.
+/// A native run recorded in any attempt at it was recorded in its attempt
 /// or an earlier one, as attempts only grow.
 fn recorded_at_some_attempt(
     forge: &dyn Forge,
@@ -347,7 +351,9 @@ fn recorded_at_some_attempt(
             ..run.clone()
         })
     };
-    if let Some(started) = started_at(run) {
+    let started =
+        started_at(run).filter(|started| Some(started) != store_time(&run.created_at).as_ref());
+    if let Some(started) = started {
         for attempt in 1..=MAX_ATTEMPTS {
             let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&identity(attempt)));
             if store.report_started_at(&key)?.as_deref() == Some(started.as_str()) {
@@ -772,6 +778,50 @@ mod tests {
         let summary = backfill(&forge, Some(&mut store), false, |_| {}).unwrap();
         assert_eq!(summary.skipped.get(&Skip::RecordedNatively), Some(&1));
         assert_eq!(summary.skipped.get(&Skip::NoTestOutput), Some(&1));
+    }
+
+    #[test]
+    fn test_recorded_at_some_attempt_is_not_fooled_by_a_run_that_never_started_twice() {
+        // A run cancelled before any job of it started reads as started
+        // when it was created, for want of a start of its own. A re-run of
+        // it, also cancelled before any job started, reads the same way:
+        // Forgejo resets only the start on a re-run, not the creation
+        // time, so the two are not told apart by it. The re-run must not
+        // be read as the first already recorded.
+        let forge = Listed(vec![]);
+        let never_started = Run {
+            started_at: run(1, 1).created_at.clone(),
+            ..run(1, 1)
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let recorded_identity = forge.run_identity(&Run {
+            attempt: 1,
+            ..never_started.clone()
+        });
+        let key = ReportKey::from_bytes(never_started.commit.as_ref(), &keyed(&recorded_identity));
+        // As backfill itself would have recorded it: `started_at`, store
+        // normalized.
+        let recorded_started_at = started_at(&never_started).unwrap();
+        store
+            .record_import(
+                &NewRun {
+                    commit: never_started.commit.as_ref(),
+                    source: SOURCE,
+                    files: &[],
+                    partial: false,
+                    branch: never_started.branch.as_deref(),
+                    tag: None,
+                    ci_run: None,
+                    started_at: Some(&recorded_started_at),
+                },
+                &ReportKeySet::new([key]).unwrap(),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            recorded_at_some_attempt(&forge, &store, &never_started).unwrap(),
+            None
+        );
     }
 
     #[test]

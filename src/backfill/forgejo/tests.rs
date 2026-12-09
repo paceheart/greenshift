@@ -610,7 +610,7 @@ fn two_pushed_runs(jobs_6: Response) -> Forgejo<Fake> {
         "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
         ok(r#"{"workflow_runs":[
             {"id":6,"event":"push","status":"failure","created":"2020-01-02T00:00:00Z","updated":"2020-01-02T00:10:00Z"},
-            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","updated":"2020-01-01T00:10:00Z"}
+            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:05:00Z","updated":"2020-01-01T00:10:00Z"}
         ],"total_count":2}"#),
     );
     fake.answers.insert(
@@ -681,7 +681,7 @@ fn a_run_whose_update_time_alone_moved_on_is_skipped_without_asking_its_jobs() {
     forge.transport.answers.insert(
         "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
         ok(r#"{"workflow_runs":[
-            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","updated":"2999-01-01T00:10:00Z"}
+            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:05:00Z","updated":"2999-01-01T00:10:00Z"}
         ],"total_count":1}"#),
     );
     forge.transport.asked.borrow_mut().clear();
