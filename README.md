@@ -825,8 +825,8 @@ and commit what it changes:
   in `--default-branch` or `--branches` (exit 2), and takes none from a
   remote's `HEAD`, saying why on stdout. A copied list is patterns
   already, and is copied as it is; when it holds a pattern, the header
-  and stdout say pushes run on the branches matching the filter, not on
-  branches by those names. The workflow's header says which branches it
+  (and stdout's `(guessed)` line) says pushes run on the branches
+  matching the filter, not on branches by those names. The workflow's header says which branches it
   chose and why, and asks for the same `--default-branch` and
   `--branches` when init runs again; to change the branches, run init
   again with `--branches` and `--force` rather than editing `branches`,
