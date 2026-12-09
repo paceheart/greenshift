@@ -914,7 +914,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
                 Tainted::raw(default.branch.as_str()),
                 default.source(),
                 init::push::FALLBACK,
-                Tainted::raw(push.listed())
+                Tainted::raw(push.pushed_to())
             );
         } else {
             let hint = if default.found == init::push::Found::Given {

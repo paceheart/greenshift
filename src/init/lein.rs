@@ -395,7 +395,7 @@ pub fn workflow(settings: &Settings<'_>) -> String {
          run in one job can take a long time; add `pull_request` below to run it there too \
          (pull requests never publish). The test job stops after {timeout} minutes \
          (--timeout-minutes). {cancels}",
-        settings.push.listed(),
+        settings.push.pushed_to(),
         why_these_branches(settings.push)
     ));
     let setup = settings.setup.map_or_else(String::new, |setup| {

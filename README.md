@@ -802,11 +802,14 @@ and commit what it changes:
   and `master` the clone has, if it has just one, or else `main`. The
   remotes are tried in turn: the one on the `--ci` forge (for `github`,
   a remote whose URL's host is `github.com` or `ssh.github.com`; for
-  `forgejo`, one with any other host), taking the current branch's
-  push remote or `origin` when more than one is; then the current
-  branch's push remote; then `origin`. So a clone whose `origin` is a
-  GitHub mirror and whose `forgejo` remote is the forge takes the
-  default branch from `forgejo/HEAD` for `--ci forgejo`.
+  `forgejo`, one with any other host but `gitlab.com`,
+  `altssh.gitlab.com`, `bitbucket.org` and `altssh.bitbucket.org`, as
+  `init` does not know the Forgejo host and asks no host what it
+  serves), taking the current branch's push remote or `origin` when more
+  than one is; then the current branch's push remote; then `origin`. So
+  a clone whose `origin` is a GitHub mirror and whose `forgejo` remote
+  is the forge takes the default branch from `forgejo/HEAD` for `--ci
+  forgejo`.
   `init` says on stdout which it took and where from, on a line that
   begins `greenshift: default branch: main (from origin/HEAD)` (or
   `(from forgejo/HEAD, the remote on the --ci forge)`) and, when
@@ -821,11 +824,13 @@ and commit what it changes:
   that it would not match that branch alone: `init` refuses such a name
   in `--default-branch` or `--branches` (exit 2), and takes none from a
   remote's `HEAD`, saying why on stdout. A copied list is patterns
-  already, and is copied as it is. The workflow's
-  header says which branches it chose and why, and asks for the same
-  `--default-branch` and `--branches` when init runs again; to change
-  the branches, run init again with `--branches` and `--force` rather
-  than editing `branches`, which the next run would replace.
+  already, and is copied as it is; when it holds a pattern, the header
+  (and stdout's `(guessed)` line) says pushes run on the branches matching
+  the filter, not on branches by those names. The workflow's header says
+  which branches it chose and why, and asks for the same
+  `--default-branch` and `--branches` when init runs again; to change the
+  branches, run init again with `--branches` and `--force` rather than
+  editing `branches`, which the next run would replace.
   The test job stops after `--timeout-minutes` (default 120), not the
   forge's own limit, and on GitHub runs one at a time on each branch: a push
   cancels the run still going on its branch, but on the default branch,

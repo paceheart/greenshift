@@ -158,6 +158,18 @@ impl Push {
             [init @ .., last] => format!("{} and {last}", init.join(", ")),
         }
     }
+
+    /// What pushes run on, as a sentence says it after `pushes to`: the
+    /// branches ([`Push::listed`]), or, when any is a pattern
+    /// ([`filter_syntax`]), as a copied filter's may be, `branches
+    /// matching the filter` and the entries.
+    pub fn pushed_to(&self) -> String {
+        if self.branches.iter().any(|branch| filter_syntax(branch)) {
+            format!("branches matching the filter {}", self.listed())
+        } else {
+            self.listed()
+        }
+    }
 }
 
 /// The directories of workflows read for `forge`: for GitHub,
@@ -472,9 +484,20 @@ fn push_remote(git: &Git) -> Option<String> {
         .or_else(|| branch.and_then(|b| config(&format!("branch.{b}.remote"))))
 }
 
+/// Hosts of forges that are not Forgejo, whose remotes (mirrors, say) are
+/// never on a Forgejo forge: each with its SSH host on port 443.
+const NOT_FORGEJO: [&str; 4] = [
+    "gitlab.com",
+    "altssh.gitlab.com",
+    "bitbucket.org",
+    "altssh.bitbucket.org",
+];
+
 /// Whether the remote at `url` is on `forge`: for GitHub, a URL whose
 /// host is `github.com` or `ssh.github.com`; for Forgejo, one with any
-/// other host. A local path is on neither.
+/// other host but the [`NOT_FORGEJO`] ones, as init does not know the
+/// Forgejo host and asks no host what it serves. A local path is on
+/// neither.
 fn on_forge(url: &str, forge: Forge) -> bool {
     let Some(host) = url_host(url) else {
         return false;
@@ -482,7 +505,7 @@ fn on_forge(url: &str, forge: Forge) -> bool {
     let github = matches!(host.as_str(), "github.com" | "ssh.github.com");
     match forge {
         Forge::Github => github,
-        Forge::Forgejo => !github,
+        Forge::Forgejo => !github && !NOT_FORGEJO.contains(&host.as_str()),
     }
 }
 
@@ -962,6 +985,17 @@ mod tests {
         assert!(on_forge("https://forge.example.org/o/p", Forge::Forgejo));
         assert!(!on_forge("https://forge.example.org/o/p", Forge::Github));
         assert!(!on_forge("../elsewhere.git", Forge::Forgejo));
+        for mirror in [
+            "https://gitlab.com/o/p.git",
+            "git@GitLab.com:o/p.git",
+            "https://bitbucket.org/o/p.git",
+            "ssh://git@bitbucket.org/o/p.git",
+            "ssh://git@altssh.gitlab.com:443/o/p.git",
+            "ssh://git@altssh.bitbucket.org:443/o/p.git",
+        ] {
+            assert!(!on_forge(mirror, Forge::Forgejo), "{mirror}");
+            assert!(!on_forge(mirror, Forge::Github), "{mirror}");
+        }
     }
 
     #[test]
@@ -979,6 +1013,15 @@ mod tests {
         };
         assert_eq!(push.yaml(), "['main', 'it''s', 'v*']");
         assert_eq!(push.listed(), "main, it's and v*");
+        assert_eq!(
+            push.pushed_to(),
+            "branches matching the filter main, it's and v*"
+        );
+        let plain = Push {
+            branches: vec!["main".into(), "it's".into()],
+            ..push.clone()
+        };
+        assert_eq!(plain.pushed_to(), "main and it's");
         for bad in [
             "",
             "a b",
