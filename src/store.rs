@@ -705,21 +705,19 @@ impl Store {
             .map_err(sqlite_err(&self.path))
     }
 
-    /// When the run holding the report `key` was recorded, if one is: its
-    /// `ingested_at`, UTC, to the second, as `YYYY-MM-DDTHH:MM:SS`. `None`
-    /// at a schema older than report memberships, which holds none, and
-    /// for a run whose `ingested_at` is not written so (one restored from a
-    /// hand-made snapshot).
-    pub fn report_recorded_at(&self, key: &ReportKey) -> Result<Option<String>, StoreError> {
-        if self.version < 5 {
+    /// When the run holding the report `key` started, if one is recorded
+    /// with a start: its `started_at`, as written. `None` at a schema older
+    /// than `started_at` (version 7), whose runs started when recorded.
+    pub fn report_started_at(&self, key: &ReportKey) -> Result<Option<String>, StoreError> {
+        if self.version < 7 {
             return Ok(None);
         }
         self.conn
             .query_row(
-                "SELECT substr(u.ingested_at, 1, 19) FROM report_memberships m
+                "SELECT u.started_at FROM report_memberships m
                  JOIN runs u ON u.id = m.run_id
                  WHERE m.namespace=?1 AND m.fingerprint_version=?2 AND m.digest=?3
-                 AND u.ingested_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'",
+                 AND u.started_at IS NOT NULL",
                 params![key.namespace(), key.version(), key.digest()],
                 |row| row.get(0),
             )

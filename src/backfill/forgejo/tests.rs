@@ -672,15 +672,43 @@ fn a_run_already_recorded_and_unchanged_since_is_skipped_without_asking_its_jobs
 }
 
 #[test]
-fn a_run_changed_since_it_was_recorded_is_asked_its_attempt_and_read_again() {
+fn a_run_whose_update_time_alone_moved_on_is_skipped_without_asking_its_jobs() {
+    // As on a Forgejo whose clock is ahead of this machine's, or a run
+    // changed some other way than run again: it started when it did.
     let mut forge = two_pushed_runs(ok("[]"));
     let mut store = crate::store::Store::open_in_memory().unwrap();
     crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
-    // Run 5 run again since, at attempt 2, finishing after it was recorded.
     forge.transport.answers.insert(
         "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
         ok(r#"{"workflow_runs":[
             {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","updated":"2999-01-01T00:10:00Z"}
+        ],"total_count":1}"#),
+    );
+    forge.transport.asked.borrow_mut().clear();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(
+        summary.skipped.get(&crate::backfill::Skip::AlreadyRecorded),
+        Some(&1)
+    );
+    let asked = forge.transport.asked.borrow();
+    assert!(
+        !asked.iter().any(|request| request.contains("/runs/5/")),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn a_rerun_that_finished_before_its_earlier_attempt_was_recorded_is_read() {
+    // As when it finished while backfill read its earlier attempt, or on a
+    // Forgejo whose clock is behind this machine's: its `updated` is before
+    // the earlier attempt was recorded here. Forgejo starts a re-run anew.
+    let mut forge = two_pushed_runs(ok("[]"));
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(r#"{"workflow_runs":[
+            {"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:15:00Z","updated":"2020-01-01T00:20:00Z"}
         ],"total_count":1}"#),
     );
     forge.transport.answers.insert(
@@ -688,7 +716,7 @@ fn a_run_changed_since_it_was_recorded_is_asked_its_attempt_and_read_again() {
         ok(r#"[{"id":40,"name":"test","attempt":2}]"#),
     );
     let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
-    assert_eq!(summary.recorded, 1);
+    assert_eq!(summary.recorded, 1, "{summary:?}");
     assert_eq!(store.history(&[]).unwrap().runs().len(), 2);
 }
 

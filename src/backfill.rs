@@ -42,12 +42,8 @@
 //! or after the runs went through `history publish` and `restore`,
 //! records it once. A forge whose listing gives no attempt (Forgejo) is
 //! asked a run's attempt only when the run is read, one run at a time,
-//! and not for a run the store holds at some attempt and that finished
-//! before that attempt was recorded: a re-run finishes later. That
-//! compares the forge's clock with the store's, and the recording time
-//! is taken after the attempt was asked, so a re-run that finishes
-//! before its run's attempt is recorded, or within the forge's clock
-//! lag behind the store's, is not read.
+//! and not for a run the store holds at some attempt that started when
+//! the run listed did, by the forge's own clock: a re-run starts anew.
 //!
 //! Nor is a run recorded that greenshift already recorded natively, by
 //! `ingest` or `run` inside it:
@@ -285,7 +281,7 @@ pub fn backfill(
         // its time, not as the newest. Only a time the forge gives in some
         // other form than UTC RFC 3339 (GitHub gives none) falls back to
         // the time it is recorded.
-        let started_at = store_time(&run.started_at).or_else(|| store_time(&run.created_at));
+        let started_at = started_at(run);
         let new_run = NewRun {
             commit: run.commit.as_ref(),
             source: SOURCE,
@@ -334,13 +330,12 @@ fn recorded_natively(forge: &dyn Forge, store: &Store, run: &Run) -> anyhow::Res
 }
 
 /// For a run listed with no attempt, why the store says it is not read,
-/// if it does. A run backfilled at some attempt is taken to be at that
-/// attempt still when it finished (last changed) before that attempt was
-/// recorded, to the second, UTC, as the cut compares: a re-run changes it
-/// later, unless it finished while that attempt was being read, or within
-/// the forge's clock lag behind the store's. A native run recorded in any
-/// attempt at it was recorded in its attempt or an earlier one, as
-/// attempts only grow.
+/// if it does. A run backfilled at some attempt is at that attempt still
+/// when it started when that attempt did, by the forge's own clock: a
+/// re-run starts anew (Forgejo sets a run's start again when a re-run's
+/// first job starts), so no clock here is compared with the forge's. A
+/// native run recorded in any attempt at it was recorded in its attempt
+/// or an earlier one, as attempts only grow.
 fn recorded_at_some_attempt(
     forge: &dyn Forge,
     store: &Store,
@@ -352,10 +347,10 @@ fn recorded_at_some_attempt(
             ..run.clone()
         })
     };
-    for attempt in 1..=MAX_ATTEMPTS {
-        let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&identity(attempt)));
-        if let Some(recorded) = store.report_recorded_at(&key)? {
-            if finished_before(run, &recorded) {
+    if let Some(started) = started_at(run) {
+        for attempt in 1..=MAX_ATTEMPTS {
+            let key = ReportKey::from_bytes(run.commit.as_ref(), &keyed(&identity(attempt)));
+            if store.report_started_at(&key)?.as_deref() == Some(started.as_str()) {
                 return Ok(Some(Skip::AlreadyRecorded));
             }
         }
@@ -383,6 +378,14 @@ pub fn ci_run(identity: &str) -> String {
     ReportKey::from_bytes(None, &keyed(identity))
         .digest()
         .to_owned()
+}
+
+/// When `run`'s attempt started, as it is recorded: its start, or, when
+/// the forge gives none, when it was created; `None` when neither is a
+/// time [`store_time`] reads (the run is then recorded as started when it
+/// is recorded).
+fn started_at(run: &Run) -> Option<String> {
+    store_time(&run.started_at).or_else(|| store_time(&run.created_at))
 }
 
 /// An RFC 3339 time in UTC, as the store writes its times:
