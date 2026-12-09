@@ -15,29 +15,61 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::Forge;
+use crate::tainted::Tainted;
 
 /// Where the pushed branches come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
     /// The `push` filter of the workflow at `path`, relative to the
-    /// repository root, with the default branch added to it when it was
-    /// not there (`added`), so that the publisher, which runs on pushes
-    /// to the default branch, runs; `guessed` when that branch is
-    /// [`FALLBACK`], as git names none.
-    Copied {
-        path: PathBuf,
-        added: Option<String>,
-        guessed: bool,
-    },
-    /// The default branch, as git names it: `origin/HEAD`, or the only
-    /// one of `origin/main` and `origin/master` there is.
+    /// repository root, with the default branch ([`Push::default`])
+    /// added to it when it was not there (`added`), so that the
+    /// publisher, which runs on pushes to the default branch, runs.
+    Copied { path: PathBuf, added: bool },
+    /// The default branch ([`Push::default`]) alone, as there is no one
+    /// filter to copy.
     DefaultBranch,
-    /// [`FALLBACK`], as git names no default branch.
-    Fallback,
 }
 
 /// The branch taken as the default when git names none.
 pub const FALLBACK: &str = "main";
+
+/// Where the default branch comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// `--default-branch`.
+    Given,
+    /// `origin/HEAD`.
+    OriginHead,
+    /// The one of `origin/main` and `origin/master` there is, as there is
+    /// no `origin/HEAD`.
+    OnlyOne,
+    /// None: [`FALLBACK`], as git names no default branch.
+    Guessed,
+}
+
+/// The default branch, and where it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultBranch {
+    pub branch: String,
+    pub found: Found,
+}
+
+impl DefaultBranch {
+    /// Where the branch comes from, as `init` says it on the terminal:
+    /// `from origin/HEAD`, say, with a branch it names shown escaped
+    /// ([`Tainted`]).
+    pub fn source(&self) -> String {
+        match self.found {
+            Found::Given => "from --default-branch".to_owned(),
+            Found::OriginHead => "from origin/HEAD".to_owned(),
+            Found::OnlyOne => format!(
+                "from origin/{}, as there is no origin/HEAD",
+                Tainted::raw(self.branch.as_str())
+            ),
+            Found::Guessed => "guessed".to_owned(),
+        }
+    }
+}
 
 /// The branches a workflow runs on for pushes, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +77,8 @@ pub struct Push {
     /// The branch names or patterns, as `on.push.branches` takes them.
     pub branches: Vec<String>,
     pub source: Source,
+    /// The default branch among them.
+    pub default: DefaultBranch,
 }
 
 impl Push {
@@ -62,10 +96,7 @@ impl Push {
     /// Whether the default branch among the branches is [`FALLBACK`],
     /// taken for it as git names none.
     pub fn guessed(&self) -> bool {
-        matches!(
-            self.source,
-            Source::Fallback | Source::Copied { guessed: true, .. }
-        )
+        self.default.found == Found::Guessed
     }
 
     /// The branches as a sentence names them: `a`, `a and b`, `a, b and c`.
@@ -125,8 +156,10 @@ fn is_test_workflow(name: &str) -> bool {
 /// on for pushes: the filter of the repository's test workflows
 /// ([`is_test_workflow`], in [`workflows_dirs`]) when every one with a
 /// filter has the same, read through no symlink, with the default branch
-/// added when it is not in it; otherwise the default branch alone.
-pub fn detect(root: &Path, forge: Forge) -> Push {
+/// added when it is not in it; otherwise the default branch alone. The
+/// default branch is `given` (`--default-branch`), when it is, and
+/// otherwise as git names it ([`default_branch`]), or [`FALLBACK`].
+pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
     let mut paths: Vec<PathBuf> = Vec::new();
     for dir in workflows_dirs(forge) {
         let mut names: Vec<String> = std::fs::read_dir(root.join(dir))
@@ -149,44 +182,47 @@ pub fn detect(root: &Path, forge: Forge) -> Push {
             Some((path, branches))
         })
         .collect();
-    let (default, guessed) = match default_branch(root) {
-        Some(branch) => (branch, false),
-        None => (FALLBACK.to_owned(), true),
+    let default = match given {
+        Some(branch) => DefaultBranch {
+            branch: branch.as_str().to_owned(),
+            found: Found::Given,
+        },
+        None => default_branch(root).unwrap_or_else(|| DefaultBranch {
+            branch: FALLBACK.to_owned(),
+            found: Found::Guessed,
+        }),
     };
     if let Some((first, branches)) = filters.first() {
         if filters.iter().all(|(_, other)| other == branches) {
             let mut branches = branches.clone();
-            let added = (!branches.contains(&default)).then(|| {
-                branches.push(default.clone());
-                default
-            });
+            let added = !branches.contains(&default.branch);
+            if added {
+                branches.push(default.branch.clone());
+            }
             return Push {
                 branches,
                 source: Source::Copied {
                     path: first.clone(),
                     added,
-                    guessed,
                 },
+                default,
             };
         }
     }
     Push {
-        branches: vec![default],
-        source: if guessed {
-            Source::Fallback
-        } else {
-            Source::DefaultBranch
-        },
+        branches: vec![default.branch.clone()],
+        source: Source::DefaultBranch,
+        default,
     }
 }
 
 /// The default branch of the repository at `root`, as its `origin/HEAD`
 /// names it, or else the one of `origin/main` and `origin/master` there
-/// is, when there is exactly one, if git can say. Git runs with no
+/// is, when there is exactly one, if git can say, with which it was. Git runs with no
 /// inherited `GIT_*` variable and finds no repository above `root`; a
 /// branch whose name could not go into the workflow as it is counts as
 /// none.
-fn default_branch(root: &Path) -> Option<String> {
+fn default_branch(root: &Path) -> Option<DefaultBranch> {
     let root = std::path::absolute(root).ok()?;
     let ceiling = std::env::join_paths([root.parent()?]).ok()?;
     let git = |args: &[&str]| -> Option<String> {
@@ -214,16 +250,18 @@ fn default_branch(root: &Path) -> Option<String> {
         }
         String::from_utf8(out.stdout).ok()
     };
-    let branch = match git(&[
+    let (branch, found) = match git(&[
         "symbolic-ref",
         "--quiet",
         "--short",
         "refs/remotes/origin/HEAD",
     ]) {
-        Some(text) => text
-            .trim_end_matches('\n')
-            .strip_prefix("origin/")?
-            .to_owned(),
+        Some(text) => (
+            text.trim_end_matches('\n')
+                .strip_prefix("origin/")?
+                .to_owned(),
+            Found::OriginHead,
+        ),
         None => {
             // A repository pushed from a local one has no origin/HEAD;
             // its default branch is most often the one of these it has.
@@ -231,12 +269,46 @@ fn default_branch(root: &Path) -> Option<String> {
             let text = git(&[&["for-each-ref", "--format=%(refname)"][..], &wanted].concat())?;
             let found: Vec<&str> = text.lines().filter(|r| wanted.contains(r)).collect();
             match found.as_slice() {
-                [one] => one.strip_prefix("refs/remotes/origin/")?.to_owned(),
+                [one] => (
+                    one.strip_prefix("refs/remotes/origin/")?.to_owned(),
+                    Found::OnlyOne,
+                ),
                 _ => return None,
             }
         }
     };
-    branch_ok(&branch).then_some(branch)
+    branch_ok(&branch).then_some(DefaultBranch { branch, found })
+}
+
+/// A branch name given on the command line (`--default-branch`) that can
+/// go into the workflow as it is ([`branch_ok`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchName(String);
+
+impl BranchName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Why a branch name was refused: what [`branch_ok`] takes.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "expected a branch name of 1 to 255 bytes with no whitespace, `@`, control character, \
+     U+FEFF, U+FFFE or U+FFFF"
+)]
+pub struct BranchNameError;
+
+impl std::str::FromStr for BranchName {
+    type Err = BranchNameError;
+
+    fn from_str(text: &str) -> Result<BranchName, BranchNameError> {
+        if branch_ok(text) {
+            Ok(BranchName(text.to_owned()))
+        } else {
+            Err(BranchNameError)
+        }
+    }
 }
 
 /// Whether `c` is a character YAML may not hold, even in a comment or a
@@ -572,7 +644,11 @@ mod tests {
     fn branches_go_into_yaml_and_prose_as_they_are() {
         let push = Push {
             branches: vec!["main".into(), "it's".into(), "v*".into()],
-            source: Source::Fallback,
+            source: Source::DefaultBranch,
+            default: DefaultBranch {
+                branch: "main".into(),
+                found: Found::Guessed,
+            },
         };
         assert_eq!(push.yaml(), "['main', 'it''s', 'v*']");
         assert_eq!(push.listed(), "main, it's and v*");

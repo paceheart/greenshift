@@ -1806,6 +1806,216 @@ fn with_no_test_workflow_filter_pushes_run_on_the_default_branch_alone() {
     }
 }
 
+/// A clone, with `origin/HEAD` naming `branch`.
+fn clone_whose_origin_head_names(branch: &str) -> tempfile::TempDir {
+    let dir = project(VAELII);
+    git_in(dir.path(), &["init", "--quiet"]);
+    git_in(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            &format!("refs/remotes/origin/{branch}"),
+        ],
+    );
+    dir
+}
+
+/// What init writes on stdout for `args` in `dir`, as it succeeds.
+fn init_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = init(dir, args).assert().success();
+    String::from_utf8(out.get_output().stdout.clone()).unwrap()
+}
+
+/// The one line of `stdout` that says the default branch.
+fn default_branch_line(stdout: &str) -> &str {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.contains("default branch: "))
+        .collect();
+    match lines.as_slice() {
+        [line] => line,
+        _ => panic!("not one default branch line: {stdout}"),
+    }
+}
+
+/// What init adds to the line when git named the default branch.
+const HINT: &str =
+    "; if that is not the default branch, init again with --default-branch NAME and --force";
+
+/// #95: a mirror's `origin/HEAD` may name a branch that is not the forge's
+/// default; init says which branch it took, and from where, on every run.
+#[test]
+fn init_says_which_default_branch_it_took_and_from_where() {
+    for args in [&ci_args()[..], &forgejo_args()] {
+        let dir = clone_whose_origin_head_names("agent/first-draft");
+        let stdout = init_stdout(dir.path(), args);
+        assert_eq!(
+            default_branch_line(&stdout),
+            format!("greenshift: default branch: agent/first-draft (from origin/HEAD){HINT}"),
+            "{args:?}"
+        );
+        // A clone with no origin/HEAD and origin/master alone.
+        let dir = project(VAELII);
+        git_in(dir.path(), &["init", "--quiet", "--initial-branch", "work"]);
+        git_in(
+            dir.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "first"],
+        );
+        git_in(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/master", "HEAD"],
+        );
+        let stdout = init_stdout(dir.path(), args);
+        assert_eq!(
+            default_branch_line(&stdout),
+            format!(
+                "greenshift: default branch: master (from origin/master, as there is no \
+                 origin/HEAD){HINT}"
+            ),
+            "{args:?}"
+        );
+        // No git at all: a guess, said on the same line.
+        let dir = project(VAELII);
+        let stdout = init_stdout(dir.path(), args);
+        let line = default_branch_line(&stdout);
+        assert!(
+            line.starts_with(
+                "greenshift: default branch: main (guessed): git names no default branch here"
+            ),
+            "{args:?}: {line}"
+        );
+        assert!(
+            line.contains("or init again with --default-branch NAME and --force"),
+            "{args:?}: {line}"
+        );
+    }
+    // A branch git names is shown escaped, as text from outside is.
+    let dir = clone_whose_origin_head_names("agent/\u{202e}tfard");
+    let stdout = init_stdout(dir.path(), &ci_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!(r"greenshift: default branch: agent/\u{{202e}}tfard (from origin/HEAD){HINT}")
+    );
+    // So is a branch a guessed line copies from a test workflow's filter.
+    let dir = project(VAELII);
+    let workflows = dir.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("test.yml"),
+        "on:\n  push:\n    branches: [agent/\u{202e}x]\njobs: {}\n",
+    )
+    .unwrap();
+    let stdout = init_stdout(dir.path(), &ci_args());
+    let line = default_branch_line(&stdout);
+    assert!(
+        line.contains(r"runs on pushes to agent/\u{202e}x and main;"),
+        "{line}"
+    );
+    assert!(!line.contains('\u{202e}'), "{line}");
+    // Without --ci, init writes no workflow and takes no default branch.
+    let dir = clone_whose_origin_head_names("agent/first-draft");
+    let stdout = init_stdout(dir.path(), &[]);
+    assert!(!stdout.contains("default branch"), "{stdout}");
+}
+
+#[test]
+fn default_branch_overrides_origin_head_and_the_header_asks_for_it_again() {
+    let again = "# Give it the same --default-branch too, or the new workflow goes without it.\n";
+    for (args, path) in [
+        (&ci_args()[..], WORKFLOW),
+        (&forgejo_args()[..], FORGEJO_WORKFLOW),
+    ] {
+        let dir = clone_whose_origin_head_names("agent/first-draft");
+        let stdout = init_stdout(dir.path(), &[args, &["--default-branch", "trunk"]].concat());
+        assert_eq!(
+            default_branch_line(&stdout),
+            "greenshift: default branch: trunk (from --default-branch)",
+            "{args:?}"
+        );
+        assert!(!stdout.contains("agent/first-draft"), "{args:?}: {stdout}");
+        assert_eq!(
+            yaml(&dir.path().join(path))["on"]["push"]["branches"],
+            serde_json::json!(["trunk"]),
+            "{args:?}"
+        );
+        assert!(read(dir.path(), path).contains(again), "{args:?}");
+        // Without the flag, origin/HEAD's branch, and no such line.
+        let dir = clone_whose_origin_head_names("agent/first-draft");
+        init_stdout(dir.path(), args);
+        assert!(!read(dir.path(), path).contains(again), "{args:?}");
+    }
+    // A copied push filter gets the given branch added, as the default.
+    let dir = clone_whose_origin_head_names("agent/first-draft");
+    let workflows = dir.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("test.yml"),
+        "on:\n  push:\n    branches: [main, develop]\njobs: {}\n",
+    )
+    .unwrap();
+    init_stdout(
+        dir.path(),
+        &[&ci_args()[..], &["--default-branch", "trunk"]].concat(),
+    );
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["main", "develop", "trunk"])
+    );
+    let text = read(dir.path(), WORKFLOW);
+    assert!(
+        text.contains("and added trunk, the default\n# branch, so that pushes there"),
+        "{text}"
+    );
+    assert!(text.contains(again), "{text}");
+    // It needs --ci, and a name that can go into the workflow.
+    let dir = project(VAELII);
+    for bad in [
+        &["--default-branch", "trunk"][..],
+        &[&ci_args()[..], &["--default-branch", ""]].concat(),
+        &[&ci_args()[..], &["--default-branch", "two words"]].concat(),
+        &[&ci_args()[..], &["--default-branch", "x@y"]].concat(),
+    ] {
+        init(dir.path(), bad).assert().code(2);
+    }
+    // The refusal says what a name may not hold, a byte order mark too.
+    init(
+        dir.path(),
+        &[&ci_args()[..], &["--default-branch", "x\u{feff}"]].concat(),
+    )
+    .assert()
+    .code(2)
+    .stderr(predicate::str::contains(
+        "no whitespace, `@`, control character, U+FEFF, U+FFFE or U+FFFF",
+    ));
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+    assert!(!dir.path().join(".github").exists());
+}
+
+/// A given default branch is no guess, even where git names none.
+#[test]
+fn default_branch_given_where_git_names_none_is_no_guess() {
+    let dir = project(VAELII);
+    let stdout = init_stdout(
+        dir.path(),
+        &[&ci_args()[..], &["--default-branch", "trunk"]].concat(),
+    );
+    assert_eq!(
+        default_branch_line(&stdout),
+        "greenshift: default branch: trunk (from --default-branch)"
+    );
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["trunk"])
+    );
+    let header = read(dir.path(), WORKFLOW).replace("\n# ", " ");
+    assert!(!header.contains("could not name"), "{header}");
+    assert!(
+        header.contains("the default branch, as the repository's"),
+        "{header}"
+    );
+}
+
 #[test]
 fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
     // vaelii's test.yml, in short, and a release workflow that is not a
@@ -2048,6 +2258,16 @@ fn a_copied_filter_without_the_default_branch_gets_it_added_so_the_publisher_run
                 )),
                 "{forge} git={with_git}: {text}"
             );
+            // Without git the branch is a guess, and the header says so.
+            let how = if with_git {
+                format!("and added {default}, the default branch, so that pushes there")
+            } else {
+                format!(
+                    "and added {default}, the default branch as far as init can tell (git could \
+                     not name it)"
+                )
+            };
+            assert!(text.contains(&how), "{forge} git={with_git}: {text}");
             // A second run finds its own workflow as it would write it.
             init(
                 dir.path(),

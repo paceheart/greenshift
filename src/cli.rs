@@ -288,6 +288,13 @@ pub struct InitLeinArgs {
           value_parser = clap::value_parser!(u32).range(1..))]
     pub timeout_minutes: Option<u32>,
 
+    /// The branch the workflow takes for the default branch, the one
+    /// whose pushes publish the history. Default: the one `origin/HEAD`
+    /// names, else the one of `origin/main` and `origin/master` there is,
+    /// else main.
+    #[arg(long, value_name = "NAME", requires = "ci")]
+    pub default_branch: Option<crate::init::push::BranchName>,
+
     /// Replace a :greenshift selector or a workflow that exists and differs.
     #[arg(long)]
     pub force: bool,
@@ -873,16 +880,32 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             .clone()
             .unwrap_or_else(|| forge.default_runner());
         let java = args.java_version.clone().unwrap_or_default();
-        let push = init::push::detect(root, forge);
+        let push = init::push::detect(root, forge, args.default_branch.as_ref());
+        let default = &push.default;
         if push.guessed() {
             println!(
-                "greenshift: note: git names no default branch here (no origin/HEAD, and not \
-                 just one of origin/main and origin/master), so the workflow takes {} for it \
-                 and runs on pushes to {}; if that is not the default branch, run \
-                 `git remote set-head origin --auto` and init again with --force, or edit \
-                 `branches` in the workflow",
+                "greenshift: default branch: {} ({}): git names no default branch here (no \
+                 origin/HEAD, and not just one of origin/main and origin/master), so the \
+                 workflow takes {} for it and runs on pushes to {}; if that is not the default \
+                 branch, run `git remote set-head origin --auto` and init again with --force, \
+                 or init again with --default-branch NAME and --force, or edit `branches` in \
+                 the workflow",
+                Tainted::raw(default.branch.as_str()),
+                default.source(),
                 init::push::FALLBACK,
-                push.listed()
+                Tainted::raw(push.listed())
+            );
+        } else {
+            let hint = if default.found == init::push::Found::Given {
+                ""
+            } else {
+                "; if that is not the default branch, init again with --default-branch NAME \
+                 and --force"
+            };
+            println!(
+                "greenshift: default branch: {} ({}){hint}",
+                Tainted::raw(default.branch.as_str()),
+                default.source()
             );
         }
         let settings = init::lein::Settings {
