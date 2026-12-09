@@ -2347,6 +2347,79 @@ fn a_branch_name_with_filter_syntax_is_refused_with_the_reason() {
     );
 }
 
+/// A remote HEAD naming a branch `branch_ok` refuses for a reason other
+/// than filter syntax (here, `@`, which git allows but init does not, as
+/// the header could take it for a placeholder) is refused the same way:
+/// init says why, on its own line, and the guess does not say there is
+/// no such HEAD when there is one, just an unusable one.
+#[test]
+fn a_remote_head_naming_an_otherwise_unusable_branch_is_refused_with_the_reason() {
+    let dir = clone_whose_origin_head_names("rel@1");
+    let stdout = init_stdout(dir.path(), &ci_args());
+    assert!(
+        stdout.contains(
+            "greenshift: note: origin/HEAD names rel@1, which cannot go into the workflow as \
+             it is (not 1 to 255 bytes, or with whitespace, `@`, a control character, U+FEFF, \
+             U+FFFE or U+FFFF), so init does not take it for the default branch"
+        ),
+        "{stdout}"
+    );
+    let line = default_branch_line(&stdout);
+    assert!(
+        line.starts_with("greenshift: default branch: main (guessed)"),
+        "{line}"
+    );
+    // origin/HEAD is there, refused: the guess does not say it is not.
+    assert!(!line.contains("no origin/HEAD"), "{line}");
+    assert!(line.contains("(see the note above)"), "{line}");
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["main"])
+    );
+}
+
+/// When more than one remote's `HEAD` is refused, init notes each on its
+/// own line, and the guess's parenthetical points at all of them, not
+/// just the one.
+#[test]
+fn two_refused_remote_heads_are_both_noted_and_the_guess_says_notes_plural() {
+    let dir = project(VAELII);
+    git_in(dir.path(), &["init", "--quiet"]);
+    git_in(
+        dir.path(),
+        &["remote", "add", "upstream", "../elsewhere.git"],
+    );
+    git_in(dir.path(), &["config", "remote.pushDefault", "upstream"]);
+    git_in(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/!main",
+        ],
+    );
+    git_in(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/upstream/!also",
+        ],
+    );
+    let stdout = init_stdout(dir.path(), &ci_args());
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.contains("which GitHub and Forgejo read"))
+            .count(),
+        2,
+        "{stdout}"
+    );
+    let line = default_branch_line(&stdout);
+    assert!(line.contains("(see the notes above)"), "{line}");
+    assert!(!line.contains("(see the note above)"), "{line}");
+}
+
 /// #96: a test workflow with no push branch filter runs on every branch,
 /// so another one's filter is not the project's CI's and is not copied.
 #[test]

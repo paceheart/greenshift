@@ -329,8 +329,10 @@ fn default_branch(root: &Path, forge: Forge) -> DefaultBranch {
 }
 
 /// The default branch the remote names: its `HEAD`, or else the one of
-/// its `main` and `master` there is. A `HEAD` naming a branch with
-/// filter syntax ([`filter_syntax`]) is none, and is said in `refused`.
+/// its `main` and `master` there is. A `HEAD` naming a branch that
+/// cannot go into the workflow ([`branch_ok`]) or that GitHub or Forgejo
+/// would read as filter syntax ([`filter_syntax`]) is none, and is said
+/// in `refused`.
 fn remote_default(git: &Git, remote: Remote, refused: &mut Vec<String>) -> Option<DefaultBranch> {
     let name = remote.name.clone();
     let prefix = format!("{name}/");
@@ -373,6 +375,12 @@ fn remote_default(git: &Git, remote: Remote, refused: &mut Vec<String>) -> Optio
         }
     };
     if !branch_ok(&branch) {
+        refused.push(format!(
+            "{}/HEAD names {}, which cannot go into the workflow as it is ({BRANCH_UNUSABLE}), \
+             so init does not take it for the default branch",
+            Tainted::raw(name.as_str()),
+            Tainted::raw(branch.as_str())
+        ));
         return None;
     }
     if filter_syntax(&branch) {
@@ -390,6 +398,10 @@ fn remote_default(git: &Git, remote: Remote, refused: &mut Vec<String>) -> Optio
         refused: Vec::new(),
     })
 }
+
+/// What [`branch_ok`] refuses, as init says it.
+const BRANCH_UNUSABLE: &str =
+    "not 1 to 255 bytes, or with whitespace, `@`, a control character, U+FEFF, U+FFFE or U+FFFF";
 
 /// What [`filter_syntax`] finds, as init says it.
 const FILTER_SYNTAX: &str = "GitHub and Forgejo read in a push branch filter as pattern syntax";
