@@ -796,12 +796,13 @@ and commit what it changes:
   (`on: [push, pull_request]`, say) may run on pushes to every branch,
   and then `init` copies none and takes the default branch alone. A
   copied list gets the default branch added when it lacks it, as only
-  the publisher's runs there publish canonical history. The default branch is the one `--default-branch`
-  names, else the one a remote's `HEAD` names (`origin/HEAD`, say), else
-  the one of the remote's `main` and `master` the clone has, if it has
-  just one, or else `main`. The remotes are tried in turn: the one on the
-  `--ci` forge (for `github`, a remote whose URL's host is `github.com`;
-  for `forgejo`, one with any other host), taking the current branch's
+  the publisher's runs there publish canonical history. The default
+  branch is the one `--default-branch` names, else the one a remote's
+  `HEAD` names (`origin/HEAD`, say), else the one of the remote's `main`
+  and `master` the clone has, if it has just one, or else `main`. The
+  remotes are tried in turn: the one on the `--ci` forge (for `github`,
+  a remote whose URL's host is `github.com` or `ssh.github.com`; for
+  `forgejo`, one with any other host), taking the current branch's
   push remote or `origin` when more than one is; then the current
   branch's push remote; then `origin`. So a clone whose `origin` is a
   GitHub mirror and whose `forgejo` remote is the forge takes the

@@ -1,10 +1,11 @@
 //! The branches a workflow `init lein --ci` writes runs on for pushes: the
 //! `push` branch filter of the repository's own test workflows, when each
-//! has the same one, and otherwise the default branch alone, so that the whole-suite
-//! run goes to no more branches than the project's own CI. A copied
-//! filter gets the default branch added when it lacks it, as only the
-//! publisher's runs there publish canonical history. Only the branches
-//! are copied, not a `paths` or `paths-ignore` filter beside them.
+//! has the same one, and otherwise the default branch alone, so that the
+//! whole-suite run goes to no more branches than the project's own CI. A
+//! copied filter gets the default branch added when it lacks it, as only
+//! the publisher's runs there publish canonical history. Only the
+//! branches are copied, not a `paths` or `paths-ignore` filter beside
+//! them.
 //!
 //! The repository's workflows are read, never run or changed, by a small
 //! reader of the one shape a branch filter takes ([`push_branches`]):
@@ -208,11 +209,11 @@ fn is_test_workflow(name: &str) -> bool {
 /// filter, read through no symlink, and all have the same, with the
 /// default branch added when it is not in it; otherwise, and so when a
 /// test workflow has no filter and may run on every branch, the default
-/// branch alone. The
-/// default branch is `given` (`--default-branch`), when it is, and
-/// otherwise as git names it ([`default_branch`]). `branches`
-/// (`--branches`), when there are any, are taken over any filter, once
-/// each, with the default branch added when it is not among them.
+/// branch alone. The default branch is `given` (`--default-branch`),
+/// when it is, and otherwise as git names it ([`default_branch`]).
+/// `branches` (`--branches`), when there are any, are taken over any
+/// filter, once each, with the default branch added when it is not among
+/// them.
 pub fn detect(
     root: &Path,
     forge: Forge,
@@ -460,8 +461,8 @@ fn push_remote(git: &Git) -> Option<String> {
 }
 
 /// Whether the remote at `url` is on `forge`: for GitHub, a URL whose
-/// host is `github.com`; for Forgejo, one with any other host. A local
-/// path is on neither.
+/// host is `github.com` or `ssh.github.com`; for Forgejo, one with any
+/// other host. A local path is on neither.
 fn on_forge(url: &str, forge: Forge) -> bool {
     let Some(host) = url_host(url) else {
         return false;
@@ -945,6 +946,7 @@ mod tests {
         }
         assert!(on_forge("git@github.com:o/p", Forge::Github));
         assert!(!on_forge("git@github.com:o/p", Forge::Forgejo));
+        assert!(on_forge("ssh://git@ssh.github.com:443/o/p", Forge::Github));
         assert!(on_forge("https://forge.example.org/o/p", Forge::Forgejo));
         assert!(!on_forge("https://forge.example.org/o/p", Forge::Github));
         assert!(!on_forge("../elsewhere.git", Forge::Forgejo));
