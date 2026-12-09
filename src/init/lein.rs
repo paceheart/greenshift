@@ -428,18 +428,14 @@ fn why_these_branches(push: &Push) -> String {
     let no_filter =
         "the repository's test workflows have no one push branch filter for init to copy";
     match &push.source {
-        Source::Copied {
-            path,
-            added,
-            guessed,
-        } => {
+        Source::Copied { path, added } => {
             let copied = format!(
                 "as {} does: init copied its push branch filter",
                 path.display()
             );
             match added {
                 None => copied,
-                Some(branch) if *guessed => format!(
+                Some(branch) if push.guessed() => format!(
                     "{copied}, and added {branch}, the default branch as far as init can tell \
                      (git could not name it), so that pushes there run and publish the history; \
                      edit `branches` below if {branch} is not the default branch"
@@ -450,12 +446,12 @@ fn why_these_branches(push: &Push) -> String {
                 ),
             }
         }
-        Source::DefaultBranch => format!("the default branch, as {no_filter}"),
-        Source::Fallback => format!(
+        Source::DefaultBranch if push.guessed() => format!(
             "taken for the default branch, which git could not name, as {no_filter}; \
              edit `branches` below if {} is not the default branch",
             push.listed()
         ),
+        Source::DefaultBranch => format!("the default branch, as {no_filter}"),
     }
 }
 
@@ -539,7 +535,7 @@ mod tests {
                 test_args: Some(&test_args),
                 push: &Push {
                     branches: vec!["main".into()],
-                    source: Source::Fallback,
+                    source: Source::DefaultBranch,
                     default: crate::init::push::DefaultBranch {
                         branch: "main".into(),
                         found: crate::init::push::Found::Guessed,

@@ -902,11 +902,12 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
                  origin/HEAD, and not just one of origin/main and origin/master), so the \
                  workflow takes {} for it and runs on pushes to {}; if that is not the default \
                  branch, run `git remote set-head origin --auto` and init again with --force, \
-                 or give --default-branch NAME, or edit `branches` in the workflow",
-                default.branch,
+                 or init again with --default-branch NAME and --force, or edit `branches` in \
+                 the workflow",
+                Tainted::raw(default.branch.as_str()),
                 default.source(),
                 init::push::FALLBACK,
-                push.listed()
+                Tainted::raw(push.listed())
             );
         } else {
             let hint = if default.found == init::push::Found::Given {
@@ -917,7 +918,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             };
             println!(
                 "greenshift: default branch: {} ({}){hint}",
-                default.branch,
+                Tainted::raw(default.branch.as_str()),
                 default.source()
             );
         }

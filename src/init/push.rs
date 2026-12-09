@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::Forge;
+use crate::tainted::Tainted;
 
 /// Where the pushed branches come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,17 +23,14 @@ pub enum Source {
     /// The `push` filter of the workflow at `path`, relative to the
     /// repository root, with the default branch added to it when it was
     /// not there (`added`), so that the publisher, which runs on pushes
-    /// to the default branch, runs; `guessed` when that branch is
-    /// [`FALLBACK`], as git names none.
+    /// to the default branch, runs.
     Copied {
         path: PathBuf,
         added: Option<String>,
-        guessed: bool,
     },
-    /// The default branch, as `--default-branch` or git names it.
+    /// The default branch ([`Push::default`]) alone, as there is no one
+    /// filter to copy.
     DefaultBranch,
-    /// [`FALLBACK`], as git names no default branch.
-    Fallback,
 }
 
 /// The branch taken as the default when git names none.
@@ -60,13 +58,17 @@ pub struct DefaultBranch {
 }
 
 impl DefaultBranch {
-    /// Where the branch comes from, as `init` says it: `from origin/HEAD`,
-    /// say.
+    /// Where the branch comes from, as `init` says it on the terminal:
+    /// `from origin/HEAD`, say, with a branch it names shown escaped
+    /// ([`Tainted`]).
     pub fn source(&self) -> String {
         match self.found {
             Found::Given => "from --default-branch".to_owned(),
             Found::OriginHead => "from origin/HEAD".to_owned(),
-            Found::OnlyOne => format!("from origin/{}, as there is no origin/HEAD", self.branch),
+            Found::OnlyOne => format!(
+                "from origin/{}, as there is no origin/HEAD",
+                Tainted::raw(self.branch.as_str())
+            ),
             Found::Guessed => "guessed".to_owned(),
         }
     }
@@ -183,7 +185,7 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&str>) -> Push {
             Some((path, branches))
         })
         .collect();
-    let found = match given {
+    let default = match given {
         Some(branch) => DefaultBranch {
             branch: branch.to_owned(),
             found: Found::Given,
@@ -193,34 +195,27 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&str>) -> Push {
             found: Found::Guessed,
         }),
     };
-    let guessed = found.found == Found::Guessed;
-    let default = found.branch.clone();
     if let Some((first, branches)) = filters.first() {
         if filters.iter().all(|(_, other)| other == branches) {
             let mut branches = branches.clone();
-            let added = (!branches.contains(&default)).then(|| {
-                branches.push(default.clone());
-                default
+            let added = (!branches.contains(&default.branch)).then(|| {
+                branches.push(default.branch.clone());
+                default.branch.clone()
             });
             return Push {
                 branches,
                 source: Source::Copied {
                     path: first.clone(),
                     added,
-                    guessed,
                 },
-                default: found,
+                default,
             };
         }
     }
     Push {
-        branches: vec![default],
-        source: if guessed {
-            Source::Fallback
-        } else {
-            Source::DefaultBranch
-        },
-        default: found,
+        branches: vec![default.branch.clone()],
+        source: Source::DefaultBranch,
+        default,
     }
 }
 
@@ -621,7 +616,7 @@ mod tests {
     fn branches_go_into_yaml_and_prose_as_they_are() {
         let push = Push {
             branches: vec!["main".into(), "it's".into(), "v*".into()],
-            source: Source::Fallback,
+            source: Source::DefaultBranch,
             default: DefaultBranch {
                 branch: "main".into(),
                 found: Found::Guessed,
