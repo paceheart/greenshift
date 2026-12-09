@@ -2016,6 +2016,93 @@ fn default_branch_given_where_git_names_none_is_no_guess() {
     );
 }
 
+/// A clone whose `origin` is a GitHub mirror with `origin/HEAD` naming
+/// `agent/first-draft`, and with a second remote, `name` at `url`, whose
+/// HEAD names `head`.
+fn mirror_clone_with_remote(name: &str, url: &str, head: &str) -> tempfile::TempDir {
+    let dir = clone_whose_origin_head_names("agent/first-draft");
+    git_in(
+        dir.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/example-org/mirror.git",
+        ],
+    );
+    git_in(dir.path(), &["remote", "add", name, url]);
+    git_in(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            &format!("refs/remotes/{name}/HEAD"),
+            &format!("refs/remotes/{name}/{head}"),
+        ],
+    );
+    dir
+}
+
+/// #95: a mirror `origin` whose HEAD names another branch loses to the
+/// remote on the `--ci` forge, and else to the branch's push remote.
+#[test]
+fn the_remote_on_the_ci_forge_or_the_push_remote_names_the_default_branch() {
+    // A Forgejo remote beside a GitHub mirror: --ci forgejo takes the
+    // Forgejo remote's HEAD, --ci github the mirror's.
+    let forge_url = "https://forge.example.org/team/project.git";
+    let dir = mirror_clone_with_remote("forge", forge_url, "main");
+    let stdout = init_stdout(dir.path(), &forgejo_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!("greenshift: default branch: main (from forge/HEAD, the remote on the --ci forge){HINT}")
+    );
+    assert_eq!(
+        yaml(&dir.path().join(FORGEJO_WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["main"])
+    );
+    let dir = mirror_clone_with_remote("forge", forge_url, "main");
+    let stdout = init_stdout(dir.path(), &ci_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!("greenshift: default branch: agent/first-draft (from origin/HEAD){HINT}")
+    );
+    // With no remote on the forge, the branch's push remote is taken
+    // over origin.
+    let dir = mirror_clone_with_remote("upstream", "../elsewhere.git", "trunk");
+    git_in(dir.path(), &["config", "remote.pushDefault", "upstream"]);
+    let stdout = init_stdout(dir.path(), &forgejo_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!(
+            "greenshift: default branch: trunk (from upstream/HEAD, the branch's push remote){HINT}"
+        )
+    );
+    // The remote on the forge comes first, push remote or not; with no
+    // HEAD there, the one of its main and master there is.
+    let dir = mirror_clone_with_remote("upstream", "../elsewhere.git", "trunk");
+    git_in(dir.path(), &["config", "remote.pushDefault", "upstream"]);
+    git_in(dir.path(), &["remote", "add", "forge", forge_url]);
+    git_in(
+        dir.path(),
+        &["commit", "--quiet", "--allow-empty", "-m", "first"],
+    );
+    git_in(
+        dir.path(),
+        &["update-ref", "refs/remotes/forge/develop", "HEAD"],
+    );
+    git_in(
+        dir.path(),
+        &["update-ref", "refs/remotes/forge/master", "HEAD"],
+    );
+    let stdout = init_stdout(dir.path(), &forgejo_args());
+    assert_eq!(
+        default_branch_line(&stdout),
+        format!(
+            "greenshift: default branch: master (from forge/master, the remote on the --ci \
+             forge, as there is no forge/HEAD){HINT}"
+        )
+    );
+}
+
 #[test]
 fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
     // vaelii's test.yml, in short, and a release workflow that is not a
@@ -2075,6 +2162,317 @@ fn pushes_run_on_the_branches_the_test_workflow_filters_pushes_to() {
             yaml(&path)["on"]["push"]["branches"],
             serde_json::json!(["main", "release/**"]),
             "{forge}"
+        );
+    }
+}
+
+/// #97: `--branches` sets the branches pushes run on, over a copied
+/// filter, and the header asks for it again, so that init run again with
+/// the same flags writes the same workflow.
+#[test]
+fn branches_set_the_pushed_branches_and_the_header_asks_for_them_again() {
+    let again = "# Give it the same --branches too, or the new workflow goes without it.\n";
+    for (args, path, dir_name) in [
+        (&ci_args()[..], WORKFLOW, ".github"),
+        (&forgejo_args()[..], FORGEJO_WORKFLOW, ".forgejo"),
+    ] {
+        let dir = clone_whose_origin_head_names("trunk");
+        let workflows = dir.path().join(dir_name).join("workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(
+            workflows.join("test.yml"),
+            "on:\n  push:\n    branches: [main, develop]\njobs: {}\n",
+        )
+        .unwrap();
+        let flags = [
+            args,
+            &["--branches", "develop", "--branches", "release-next"],
+        ]
+        .concat();
+        let stdout = init_stdout(dir.path(), &flags);
+        assert_eq!(
+            default_branch_line(&stdout),
+            format!("greenshift: default branch: trunk (from origin/HEAD){HINT}")
+        );
+        assert_eq!(
+            yaml(&dir.path().join(path))["on"]["push"]["branches"],
+            serde_json::json!(["develop", "release-next", "trunk"]),
+            "{args:?}"
+        );
+        let text = read(dir.path(), path);
+        assert!(text.contains(again), "{text}");
+        assert!(
+            text.replace("\n# ", " ").contains(
+                "It runs on pushes to develop, release-next and trunk (from --branches, and \
+                 added trunk, the default branch, so that pushes there run and publish the \
+                 history)"
+            ),
+            "{text}"
+        );
+        // The same flags again: nothing to change.
+        init(dir.path(), &flags)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("nothing to change"));
+        // With --default-branch, both are asked for; a branch given twice
+        // is listed once, and the default branch among them stays put.
+        let dir = clone_whose_origin_head_names("trunk");
+        let flags = [
+            args,
+            &[
+                "--branches",
+                "main",
+                "--branches",
+                "develop",
+                "--branches",
+                "main",
+                "--default-branch",
+                "main",
+            ],
+        ]
+        .concat();
+        init_stdout(dir.path(), &flags);
+        assert_eq!(
+            yaml(&dir.path().join(path))["on"]["push"]["branches"],
+            serde_json::json!(["main", "develop"]),
+            "{args:?}"
+        );
+        let text = read(dir.path(), path);
+        assert!(
+            text.contains(
+                "# Give it the same --default-branch and --branches too, or the new workflow\n# \
+                 goes without them.\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.replace("\n# ", " ")
+                .contains("It runs on pushes to main and develop (from --branches)"),
+            "{text}"
+        );
+        init(dir.path(), &flags)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("nothing to change"));
+    }
+    // It needs --ci, and names that can go into the workflow.
+    let dir = project(VAELII);
+    for bad in [
+        &["--branches", "main"][..],
+        &[&ci_args()[..], &["--branches", ""]].concat(),
+        &[&ci_args()[..], &["--branches", "two words"]].concat(),
+    ] {
+        init(dir.path(), bad).assert().code(2);
+    }
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+    assert!(!dir.path().join(".github").exists());
+}
+
+/// #104: a branch name that GitHub or Forgejo would read in `branches`
+/// as filter syntax (a leading `!`, or a pattern character) would match
+/// other branches than the one it names, or none: it is refused, from
+/// the command line and from git, with the reason said.
+#[test]
+fn a_branch_name_with_filter_syntax_is_refused_with_the_reason() {
+    let reason = "GitHub and Forgejo read in a push branch filter as pattern syntax";
+    let dir = project(VAELII);
+    for (flag, name) in [
+        ("--default-branch", "!main"),
+        ("--default-branch", "v*"),
+        ("--default-branch", "what?"),
+        ("--branches", "fix+more"),
+        ("--branches", "rel[1]"),
+        ("--branches", "rel]"),
+        ("--branches", r"a\b"),
+    ] {
+        init(dir.path(), &[&ci_args()[..], &[flag, name]].concat())
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(reason));
+    }
+    assert_eq!(read(dir.path(), "project.clj"), VAELII);
+    assert!(!dir.path().join(".github").exists());
+    // A `!` or `+` within a name is a plain character.
+    let dir = project(VAELII);
+    init_stdout(
+        dir.path(),
+        &[
+            &ci_args()[..],
+            &["--default-branch", "wow!", "--branches", "c"],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["c", "wow!"])
+    );
+    // A remote HEAD naming such a branch is not taken, and init says why.
+    for head in ["!main", "+hotfix"] {
+        let dir = clone_whose_origin_head_names(head);
+        let stdout = init_stdout(dir.path(), &ci_args());
+        assert!(
+            stdout.contains(&format!(
+                "greenshift: note: origin/HEAD names {head}, which {reason}, not as that \
+                 branch alone, so init does not take it for the default branch"
+            )),
+            "{head}: {stdout}"
+        );
+        let line = default_branch_line(&stdout);
+        assert!(
+            line.starts_with("greenshift: default branch: main (guessed)"),
+            "{head}: {stdout}"
+        );
+        // origin/HEAD is there, refused: the guess does not say it is not.
+        assert!(!line.contains("no origin/HEAD"), "{head}: {line}");
+        assert!(
+            line.contains("git names no default branch init can take here (see the note above)"),
+            "{head}: {line}"
+        );
+        // Nor does the header say git could not name one.
+        let header = read(dir.path(), WORKFLOW).replace("\n# ", " ");
+        assert!(!header.contains("could not name"), "{head}: {header}");
+        assert!(
+            header.contains("taken for the default branch, which git named none init can take, as"),
+            "{head}: {header}"
+        );
+        assert_eq!(
+            yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+            serde_json::json!(["main"]),
+            "{head}"
+        );
+    }
+    // A test workflow's filter holds patterns, and is copied as it is.
+    let dir = clone_whose_origin_head_names("main");
+    let workflows = dir.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("test.yml"),
+        "on:\n  push:\n    branches: [main, 'release/**', '!release/old']\njobs: {}\n",
+    )
+    .unwrap();
+    init_stdout(dir.path(), &ci_args());
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["main", "release/**", "!release/old"])
+    );
+}
+
+/// A remote HEAD naming a branch `branch_ok` refuses for a reason other
+/// than filter syntax (here, `@`, which git allows but init does not, as
+/// the header could take it for a placeholder) is refused the same way:
+/// init says why, on its own line, and the guess does not say there is
+/// no such HEAD when there is one, just an unusable one.
+#[test]
+fn a_remote_head_naming_an_otherwise_unusable_branch_is_refused_with_the_reason() {
+    let dir = clone_whose_origin_head_names("rel@1");
+    let stdout = init_stdout(dir.path(), &ci_args());
+    assert!(
+        stdout.contains(
+            "greenshift: note: origin/HEAD names rel@1, which cannot go into the workflow as \
+             it is (not 1 to 255 bytes, or with whitespace, `@`, a control character, U+FEFF, \
+             U+FFFE or U+FFFF), so init does not take it for the default branch"
+        ),
+        "{stdout}"
+    );
+    let line = default_branch_line(&stdout);
+    assert!(
+        line.starts_with("greenshift: default branch: main (guessed)"),
+        "{line}"
+    );
+    // origin/HEAD is there, refused: the guess does not say it is not.
+    assert!(!line.contains("no origin/HEAD"), "{line}");
+    assert!(line.contains("(see the note above)"), "{line}");
+    assert_eq!(
+        yaml(&dir.path().join(WORKFLOW))["on"]["push"]["branches"],
+        serde_json::json!(["main"])
+    );
+    // With --branches, the header does not say git could not name it.
+    let dir = clone_whose_origin_head_names("rel@1");
+    init_stdout(
+        dir.path(),
+        &[&ci_args()[..], &["--branches", "develop"]].concat(),
+    );
+    let header = read(dir.path(), WORKFLOW).replace("\n# ", " ");
+    assert!(!header.contains("could not name"), "{header}");
+    assert!(
+        header
+            .contains("the default branch as far as init can tell (git named none init can take)"),
+        "{header}"
+    );
+}
+
+/// When more than one remote's `HEAD` is refused, init notes each on its
+/// own line, and the guess's parenthetical points at all of them, not
+/// just the one.
+#[test]
+fn two_refused_remote_heads_are_both_noted_and_the_guess_says_notes_plural() {
+    let dir = project(VAELII);
+    git_in(dir.path(), &["init", "--quiet"]);
+    git_in(
+        dir.path(),
+        &["remote", "add", "upstream", "../elsewhere.git"],
+    );
+    git_in(dir.path(), &["config", "remote.pushDefault", "upstream"]);
+    git_in(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/!main",
+        ],
+    );
+    git_in(
+        dir.path(),
+        &[
+            "symbolic-ref",
+            "refs/remotes/upstream/HEAD",
+            "refs/remotes/upstream/!also",
+        ],
+    );
+    let stdout = init_stdout(dir.path(), &ci_args());
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.contains("which GitHub and Forgejo read"))
+            .count(),
+        2,
+        "{stdout}"
+    );
+    let line = default_branch_line(&stdout);
+    assert!(line.contains("(see the notes above)"), "{line}");
+    assert!(!line.contains("(see the note above)"), "{line}");
+}
+
+/// #96: a test workflow with no push branch filter runs on every branch,
+/// so another one's filter is not the project's CI's and is not copied.
+#[test]
+fn a_test_workflow_with_no_branch_filter_keeps_another_ones_from_being_copied() {
+    for unfiltered in [
+        "name: tests\non: [push, pull_request, workflow_dispatch]\njobs: {}\n",
+        "on:\n  push:\n  pull_request:\njobs: {}\n",
+        "on: push\njobs: {}\n",
+    ] {
+        let dir = project(VAELII);
+        let workflows = dir.path().join(".github/workflows");
+        std::fs::create_dir_all(&workflows).unwrap();
+        std::fs::write(workflows.join("test.yml"), unfiltered).unwrap();
+        // Its `name:` has no `test` in it: the file name is what counts.
+        std::fs::write(
+            workflows.join("ci.yml"),
+            "name: Report probe\non:\n  push:\n    branches: [main, stale-pin]\njobs: {}\n",
+        )
+        .unwrap();
+        let (workflow, text) = written(dir.path(), "github");
+        assert_eq!(
+            workflow["on"]["push"]["branches"],
+            serde_json::json!(["main"]),
+            "{unfiltered}"
+        );
+        assert!(
+            text.contains(
+                "as the repository's test workflows have no one push branch filter for init to copy"
+            ),
+            "{text}"
         );
     }
 }

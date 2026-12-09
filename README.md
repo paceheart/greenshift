@@ -754,7 +754,8 @@ greenshift init lein [--force] [--project-dir DIR]
                      [--ci [github|forgejo] --release TAG --sha256 HEX
                       [--runs-on LABEL] [--java-version VERSION]
                       [--setup CMD] [--test-args-file FILE]
-                      [--timeout-minutes MINUTES] [--default-branch NAME]]
+                      [--timeout-minutes MINUTES] [--default-branch NAME]
+                      [--branches NAME]...]
 ```
 
 `init lein` sets a Leiningen project up for `greenshift run lein`. Run it
@@ -787,23 +788,44 @@ and commit what it changes:
   `paths-ignore` filter beside it: every push to those branches runs it,
   whatever the push changes. A test workflow is one in the forge's
   workflow directory (on Forgejo, any of `.forgejo/workflows`,
-  `.gitea/workflows` and `.github/workflows`) whose name has `test` in
-  it (not counting `latest`, `attest`, `contest`, `protest` or `detest`)
-  or is `ci`; `init` copies its `on.push.branches` list when every
-  such workflow that has one has the same, adding the default branch
-  when the list lacks it, as only the publisher's runs there publish
-  canonical history. The default branch is the one `--default-branch`
-  names, else the one `origin/HEAD` names, else the one of `origin/main`
-  and `origin/master` the clone has, if it has just one, or else `main`.
+  `.gitea/workflows` and `.github/workflows`) whose file name, less
+  `.yml` or `.yaml`, has `test` in it (not counting `latest`, `attest`,
+  `contest`, `protest` or `detest`) or is `ci`, whatever its `name:`;
+  `init` copies their `on.push.branches` list when every such workflow
+  has one and all have the same. A test workflow with no such list
+  (`on: [push, pull_request]`, say) may run on pushes to every branch,
+  and then `init` copies none and takes the default branch alone. A
+  copied list gets the default branch added when it lacks it, as only
+  the publisher's runs there publish canonical history. The default
+  branch is the one `--default-branch` names, else the one a remote's
+  `HEAD` names (`origin/HEAD`, say), else the one of the remote's `main`
+  and `master` the clone has, if it has just one, or else `main`. The
+  remotes are tried in turn: the one on the `--ci` forge (for `github`,
+  a remote whose URL's host is `github.com` or `ssh.github.com`; for
+  `forgejo`, one with any other host), taking the current branch's
+  push remote or `origin` when more than one is; then the current
+  branch's push remote; then `origin`. So a clone whose `origin` is a
+  GitHub mirror and whose `forgejo` remote is the forge takes the
+  default branch from `forgejo/HEAD` for `--ci forgejo`.
   `init` says on stdout which it took and where from, on a line that
-  begins `greenshift: default branch: main (from origin/HEAD)` and, when
+  begins `greenshift: default branch: main (from origin/HEAD)` (or
+  `(from forgejo/HEAD, the remote on the --ci forge)`) and, when
   git named the branch, goes on to suggest `--default-branch NAME` with
-  `--force`; it says `(guessed)` when it fell back to `main`. A clone
-  whose `origin` is a mirror may have an `origin/HEAD` that is not the
-  forge's default branch: give `--default-branch` then. The workflow's
+  `--force`; it says `(guessed)` when it fell back to `main`. A remote
+  whose `HEAD` is not the forge's default branch, a mirror's say, calls
+  for `--default-branch`. `--branches NAME`, given once for each
+  branch, sets the branches instead of any copied list, each listed once,
+  with the default branch added when they lack it. A branch name may
+  not begin with `!` or hold `*`, `?`, `[`, `]`, `+` or `\`, which
+  GitHub and Forgejo read in a push branch filter as pattern syntax, so
+  that it would not match that branch alone: `init` refuses such a name
+  in `--default-branch` or `--branches` (exit 2), and takes none from a
+  remote's `HEAD`, saying why on stdout. A copied list is patterns
+  already, and is copied as it is. The workflow's
   header says which branches it chose and why, and asks for the same
-  `--default-branch` when init runs again; to change them, edit
-  `branches`.
+  `--default-branch` and `--branches` when init runs again; to change
+  the branches, run init again with `--branches` and `--force` rather
+  than editing `branches`, which the next run would replace.
   The test job stops after `--timeout-minutes` (default 120), not the
   forge's own limit, and on GitHub runs one at a time on each branch: a push
   cancels the run still going on its branch, but on the default branch,
@@ -876,8 +898,9 @@ and commit what it changes:
   is the workflow for such a setup.
 
   Running `init` again to pin a new release needs the same
-  `--default-branch`, `--setup`, `--project-dir`, `--test-args-file` and
-  `--timeout-minutes`, as the workflow's header says.
+  `--default-branch`, `--branches`, `--setup`, `--project-dir`,
+  `--test-args-file` and `--timeout-minutes`, as the workflow's header
+  says; with them, an unchanged release writes the same workflow.
 
 - **`.gitignore`**, with or without `--ci`: it adds `.greenshift/` as
   `init nextest` does (see **Set up a repo**), in the repository's root,

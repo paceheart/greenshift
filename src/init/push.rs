@@ -1,10 +1,11 @@
 //! The branches a workflow `init lein --ci` writes runs on for pushes: the
-//! `push` branch filter of the repository's own test workflow, when it has
-//! one, and otherwise the default branch alone, so that the whole-suite
-//! run goes to no more branches than the project's own CI. A copied
-//! filter gets the default branch added when it lacks it, as only the
-//! publisher's runs there publish canonical history. Only the branches
-//! are copied, not a `paths` or `paths-ignore` filter beside them.
+//! `push` branch filter of the repository's own test workflows, when each
+//! has the same one, and otherwise the default branch alone, so that the
+//! whole-suite run goes to no more branches than the project's own CI. A
+//! copied filter gets the default branch added when it lacks it, as only
+//! the publisher's runs there publish canonical history. Only the
+//! branches are copied, not a `paths` or `paths-ignore` filter beside
+//! them.
 //!
 //! The repository's workflows are read, never run or changed, by a small
 //! reader of the one shape a branch filter takes ([`push_branches`]):
@@ -25,6 +26,9 @@ pub enum Source {
     /// added to it when it was not there (`added`), so that the
     /// publisher, which runs on pushes to the default branch, runs.
     Copied { path: PathBuf, added: bool },
+    /// The branches `--branches` gives, with the default branch
+    /// ([`Push::default`]) added to them when it was not there (`added`).
+    Given { added: bool },
     /// The default branch ([`Push::default`]) alone, as there is no one
     /// filter to copy.
     DefaultBranch,
@@ -38,13 +42,48 @@ pub const FALLBACK: &str = "main";
 pub enum Found {
     /// `--default-branch`.
     Given,
-    /// `origin/HEAD`.
-    OriginHead,
-    /// The one of `origin/main` and `origin/master` there is, as there is
-    /// no `origin/HEAD`.
-    OnlyOne,
-    /// None: [`FALLBACK`], as git names no default branch.
-    Guessed,
+    /// The remote's `HEAD`, `origin/HEAD` say.
+    RemoteHead(Remote),
+    /// The one of the remote's `main` and `master` there is, as there is
+    /// no `HEAD` for it.
+    OnlyOne(Remote),
+    /// None: [`FALLBACK`], as git names no default branch init can take;
+    /// `remote` is the one init would have taken it from first.
+    Guessed { remote: String },
+}
+
+/// A remote the default branch is taken from, and why that one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Remote {
+    pub name: String,
+    pub why: Why,
+}
+
+/// Why a remote is the one the default branch is taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// Its URL is on the `--ci` forge ([`on_forge`]).
+    Forge,
+    /// It is the current branch's push remote.
+    Push,
+    /// It is `origin`, as no remote is on the forge or is the push
+    /// remote.
+    Origin,
+}
+
+impl Remote {
+    /// Why the remote was taken, as `init` says it after its name: nothing
+    /// for `origin`, which needs no reason.
+    fn why(&self) -> &'static str {
+        if self.name == "origin" {
+            return "";
+        }
+        match self.why {
+            Why::Forge => ", the remote on the --ci forge",
+            Why::Push => ", the branch's push remote",
+            Why::Origin => "",
+        }
+    }
 }
 
 /// The default branch, and where it comes from.
@@ -52,21 +91,33 @@ pub enum Found {
 pub struct DefaultBranch {
     pub branch: String,
     pub found: Found,
+    /// What init said no to on the way, for it to say on the terminal:
+    /// a remote's `HEAD` naming a branch with filter syntax, say
+    /// ([`filter_syntax`]).
+    pub refused: Vec<String>,
 }
 
 impl DefaultBranch {
     /// Where the branch comes from, as `init` says it on the terminal:
-    /// `from origin/HEAD`, say, with a branch it names shown escaped
+    /// `from origin/HEAD`, say, with the names it holds shown escaped
     /// ([`Tainted`]).
     pub fn source(&self) -> String {
-        match self.found {
+        match &self.found {
             Found::Given => "from --default-branch".to_owned(),
-            Found::OriginHead => "from origin/HEAD".to_owned(),
-            Found::OnlyOne => format!(
-                "from origin/{}, as there is no origin/HEAD",
-                Tainted::raw(self.branch.as_str())
+            Found::RemoteHead(remote) => format!(
+                "from {}/HEAD{}",
+                Tainted::raw(remote.name.as_str()),
+                remote.why()
             ),
-            Found::Guessed => "guessed".to_owned(),
+            Found::OnlyOne(remote) => {
+                let name = Tainted::raw(remote.name.as_str());
+                format!(
+                    "from {name}/{}{}, as there is no {name}/HEAD",
+                    Tainted::raw(self.branch.as_str()),
+                    remote.why()
+                )
+            }
+            Found::Guessed { .. } => "guessed".to_owned(),
         }
     }
 }
@@ -96,7 +147,7 @@ impl Push {
     /// Whether the default branch among the branches is [`FALLBACK`],
     /// taken for it as git names none.
     pub fn guessed(&self) -> bool {
-        self.default.found == Found::Guessed
+        matches!(self.default.found, Found::Guessed { .. })
     }
 
     /// The branches as a sentence names them: `a`, `a and b`, `a, b and c`.
@@ -154,12 +205,21 @@ fn is_test_workflow(name: &str) -> bool {
 
 /// The branches the workflow `init` writes for `forge` under `root` runs
 /// on for pushes: the filter of the repository's test workflows
-/// ([`is_test_workflow`], in [`workflows_dirs`]) when every one with a
-/// filter has the same, read through no symlink, with the default branch
-/// added when it is not in it; otherwise the default branch alone. The
-/// default branch is `given` (`--default-branch`), when it is, and
-/// otherwise as git names it ([`default_branch`]), or [`FALLBACK`].
-pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
+/// ([`is_test_workflow`], in [`workflows_dirs`]) when every one has a
+/// filter, read through no symlink, and all have the same, with the
+/// default branch added when it is not in it; otherwise, and so when a
+/// test workflow has no filter and may run on every branch, the default
+/// branch alone. The default branch is `given` (`--default-branch`),
+/// when it is, and otherwise as git names it ([`default_branch`]).
+/// `branches` (`--branches`), when there are any, are taken over any
+/// filter, once each, with the default branch added when it is not among
+/// them.
+pub fn detect(
+    root: &Path,
+    forge: Forge,
+    given: Option<&BranchName>,
+    branches: &[BranchName],
+) -> Push {
     let mut paths: Vec<PathBuf> = Vec::new();
     for dir in workflows_dirs(forge) {
         let mut names: Vec<String> = std::fs::read_dir(root.join(dir))
@@ -173,27 +233,49 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
         names.sort();
         paths.extend(names.into_iter().map(|name| Path::new(dir).join(name)));
     }
-    let filters: Vec<(PathBuf, Vec<String>)> = paths
+    // A test workflow with no filter this reader follows may run on
+    // pushes to every branch: then no filter is the project's CI's.
+    let filters: Vec<(PathBuf, Option<Vec<String>>)> = paths
         .into_iter()
-        .filter_map(|path| {
-            let bytes = super::read_existing(root, &path).ok()??;
-            let text = String::from_utf8(bytes).ok()?;
-            let branches = push_branches(&text)?;
-            Some((path, branches))
+        .map(|path| {
+            let branches = super::read_existing(root, &path)
+                .ok()
+                .flatten()
+                .and_then(|bytes| String::from_utf8(bytes).ok())
+                .and_then(|text| push_branches(&text));
+            (path, branches)
         })
         .collect();
     let default = match given {
         Some(branch) => DefaultBranch {
             branch: branch.as_str().to_owned(),
             found: Found::Given,
+            refused: Vec::new(),
         },
-        None => default_branch(root).unwrap_or_else(|| DefaultBranch {
-            branch: FALLBACK.to_owned(),
-            found: Found::Guessed,
-        }),
+        None => default_branch(root, forge),
     };
-    if let Some((first, branches)) = filters.first() {
-        if filters.iter().all(|(_, other)| other == branches) {
+    if !branches.is_empty() {
+        let mut listed: Vec<String> = Vec::new();
+        for branch in branches {
+            if !listed.iter().any(|b| b == branch.as_str()) {
+                listed.push(branch.as_str().to_owned());
+            }
+        }
+        let added = !listed.contains(&default.branch);
+        if added {
+            listed.push(default.branch.clone());
+        }
+        return Push {
+            branches: listed,
+            source: Source::Given { added },
+            default,
+        };
+    }
+    if let Some((first, Some(branches))) = filters.first() {
+        if filters
+            .iter()
+            .all(|(_, other)| other.as_ref() == Some(branches))
+        {
             let mut branches = branches.clone();
             let added = !branches.contains(&default.branch);
             if added {
@@ -216,16 +298,239 @@ pub fn detect(root: &Path, forge: Forge, given: Option<&BranchName>) -> Push {
     }
 }
 
-/// The default branch of the repository at `root`, as its `origin/HEAD`
-/// names it, or else the one of `origin/main` and `origin/master` there
-/// is, when there is exactly one, if git can say, with which it was. Git runs with no
-/// inherited `GIT_*` variable and finds no repository above `root`; a
-/// branch whose name could not go into the workflow as it is counts as
-/// none.
-fn default_branch(root: &Path) -> Option<DefaultBranch> {
-    let root = std::path::absolute(root).ok()?;
-    let ceiling = std::env::join_paths([root.parent()?]).ok()?;
-    let git = |args: &[&str]| -> Option<String> {
+/// The default branch of the repository at `root`, as git names it for
+/// the first remote of [`remotes`] it can: the remote's `HEAD`, or else
+/// the one of its `main` and `master` there is, when there is exactly
+/// one; else [`FALLBACK`], guessed. Git runs with no inherited `GIT_*`
+/// variable and finds no repository above `root`; a branch whose name
+/// could not go into the workflow as it is counts as none.
+fn default_branch(root: &Path, forge: Forge) -> DefaultBranch {
+    let git = Git::at(root);
+    let remotes = git
+        .as_ref()
+        .map(|git| remotes(git, forge))
+        .unwrap_or_default();
+    let mut refused = Vec::new();
+    let first = remotes
+        .first()
+        .map_or_else(|| "origin".to_owned(), |remote| remote.name.clone());
+    if let Some(git) = git {
+        for remote in remotes {
+            if let Some(found) = remote_default(&git, remote, &mut refused) {
+                return DefaultBranch { refused, ..found };
+            }
+        }
+    }
+    DefaultBranch {
+        branch: FALLBACK.to_owned(),
+        found: Found::Guessed { remote: first },
+        refused,
+    }
+}
+
+/// The default branch the remote names: its `HEAD`, or else the one of
+/// its `main` and `master` there is. A `HEAD` naming a branch that
+/// cannot go into the workflow ([`branch_ok`]) or that GitHub or Forgejo
+/// would read as filter syntax ([`filter_syntax`]) is none, and is said
+/// in `refused`.
+fn remote_default(git: &Git, remote: Remote, refused: &mut Vec<String>) -> Option<DefaultBranch> {
+    let name = remote.name.clone();
+    let prefix = format!("{name}/");
+    let head = git.run(&[
+        "symbolic-ref",
+        "--quiet",
+        "--short",
+        &format!("refs/remotes/{}/HEAD", remote.name),
+    ]);
+    let (branch, found) = match head {
+        Some(text) => (
+            text.trim_end_matches('\n')
+                .strip_prefix(prefix.as_str())?
+                .to_owned(),
+            Found::RemoteHead(remote),
+        ),
+        None => {
+            // A repository pushed from a local one has no HEAD for its
+            // remote; its default branch is most often the one of these
+            // it has.
+            let refs = format!("refs/remotes/{}/", remote.name);
+            let wanted = [format!("{refs}main"), format!("{refs}master")];
+            let text = git.run(&[
+                "for-each-ref",
+                "--format=%(refname)",
+                &wanted[0],
+                &wanted[1],
+            ])?;
+            let found: Vec<&str> = text
+                .lines()
+                .filter(|r| wanted.iter().any(|w| w == r))
+                .collect();
+            match found.as_slice() {
+                [one] => (
+                    one.strip_prefix(refs.as_str())?.to_owned(),
+                    Found::OnlyOne(remote),
+                ),
+                _ => return None,
+            }
+        }
+    };
+    if !branch_ok(&branch) {
+        refused.push(format!(
+            "{}/HEAD names {}, which cannot go into the workflow as it is ({BRANCH_UNUSABLE}), \
+             so init does not take it for the default branch",
+            Tainted::raw(name.as_str()),
+            Tainted::raw(branch.as_str())
+        ));
+        return None;
+    }
+    if filter_syntax(&branch) {
+        refused.push(format!(
+            "{}/HEAD names {}, which {FILTER_SYNTAX}, not as that branch alone, so init does not \
+             take it for the default branch",
+            Tainted::raw(name.as_str()),
+            Tainted::raw(branch.as_str())
+        ));
+        return None;
+    }
+    Some(DefaultBranch {
+        branch,
+        found,
+        refused: Vec::new(),
+    })
+}
+
+/// What [`branch_ok`] refuses, as init says it.
+const BRANCH_UNUSABLE: &str =
+    "not 1 to 255 bytes, or with whitespace, `@`, a control character, U+FEFF, U+FFFE or U+FFFF";
+
+/// What [`filter_syntax`] finds, as init says it.
+const FILTER_SYNTAX: &str = "GitHub and Forgejo read in a push branch filter as pattern syntax";
+
+/// Whether GitHub or Forgejo would read `name` in `on.push.branches` as
+/// filter pattern syntax rather than as the one branch it names: a
+/// leading `!`, which negates, or one of `*`, `?`, `[`, `]` and `+`, or
+/// `\`, which escapes one (git allows none of `* ? [ \` in a branch).
+fn filter_syntax(name: &str) -> bool {
+    name.starts_with('!') || name.contains(['*', '?', '[', ']', '+', '\\'])
+}
+
+/// The remotes the default branch is taken from, in the order they are
+/// tried: the one on the `--ci` forge ([`on_forge`]) that is the current
+/// branch's push remote, or `origin`, or the only one; then the push
+/// remote; then `origin`.
+fn remotes(git: &Git, forge: Forge) -> Vec<Remote> {
+    let names: Vec<String> = git
+        .run(&["remote"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let push = push_remote(git).filter(|push| names.contains(push));
+    let on: Vec<&String> = names
+        .iter()
+        .filter(|name| {
+            git.run(&["remote", "get-url", name])
+                .is_some_and(|url| on_forge(url.trim_end_matches('\n'), forge))
+        })
+        .collect();
+    let mut wanted: Vec<Remote> = Vec::new();
+    let mut want = |name: &str, why: Why| {
+        if !wanted.iter().any(|remote| remote.name == name) {
+            wanted.push(Remote {
+                name: name.to_owned(),
+                why,
+            });
+        }
+    };
+    for name in [push.as_deref(), Some("origin")].into_iter().flatten() {
+        if on.iter().any(|on| on.as_str() == name) {
+            want(name, Why::Forge);
+        }
+    }
+    if let [only] = on.as_slice() {
+        want(only, Why::Forge);
+    }
+    if let Some(push) = &push {
+        want(push, Why::Push);
+    }
+    want("origin", Why::Origin);
+    wanted
+}
+
+/// The current branch's push remote, as git takes it: its `pushRemote`,
+/// else `remote.pushDefault`, else its `remote`.
+fn push_remote(git: &Git) -> Option<String> {
+    let branch = git.run(&["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    let branch = branch.as_deref().map(|b| b.trim_end_matches('\n'));
+    let config = |key: &str| {
+        git.run(&["config", "--get", key])
+            .map(|value| value.trim_end_matches('\n').to_owned())
+    };
+    branch
+        .and_then(|b| config(&format!("branch.{b}.pushRemote")))
+        .or_else(|| config("remote.pushDefault"))
+        .or_else(|| branch.and_then(|b| config(&format!("branch.{b}.remote"))))
+}
+
+/// Whether the remote at `url` is on `forge`: for GitHub, a URL whose
+/// host is `github.com` or `ssh.github.com`; for Forgejo, one with any
+/// other host. A local path is on neither.
+fn on_forge(url: &str, forge: Forge) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    let github = matches!(host.as_str(), "github.com" | "ssh.github.com");
+    match forge {
+        Forge::Github => github,
+        Forge::Forgejo => !github,
+    }
+}
+
+/// The host of a remote URL, lowercased: `HOST` in
+/// `SCHEME://[USER@]HOST[:PORT]/PATH` or `[USER@]HOST:PATH`; `None` for a
+/// `file://` URL or a local path.
+fn url_host(url: &str) -> Option<String> {
+    let authority = match url.split_once("://") {
+        Some((scheme, rest)) => {
+            if scheme.eq_ignore_ascii_case("file") {
+                return None;
+            }
+            let authority = rest.split('/').next()?;
+            let host = authority
+                .rsplit_once('@')
+                .map_or(authority, |(_, host)| host);
+            match host.strip_prefix('[') {
+                Some(bracketed) => bracketed.split(']').next()?,
+                None => host.split(':').next()?,
+            }
+        }
+        None => {
+            let (before, _) = url.split_once(':')?;
+            if before.contains('/') {
+                return None;
+            }
+            before.rsplit_once('@').map_or(before, |(_, host)| host)
+        }
+    };
+    (!authority.is_empty()).then(|| authority.to_ascii_lowercase())
+}
+
+/// Git, run in a repository's root with no inherited `GIT_*` variable
+/// and finding no repository above it.
+struct Git {
+    root: PathBuf,
+    ceiling: std::ffi::OsString,
+}
+
+impl Git {
+    fn at(root: &Path) -> Option<Git> {
+        let root = std::path::absolute(root).ok()?;
+        let ceiling = std::env::join_paths([root.parent()?]).ok()?;
+        Some(Git { root, ceiling })
+    }
+
+    /// What git writes on stdout for `args`, when it succeeds.
+    fn run(&self, args: &[&str]) -> Option<String> {
         let mut git = Command::new("git");
         for (key, _) in std::env::vars_os() {
             if key
@@ -237,9 +542,9 @@ fn default_branch(root: &Path) -> Option<DefaultBranch> {
             }
         }
         let out = git
-            .env("GIT_CEILING_DIRECTORIES", &ceiling)
+            .env("GIT_CEILING_DIRECTORIES", &self.ceiling)
             .arg("-C")
-            .arg(&root)
+            .arg(&self.root)
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -249,39 +554,12 @@ fn default_branch(root: &Path) -> Option<DefaultBranch> {
             return None;
         }
         String::from_utf8(out.stdout).ok()
-    };
-    let (branch, found) = match git(&[
-        "symbolic-ref",
-        "--quiet",
-        "--short",
-        "refs/remotes/origin/HEAD",
-    ]) {
-        Some(text) => (
-            text.trim_end_matches('\n')
-                .strip_prefix("origin/")?
-                .to_owned(),
-            Found::OriginHead,
-        ),
-        None => {
-            // A repository pushed from a local one has no origin/HEAD;
-            // its default branch is most often the one of these it has.
-            let wanted = ["refs/remotes/origin/main", "refs/remotes/origin/master"];
-            let text = git(&[&["for-each-ref", "--format=%(refname)"][..], &wanted].concat())?;
-            let found: Vec<&str> = text.lines().filter(|r| wanted.contains(r)).collect();
-            match found.as_slice() {
-                [one] => (
-                    one.strip_prefix("refs/remotes/origin/")?.to_owned(),
-                    Found::OnlyOne,
-                ),
-                _ => return None,
-            }
-        }
-    };
-    branch_ok(&branch).then_some(DefaultBranch { branch, found })
+    }
 }
 
-/// A branch name given on the command line (`--default-branch`) that can
-/// go into the workflow as it is ([`branch_ok`]).
+/// A branch name given on the command line (`--default-branch` or
+/// `--branches`) that can go into the workflow as it is ([`branch_ok`])
+/// and matches that branch alone there ([`filter_syntax`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchName(String);
 
@@ -291,22 +569,33 @@ impl BranchName {
     }
 }
 
-/// Why a branch name was refused: what [`branch_ok`] takes.
+/// Why a branch name was refused.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "expected a branch name of 1 to 255 bytes with no whitespace, `@`, control character, \
-     U+FEFF, U+FFFE or U+FFFF"
-)]
-pub struct BranchNameError;
+pub enum BranchNameError {
+    /// What [`branch_ok`] refuses.
+    #[error(
+        "expected a branch name of 1 to 255 bytes with no whitespace, `@`, control character, \
+         U+FEFF, U+FFFE or U+FFFF"
+    )]
+    Unusable,
+    /// What [`filter_syntax`] finds.
+    #[error(
+        "a leading `!`, and `*`, `?`, `[`, `]`, `+` and `\\` anywhere, are what {FILTER_SYNTAX}, \
+         so in `branches` the name would not match that branch alone"
+    )]
+    FilterSyntax,
+}
 
 impl std::str::FromStr for BranchName {
     type Err = BranchNameError;
 
     fn from_str(text: &str) -> Result<BranchName, BranchNameError> {
-        if branch_ok(text) {
-            Ok(BranchName(text.to_owned()))
+        if !branch_ok(text) {
+            Err(BranchNameError::Unusable)
+        } else if filter_syntax(text) {
+            Err(BranchNameError::FilterSyntax)
         } else {
-            Err(BranchNameError)
+            Ok(BranchName(text.to_owned()))
         }
     }
 }
@@ -641,13 +930,51 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_is_on_the_forge_its_url_host_names() {
+        for (url, host) in [
+            (
+                "https://github.com/example-org/project.git",
+                Some("github.com"),
+            ),
+            (
+                "ssh://git@GitHub.com:22/example-org/project",
+                Some("github.com"),
+            ),
+            ("git@github.com:example-org/project.git", Some("github.com")),
+            (
+                "https://user@forge.example.org/team/project",
+                Some("forge.example.org"),
+            ),
+            ("ssh://git@[::1]:2222/team/project", Some("::1")),
+            (
+                "forge.example.org:team/project.git",
+                Some("forge.example.org"),
+            ),
+            ("../elsewhere.git", None),
+            ("/srv/git/project.git", None),
+            ("file:///srv/git/project.git", None),
+        ] {
+            assert_eq!(url_host(url).as_deref(), host, "{url}");
+        }
+        assert!(on_forge("git@github.com:o/p", Forge::Github));
+        assert!(!on_forge("git@github.com:o/p", Forge::Forgejo));
+        assert!(on_forge("ssh://git@ssh.github.com:443/o/p", Forge::Github));
+        assert!(on_forge("https://forge.example.org/o/p", Forge::Forgejo));
+        assert!(!on_forge("https://forge.example.org/o/p", Forge::Github));
+        assert!(!on_forge("../elsewhere.git", Forge::Forgejo));
+    }
+
+    #[test]
     fn branches_go_into_yaml_and_prose_as_they_are() {
         let push = Push {
             branches: vec!["main".into(), "it's".into(), "v*".into()],
             source: Source::DefaultBranch,
             default: DefaultBranch {
                 branch: "main".into(),
-                found: Found::Guessed,
+                found: Found::Guessed {
+                    remote: "origin".into(),
+                },
+                refused: Vec::new(),
             },
         };
         assert_eq!(push.yaml(), "['main', 'it''s', 'v*']");

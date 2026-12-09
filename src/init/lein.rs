@@ -327,6 +327,10 @@ pub fn workflow(settings: &Settings<'_>) -> String {
     let given = settings.push.default.found == super::push::Found::Given;
     let flags: Vec<&str> = [
         (given, "--default-branch"),
+        (
+            matches!(settings.push.source, Source::Given { .. }),
+            "--branches",
+        ),
         (settings.setup.is_some(), "--setup"),
         (!project.is_root(), "--project-dir"),
         (settings.test_args.is_some(), "--test-args-file"),
@@ -427,6 +431,16 @@ pub fn workflow(settings: &Settings<'_>) -> String {
 fn why_these_branches(push: &Push) -> String {
     let no_filter =
         "the repository's test workflows have no one push branch filter for init to copy";
+    // A remote HEAD init refused is one git named: say so, not that git
+    // could not name one.
+    let (unnamed, which) = if push.default.refused.is_empty() {
+        ("git could not name it", "which git could not name")
+    } else {
+        (
+            "git named none init can take",
+            "which git named none init can take",
+        )
+    };
     match &push.source {
         Source::Copied { path, added } => {
             let copied = format!(
@@ -439,8 +453,8 @@ fn why_these_branches(push: &Push) -> String {
             } else if push.guessed() {
                 format!(
                     "{copied}, and added {branch}, the default branch as far as init can tell \
-                     (git could not name it), so that pushes there run and publish the history; \
-                     edit `branches` below if {branch} is not the default branch"
+                     ({unnamed}), so that pushes there run and publish the history; \
+                     init again with --default-branch NAME if {branch} is not the default branch"
                 )
             } else {
                 format!(
@@ -449,9 +463,27 @@ fn why_these_branches(push: &Push) -> String {
                 )
             }
         }
+        Source::Given { added } => {
+            let branch = &push.default.branch;
+            if !added {
+                "from --branches".to_owned()
+            } else if push.guessed() {
+                format!(
+                    "from --branches, and added {branch}, the default branch as far as init can \
+                     tell ({unnamed}), so that pushes there run and publish the \
+                     history; init again with --default-branch NAME if {branch} is not the \
+                     default branch"
+                )
+            } else {
+                format!(
+                    "from --branches, and added {branch}, the default branch, so that pushes \
+                     there run and publish the history"
+                )
+            }
+        }
         Source::DefaultBranch if push.guessed() => format!(
-            "taken for the default branch, which git could not name, as {no_filter}; \
-             edit `branches` below if {} is not the default branch",
+            "taken for the default branch, {which}, as {no_filter}; \
+             init again with --default-branch NAME if {} is not the default branch",
             push.listed()
         ),
         Source::DefaultBranch => format!("the default branch, as {no_filter}"),
@@ -541,7 +573,10 @@ mod tests {
                     source: Source::DefaultBranch,
                     default: crate::init::push::DefaultBranch {
                         branch: "main".into(),
-                        found: crate::init::push::Found::Guessed,
+                        found: crate::init::push::Found::Guessed {
+                            remote: "origin".into(),
+                        },
+                        refused: Vec::new(),
                     },
                 },
                 timeout_minutes: Some(30),
