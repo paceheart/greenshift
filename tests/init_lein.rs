@@ -1897,6 +1897,22 @@ fn init_says_which_default_branch_it_took_and_from_where() {
         default_branch_line(&stdout),
         format!(r"greenshift: default branch: agent/\u{{202e}}tfard (from origin/HEAD){HINT}")
     );
+    // So is a branch a guessed line copies from a test workflow's filter.
+    let dir = project(VAELII);
+    let workflows = dir.path().join(".github/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("test.yml"),
+        "on:\n  push:\n    branches: [agent/\u{202e}x]\njobs: {}\n",
+    )
+    .unwrap();
+    let stdout = init_stdout(dir.path(), &ci_args());
+    let line = default_branch_line(&stdout);
+    assert!(
+        line.contains(r"runs on pushes to agent/\u{202e}x and main;"),
+        "{line}"
+    );
+    assert!(!line.contains('\u{202e}'), "{line}");
     // Without --ci, init writes no workflow and takes no default branch.
     let dir = clone_whose_origin_head_names("agent/first-draft");
     let stdout = init_stdout(dir.path(), &[]);
