@@ -458,7 +458,9 @@ impl Transport for Curl {
 
 /// Answers saved from the API, one file per request: the request's path
 /// under the directory, with `@` and the query after the last part when
-/// there is one (`repos/o/r/actions/runs@per_page=100&page=1`). A request
+/// there is one (`repos/o/r/actions/runs@per_page=100&page=1`), or with
+/// `@` alone when the path is also a directory of answers to requests
+/// below it (`repos/o/r/actions/runs/7@`, beside `runs/7/jobs`). A request
 /// with no file is answered 404, as GitHub answers for a log it no longer
 /// keeps.
 pub struct Recorded {
@@ -484,7 +486,7 @@ impl Transport for Recorded {
             return Err(answer_error(request, "not a path under the recording"));
         }
         let mut file = self.dir.join(relative);
-        if !query.is_empty() {
+        if !query.is_empty() || file.is_dir() {
             let mut name = file.file_name().unwrap_or_default().to_owned();
             name.push(format!("@{query}"));
             file.set_file_name(name);

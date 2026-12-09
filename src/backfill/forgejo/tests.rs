@@ -723,6 +723,10 @@ fn a_rerun_that_finished_before_its_earlier_attempt_was_recorded_is_read() {
         "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
         ok(r#"[{"id":40,"name":"test","attempt":2}]"#),
     );
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs/5".to_owned(),
+        ok(r#"{"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:15:00Z","updated":"2020-01-01T00:20:00Z"}"#),
+    );
     let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
     assert_eq!(summary.recorded, 1, "{summary:?}");
     assert_eq!(store.history(&[]).unwrap().runs().len(), 2);
@@ -797,6 +801,46 @@ fn a_run_run_again_since_it_was_listed_is_not_read_until_the_new_attempt_finishe
         "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
         ok(r#"[{"id":40,"name":"test","attempt":2,"status":"failure"}]"#),
     );
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs/5".to_owned(),
+        ok(r#"{"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:15:00Z","updated":"2020-01-01T00:20:00Z"}"#),
+    );
     let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
     assert_eq!(summary.recorded, 1, "{summary:?}");
+}
+
+#[test]
+fn a_run_run_again_and_finished_since_it_was_listed_is_recorded_at_its_new_start() {
+    // Listed at its first attempt's start, but run again, and finished,
+    // while backfill went through the runs before it: what is read is
+    // attempt 2, which started later. Recorded at the start listed, a
+    // later backfill would ask its jobs every time to find it recorded.
+    let mut forge = two_pushed_runs(ok("[]"));
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
+        ok(r#"[{"id":40,"name":"test","attempt":2,"status":"failure"}]"#),
+    );
+    let rerun = r#"{"id":5,"event":"push","status":"failure","created":"2020-01-01T00:00:00Z","started":"2020-01-01T00:15:00Z","updated":"2020-01-01T00:20:00Z"}"#;
+    forge
+        .transport
+        .answers
+        .insert("/repos/acme/widgets/actions/runs/5".to_owned(), ok(rerun));
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(summary.recorded, 1, "{summary:?}");
+    forge.transport.answers.insert(
+        "/repos/acme/widgets/actions/runs?limit=50&page=1".to_owned(),
+        ok(&format!(r#"{{"workflow_runs":[{rerun}],"total_count":1}}"#)),
+    );
+    forge.transport.asked.borrow_mut().clear();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(
+        summary.skipped.get(&crate::backfill::Skip::AlreadyRecorded),
+        Some(&1)
+    );
+    let asked = forge.transport.asked.borrow();
+    assert!(
+        !asked.iter().any(|request| request.contains("/runs/5")),
+        "{asked:?}"
+    );
 }

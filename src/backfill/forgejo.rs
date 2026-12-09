@@ -26,7 +26,9 @@
 //!   no link of its own: a job is seen on its run's page, at its place in
 //!   the list (`/actions/runs/N/jobs/I`). The run attempt is the latest
 //!   of its jobs', so the runs are listed at attempt 1 and a run's attempt
-//!   is asked for only when backfill reads it. A run deleted after it is
+//!   is asked for only when backfill reads it; a run at a later attempt
+//!   than its first is asked for again, for that attempt's start, as the
+//!   listing may give an earlier one's. A run deleted after it is
 //!   listed (its jobs and the run itself not found) is gone; one with a
 //!   job whose `status` is not finished (run again since it was listed)
 //!   is not completed.
@@ -362,16 +364,20 @@ impl<T: Transport> Forge for Forgejo<T> {
 
     /// At its jobs' latest attempt, finished only while none of its jobs
     /// has a status that is not finished (a re-run since it was listed);
-    /// `None` when the run is gone (deleted since it was listed). A jobs
-    /// listing that is not found for a run the forge still
-    /// has is an error, not a run gone: a Forgejo with no such listing
-    /// would otherwise read no run. When the run cannot be asked for
-    /// either, that refusal is the error.
-    fn latest_attempt(&self, run: &Run) -> Result<Option<Run>, ForgeError> {
-        let request = self.jobs_request(run);
+    /// `None` when the run is gone (deleted since it was listed). A run at
+    /// a later attempt than its first may have been run again since it was
+    /// listed, so its listed start may be an earlier attempt's: the run is
+    /// asked for once more, for the start (and status) of the attempt read.
+    /// Asked after its jobs, the run can only be at that attempt or a later
+    /// one, never started earlier. A jobs listing that is not found for a
+    /// run the forge still has is an error, not a run gone: a Forgejo with
+    /// no such listing would otherwise read no run. When the run cannot be
+    /// asked for either, that refusal is the error.
+    fn latest_attempt(&self, listed: &Run) -> Result<Option<Run>, ForgeError> {
+        let request = self.jobs_request(listed);
         let response = self.transport.get(&request)?;
+        let run_request = format!("/repos/{}/actions/runs/{}", self.repo, listed.id);
         if matches!(response.status, 404 | 410) {
-            let run_request = format!("/repos/{}/actions/runs/{}", self.repo, run.id);
             return match self.transport.get(&run_request)?.status {
                 404 | 410 => Ok(None),
                 200 => Err(ForgeError::Status {
@@ -385,18 +391,35 @@ impl<T: Transport> Forge for Forgejo<T> {
             };
         }
         let jobs = items(&request, answer(&request, response)?, "jobs")?;
-        Ok(Some(Run {
-            attempt: jobs
+        let attempt = jobs
+            .iter()
+            .filter_map(|job| job.get("attempt").and_then(Value::as_u64))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let completed = listed.completed
+            && jobs
                 .iter()
-                .filter_map(|job| job.get("attempt").and_then(Value::as_u64))
-                .max()
-                .unwrap_or(1)
-                .max(1),
-            completed: run.completed
-                && jobs
-                    .iter()
-                    .all(|job| text(job, "status").is_none_or(|status| finished(&status))),
-            ..run.clone()
+                .all(|job| text(job, "status").is_none_or(|status| finished(&status)));
+        if attempt == 1 || !completed {
+            return Ok(Some(Run {
+                attempt,
+                completed,
+                ..listed.clone()
+            }));
+        }
+        let response = self.transport.get(&run_request)?;
+        if matches!(response.status, 404 | 410) {
+            return Ok(None);
+        }
+        let now = run(&answer(&run_request, response)?, &run_request)?;
+        Ok(Some(Run {
+            attempt,
+            completed: completed && now.completed,
+            cancelled: now.cancelled,
+            started_at: now.started_at,
+            updated_at: now.updated_at,
+            ..listed.clone()
         }))
     }
 
