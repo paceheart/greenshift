@@ -977,7 +977,10 @@ is skipped as `deleted since it was listed`.
   as started (`started`, or, when that is unset, `created`) when that
   attempt was recorded as started. Forgejo starts a re-run anew, so its
   new attempt is read; both times are Forgejo's, so no other clock is
-  compared with Forgejo's.
+  compared with Forgejo's. A run listed with no `started` of its own does
+  not count as listed started when it was created, since a re-run not yet
+  started would be listed the same way: it is read instead of trusted as
+  the attempt already recorded.
 - A run greenshift already recorded natively (`ingest` or `run` inside
   it) is not recorded again. A native run recorded inside Actions keeps
   its run id and attempt (see [Ingest](#ingest); Forgejo's runner sets the

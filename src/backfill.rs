@@ -43,7 +43,9 @@
 //! records it once. A forge whose listing gives no attempt (Forgejo) is
 //! asked a run's attempt only when the run is read, one run at a time,
 //! and not for a run the store holds at some attempt that started when
-//! the run listed did, by the forge's own clock: a re-run starts anew.
+//! the run listed did, by the forge's own clock: a re-run starts anew. A
+//! run listed with no start of its own is not taken as started when it
+//! was created for this: a re-run not yet started would read the same.
 //!
 //! Nor is a run recorded that greenshift already recorded natively, by
 //! `ingest` or `run` inside it:
