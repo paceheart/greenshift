@@ -1301,6 +1301,26 @@ fn ingested(store: &Store, source: &str, at: &str) {
 }
 
 #[test]
+fn when_a_run_holding_a_report_was_recorded_is_read_to_the_second() {
+    let mut store = Store::open_in_memory().unwrap();
+    let key = ReportKey::from_bytes(None, b"one run attempt");
+    assert_eq!(store.report_recorded_at(&key).unwrap(), None);
+    store
+        .record_import(&RUN, &ReportKeySet::new([key.clone()]).unwrap(), &[])
+        .unwrap();
+    ingested(&store, "nextest", "2026-03-04T05:06:07.890Z");
+    assert_eq!(
+        store.report_recorded_at(&key).unwrap().as_deref(),
+        Some("2026-03-04T05:06:07")
+    );
+    let other = ReportKey::from_bytes(None, b"another run attempt");
+    assert_eq!(store.report_recorded_at(&other).unwrap(), None);
+    // A time not written as the store writes it is none.
+    ingested(&store, "nextest", "yesterday");
+    assert_eq!(store.report_recorded_at(&key).unwrap(), None);
+}
+
+#[test]
 fn a_run_recorded_in_a_ci_run_is_found_by_its_digest() {
     let mut store = Store::open_in_memory().unwrap();
     assert!(!store.has_ci_run(CI_RUN).unwrap());

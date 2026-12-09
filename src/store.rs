@@ -705,6 +705,28 @@ impl Store {
             .map_err(sqlite_err(&self.path))
     }
 
+    /// When the run holding the report `key` was recorded, if one is: its
+    /// `ingested_at`, UTC, to the second, as `YYYY-MM-DDTHH:MM:SS`. `None`
+    /// at a schema older than report memberships, which holds none, and
+    /// for a run whose `ingested_at` is not written so (one restored from a
+    /// hand-made snapshot).
+    pub fn report_recorded_at(&self, key: &ReportKey) -> Result<Option<String>, StoreError> {
+        if self.version < 5 {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT substr(u.ingested_at, 1, 19) FROM report_memberships m
+                 JOIN runs u ON u.id = m.run_id
+                 WHERE m.namespace=?1 AND m.fingerprint_version=?2 AND m.digest=?3
+                 AND u.ingested_at GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'",
+                params![key.namespace(), key.version(), key.digest()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(sqlite_err(&self.path))
+    }
+
     /// Whether a run recorded in the CI run whose digest is `ci_run` is
     /// recorded. A store read at a schema older than version 6 holds none.
     pub fn has_ci_run(&self, ci_run: &str) -> Result<bool, StoreError> {
