@@ -108,11 +108,12 @@ pub const SOURCE: &str = "backfill";
 const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
 
 /// The version of what backfill reads a run with: its log readers, the
-/// JUnit it takes, and the archives it unpacks ([`zip`]: the formats it
+/// JUnit it takes, the artifact files it reads ([`JUNIT_FILES`] and
+/// [`LOG_FILES`]), and the archives it unpacks ([`zip`]: the formats it
 /// reads, and its caps, [`zip::MAX_WANTED`] among them, which also bounds
-/// the largest artifact it downloads). A change that could read a run an
-/// earlier version skipped for good, an unreadable one included, raises
-/// it, so those runs are read again.
+/// the size the forge may list for an artifact it downloads). A change
+/// that could read a run an earlier version skipped for good, an
+/// unreadable one included, raises it, so those runs are read again.
 pub const READER: i64 = 2;
 
 /// The endings, in any case, of the names of the artifact files backfill
