@@ -1004,8 +1004,9 @@ completed.
   run whose artifacts' JUnit names a test is read as if they held no log.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
-  and none of its tests is recorded, so none counts as passing; the run's
-  other jobs still are, as a partial run.
+  by the backfill that reads it (one that finds its run noted, below,
+  only counts it) and none of its tests is recorded, so none counts as
+  passing; the run's other jobs still are, as a partial run.
 - A run the forge lists as cancelled (GitHub's `conclusion`, Forgejo's
   `status`: `cancelled`), as when a newer push supersedes it, stops its
   logs partway: a log cut off before the runner's summary is not named on

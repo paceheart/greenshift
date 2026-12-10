@@ -276,7 +276,13 @@ fn backfilling_again_adds_no_duplicate_runs() {
             "found 11 runs; read 0; skipped 11",
         ))
         .stdout(predicate::str::contains("5 already recorded"))
-        .stdout(predicate::str::contains("recorded 0 runs"));
+        .stdout(predicate::str::contains("recorded 0 runs"))
+        // 104, unreadable, was noted by the first backfill: it is counted
+        // so again, but not read again, so not named again.
+        .stdout(predicate::str::contains(
+            "1 every log or artifact file with test output was unreadable",
+        ))
+        .stderr(predicate::str::contains("run 104").not());
     assert_eq!(count_runs(&db), 5);
 }
 
