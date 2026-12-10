@@ -17,9 +17,11 @@ pub struct Run {
     pub attempt: u64,
     /// The commit it ran on, when the forge gives one git would take.
     pub commit: Option<CommitId>,
-    /// The branch it ran on, if any.
+    /// The branch it ran on, if any. GitHub names no ref for a run, so
+    /// there a tag push's run is on a branch named for the tag.
     pub branch: Option<String>,
-    /// The tag it ran on, if a tag's push ran it; never with a branch.
+    /// The tag it ran on, when the forge says a tag's push ran it (Forgejo
+    /// does, GitHub does not); never with a branch.
     pub tag: Option<String>,
     /// Whether a push ran it (on GitHub, a `push` event). History takes
     /// only pushed runs, as `history publish` does: no pull request's,
