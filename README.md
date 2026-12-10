@@ -1056,9 +1056,10 @@ completed.
   exit 1; what it recorded stays, so run it again later.
 - A run read and skipped for good (no test named, none ran, no test
   output, or its logs expired) is noted in the store, and backfilling
-  again skips it for the same reason without asking GitHub for anything,
-  so a repository with more runs than one hour's rate limit can read is
-  read over several backfills. A run whose test output was unreadable is
+  again skips it for the same reason without fetching its jobs, logs or
+  artifacts (on Forgejo it still costs the one request for the run's
+  latest attempt), so a repository with more runs than one hour's rate
+  limit can read is read over several backfills. A run whose test output was unreadable is
   read again, and so is one noted by an older greenshift whose readers
   read less (such as before artifacts' logs were read). A snapshot
   carries none of these notes, and a restore empties them.

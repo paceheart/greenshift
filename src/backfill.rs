@@ -56,9 +56,11 @@
 //! A run read and skipped for good (its output named no test or showed
 //! none ran, it left no test output, or its logs and artifacts expired)
 //! is noted in the store by the same identity, with [`READER`], and a
-//! later backfill skips it for that reason without fetching anything, so
-//! a repository whose runs take more than one rate limit window to read
-//! is read across several backfills. A run whose test output was
+//! later backfill skips it for that reason without fetching its jobs,
+//! logs or artifacts (a forge that lists no attempts is still asked the
+//! run's latest attempt, which its identity names), so a repository whose
+//! runs take more than one rate limit window to read is read across
+//! several backfills. A run whose test output was
 //! unreadable is read again, as a later greenshift may read it.
 //!
 //! Nor is a run recorded that greenshift already recorded natively, by
