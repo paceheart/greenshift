@@ -1066,11 +1066,11 @@ completed.
   so a repository with more runs than one hour's rate limit can read is
   read over several backfills. A run noted by a greenshift whose readers
   read differently (such as before artifacts' logs were read) is read
-  again. A run whose test output was unreadable while an artifact the
-  forge listed, not as expired, came back gone is not noted: it is skipped
-  as `unreadable, and an artifact the forge listed came back gone: read
-  again next backfill`, as the forge may give that artifact then. A
-  snapshot carries none of these notes, and a restore empties them.
+  again. A run that would be noted for any of these reasons while an
+  artifact the forge listed, not as expired, came back gone is not noted:
+  it is skipped as `no verdicts, and an artifact the forge listed came back
+  gone: read again next backfill`, as the forge may give that artifact
+  then. A snapshot carries none of these notes, and a restore empties them.
 - `--dry-run` reads every run not recorded or noted as skipped, and
   writes nothing. Either way backfill
   says how many runs it found, how many it could read, and why the rest
