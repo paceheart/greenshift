@@ -2585,6 +2585,17 @@ mod tests {
                            \x20       PASS [   0.004s] crate-a links-snap\n\
                            \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n";
         assert_eq!(read(vec![Some(CHAIN_LOG), Some(other_suite)]), (true, 3));
+        // Its one job logs a test its JUnit names and another of its suite
+        // it does not.
+        let one_more = "lein test widgets.chain-test\n\n\
+            lein test :only widgets.chain-test/links-snap\n\n\
+            FAIL in (links-snap) (chain_test.clj:9)\n\
+            expected: 3\n  actual: 2\n\n\
+            lein test :only widgets.chain-test/links-fray\n\n\
+            FAIL in (links-fray) (chain_test.clj:21)\n\
+            expected: 1\n  actual: 0\n\n\
+            Ran 4 tests containing 4 assertions.\n2 failures, 0 errors.\n";
+        assert_eq!(read(vec![Some(one_more)]), (true, 3));
         // A second job whose log is gone, cut off or unreadable, may have.
         assert_eq!(read(vec![Some(CHAIN_LOG), None]), (true, 3));
         let cut_off = "    Starting 3 tests across 1 binary\n\
@@ -2603,6 +2614,20 @@ mod tests {
             logs: vec![Some(CHAIN_LOG)],
         };
         // Listed, not as expired, it came back gone: its JUnit is left out.
+        assert_eq!(backfilled_one(&forge), (true, 3));
+    }
+
+    #[test]
+    fn test_backfill_junit_run_past_an_unreadable_junit_file_is_partial_though_its_logs_name_no_more(
+    ) {
+        let broken = (
+            kept(4, "junit-2", false, None),
+            Some(stored_zip(&[("junit/broken.xml", "<testsuite><testcase")])),
+        );
+        let forge = Kept {
+            artifacts: vec![junit_kept(), broken],
+            logs: vec![Some(CHAIN_LOG)],
+        };
         assert_eq!(backfilled_one(&forge), (true, 3));
     }
 
