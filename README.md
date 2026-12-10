@@ -1010,7 +1010,8 @@ completed.
   over unread and costs nothing, and a run whose artifacts' JUnit names
   a test is read as if they held no log.
 - A run whose artifacts' JUnit names a test has its jobs' logs read too,
-  only to say whether it is whole; their tests are not recorded. It is
+  only to say whether it is whole; their tests are not recorded, and one
+  that cannot be read is not named on stderr. It is
   partial when a job's log names a test the JUnit does not (a job with
   only a log), or is gone, cut off or unreadable, or when one of its
   artifacts not listed over 256 MiB expired or came back gone: their
