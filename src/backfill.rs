@@ -662,10 +662,8 @@ fn read_run(
         };
         for entry in entries {
             // A test runner's own log: a shard's, say, which its job's log
-            // only summed up.
-            if std::str::from_utf8(&entry.bytes).is_err() {
-                continue;
-            }
+            // only summed up. Read as a job's log is, bytes that are not
+            // UTF-8 and all: one stray byte must not pass its tests over.
             match log::read(&entry.bytes) {
                 log::Reading::NoTests => {}
                 log::Reading::Read { cases, complete } => {
@@ -1381,6 +1379,35 @@ mod tests {
             .map(|log| PathBuf::from(format!("artifact 7 suite-output/logs/suite/{log}")))
             .to_vec();
         assert_eq!(read, Ok((shard_verdicts(), txt, true)));
+        assert_eq!(told, Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_backfill_reads_a_shard_log_that_is_not_utf8_as_a_job_log_is() {
+        // Shard 1's assertion printed a byte that is not UTF-8.
+        let shard_1 = SHARD_1
+            .replace("(not (= 3 2))", "(not (= 3 \u{1}))")
+            .into_bytes()
+            .into_iter()
+            .map(|byte| if byte == 1 { 0xff } else { byte })
+            .collect::<Vec<u8>>();
+        assert!(std::str::from_utf8(&shard_1).is_err());
+        let size = |bytes: &[u8]| u32::try_from(bytes.len()).unwrap();
+        let archive = zip::tests::archive(&[
+            ("logs/suite/test.shard-1.log", 0, &shard_1, size(&shard_1)),
+            (
+                "logs/suite/test.shard-2.log",
+                0,
+                SHARD_2.as_bytes(),
+                size(SHARD_2.as_bytes()),
+            ),
+        ]);
+        let forge = Sharded {
+            archive: Some(archive),
+            ..Sharded::new(None, &[])
+        };
+        let (read, told) = read_sharded(&forge);
+        assert_eq!(read, Ok((shard_verdicts(), shard_files(), true)));
         assert_eq!(told, Vec::<String>::new());
     }
 
