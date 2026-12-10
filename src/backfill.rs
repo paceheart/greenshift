@@ -33,8 +33,10 @@
 //! has its jobs' logs read too, only for this, none of them recorded or
 //! named: it is partial when one names a test the JUnit does not (a job
 //! with only a log), or is gone, cut off or unreadable, or when an
-//! artifact is gone (expired, or gone when downloaded) that was not
-//! listed over the cap. Any other unreadable log is named, and never
+//! artifact listed, not as expired, is gone when downloaded. One listed as
+//! expired does not by itself make the run partial: it went as its
+//! retention says, and the jobs' logs say whether the JUnit is whole.
+//! Any other unreadable log is named, and never
 //! counted as green: none of its tests is recorded.
 //! A log that stops before its runner's summary in a run the forge lists
 //! as cancelled (a newer push superseded it, say) is not named: the run
@@ -571,10 +573,9 @@ fn read_run(
     // Output that names only failing tests (clojure.test's) named none.
     let mut none_named = false;
     let mut any_gone = false;
-    // An artifact listed, not as expired, that came back gone.
+    // An artifact listed, not as expired, that came back gone: its JUnit
+    // is left out of the other artifacts'.
     let mut any_vanished = false;
-    // An artifact gone, whose JUnit is left out of the other artifacts'.
-    let mut junit_gone = false;
 
     let mut junit = Verdicts {
         cases: Vec::new(),
@@ -585,12 +586,11 @@ fn read_run(
     // names them, never their bytes, which are downloaded again if needed.
     let mut with_logs = Vec::new();
     for artifact in forge.artifacts(run)? {
+        // One listed as expired went as its retention says, most often a
+        // build's output with no test output: the jobs' logs, not it, say
+        // whether a run's JUnit is whole.
         if artifact.expired {
             any_gone = true;
-            // One listed over the cap would not have been read.
-            junit_gone |= artifact
-                .size_in_bytes
-                .is_none_or(|size| size <= zip::MAX_WANTED);
             continue;
         }
         // An archive is downloaded whole into memory, so one listed as
@@ -618,7 +618,6 @@ fn read_run(
             Fetched::Gone => {
                 any_gone = true;
                 any_vanished = true;
-                junit_gone = true;
                 continue;
             }
         };
@@ -673,7 +672,7 @@ fn read_run(
         }
     }
     if !junit.cases.is_empty() {
-        junit.partial |= junit_gone || logs_name_more(forge, run, &junit.cases)?;
+        junit.partial |= any_vanished || logs_name_more(forge, run, &junit.cases)?;
         return Ok(Ok(junit));
     }
 
@@ -2589,19 +2588,35 @@ mod tests {
     }
 
     #[test]
-    fn test_backfill_junit_run_past_a_second_artifact_gone_is_partial() {
-        let read = |second| {
+    fn test_backfill_junit_run_past_a_second_artifact_gone_when_downloaded_is_partial() {
+        let forge = Kept {
+            artifacts: vec![junit_kept(), (kept(4, "junit-2", false, None), None)],
+            logs: vec![Some(CHAIN_LOG)],
+        };
+        // Listed, not as expired, it came back gone: its JUnit is left out.
+        assert_eq!(backfilled_one(&forge), (true, 3));
+    }
+
+    #[test]
+    fn test_backfill_junit_run_past_a_second_artifact_expired_is_partial_only_when_a_log_names_more(
+    ) {
+        let read = |second, logs| {
             backfilled_one(&Kept {
                 artifacts: vec![junit_kept(), second],
-                logs: vec![Some(CHAIN_LOG)],
+                logs,
             })
         };
-        // Expired, or gone when downloaded: its JUnit is left out.
-        assert_eq!(read((kept(4, "junit-2", true, None), None)), (true, 3));
-        assert_eq!(read((kept(4, "junit-2", false, None), None)), (true, 3));
-        // Listed over the cap, it would not have been read anyway.
+        // An artifact expired as its retention says, under the cap or over
+        // it: its jobs' logs say whether the JUnit is whole.
         let huge = Some(zip::MAX_WANTED + 1);
-        assert_eq!(read((kept(4, "huge", true, huge), None)), (false, 3));
+        for (name, size) in [("junit-2", None), ("huge", huge)] {
+            let expired = || (kept(4, name, true, size), None);
+            assert_eq!(read(expired(), vec![Some(CHAIN_LOG)]), (false, 3));
+            assert_eq!(
+                read(expired(), vec![Some(CHAIN_LOG), Some(WHOLE_NEXTEST)]),
+                (true, 3)
+            );
+        }
     }
 
     #[test]

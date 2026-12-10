@@ -168,10 +168,11 @@ fn backfill_records_runs_whose_verdicts_match_the_logs() {
     );
 
     // A JUnit artifact is read in preference to the job's log. The run is
-    // partial: its expired artifact's tests are left out.
+    // whole: its job's log names no test its JUnit leaves out, and its
+    // other artifact went as its retention says.
     assert_eq!(
         run(&conn, RUN_103),
-        Some(("backfill".into(), true, Some("main".into())))
+        Some(("backfill".into(), false, Some("main".into())))
     );
     assert_eq!(
         verdicts(&conn, RUN_103),

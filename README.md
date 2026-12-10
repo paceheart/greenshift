@@ -1014,8 +1014,11 @@ completed.
   that cannot be read is not named on stderr. It is
   partial when a job's log names a test the JUnit does not (a job with
   only a log), or is gone, cut off or unreadable, or when one of its
-  artifacts not listed over 256 MiB expired or came back gone: their
-  tests may be ones the JUnit leaves out.
+  artifacts the forge listed, not as expired, came back gone: its tests
+  may be ones the JUnit leaves out. An artifact listed as expired does not
+  by itself make the run partial, as an artifact kept for a day (a
+  build's output, say) would make every older run so; a shard's JUnit
+  that expired is caught by its job's log naming tests the JUnit does not.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   by the backfill that reads it (one that finds its run noted, below,
