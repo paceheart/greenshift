@@ -28,8 +28,9 @@
 //! `lein test :only <ns>/<var>` lines after it, indented or not, each
 //! failed or in error as the blocks naming its var say; when the blocks
 //! were cut short, or name a var two such lines share, a test they do not
-//! tell apart failed if lein counted no errors, and erred if it counted
-//! no failures. A summed summary with failures
+//! tell apart failed if lein counted no errors, erred if it counted no
+//! failures, and, when every block lein counted is shown, failed or erred
+//! as every block naming its var agrees. A summed summary with failures
 //! but no such line is unreadable, as it names no namespace: the shards'
 //! own logs, where a run's artifacts keep them, do.
 
@@ -125,9 +126,17 @@ impl Sharded<'_> {
                 }
                 continue;
             }
-            let outcome = match (fails, errors) {
-                (_, 0) => Outcome::Failed,
-                (0, _) => Outcome::Error,
+            // With every block shown, each line sharing the var has its
+            // own among them: when they all agree, so did each line.
+            let agreed = mine
+                .first()
+                .map(|(outcome, _)| *outcome)
+                .filter(|&first| mine.iter().all(|(outcome, _)| *outcome == first))
+                .filter(|_| (shown_fails, shown_errors) == (fails, errors));
+            let outcome = match (fails, errors, agreed) {
+                (_, 0, _) => Outcome::Failed,
+                (0, _, _) => Outcome::Error,
+                (_, _, Some(outcome)) => outcome,
                 _ => {
                     return Err(format!(
                         "the log does not show whether {ns}/{var} failed or erred"
@@ -535,6 +544,33 @@ mod tests {
                     \x20 lein test :only a.c-test/adds\n";
         assert!(matches!(
             read(&sharded("1 failures, 1 errors.", tail)),
+            Reading::Unreadable(_)
+        ));
+        // Every block shown, and each naming `adds` failed: both failed,
+        // whatever else erred.
+        let tail = "FAIL in (adds) (b_test.clj:3)\n\nFAIL in (adds) (c_test.clj:5)\n\n\
+                    ERROR in (subs) (d_test.clj:7)\n\n\
+                    \x20 lein test :only a.b-test/adds\n\
+                    \x20 lein test :only a.c-test/adds\n\
+                    \x20 lein test :only a.d-test/subs\n";
+        assert_eq!(
+            read(&sharded("2 failures, 1 errors.", tail)),
+            Reading::Read {
+                cases: vec![
+                    case("a.b-test", "adds", Outcome::Failed),
+                    case("a.c-test", "adds", Outcome::Failed),
+                    case("a.d-test", "subs", Outcome::Error),
+                ],
+                complete: false,
+            }
+        );
+        // The same with a block cut short: `a.c-test/adds` may have erred.
+        let tail = "FAIL in (adds) (b_test.clj:3)\n\nERROR in (subs) (d_test.clj:7)\n\n\
+                    \x20 lein test :only a.b-test/adds\n\
+                    \x20 lein test :only a.c-test/adds\n\
+                    \x20 lein test :only a.d-test/subs\n";
+        assert!(matches!(
+            read(&sharded("1 failures, 2 errors.", tail)),
             Reading::Unreadable(_)
         ));
         // With only failures counted, both failed.
