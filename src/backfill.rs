@@ -26,10 +26,10 @@
 //! [`SOURCE`], its commit, its branch or tag, and as `files` the jobs or
 //! artifact files its verdicts came from. It is partial when it does not
 //! name the whole suite: a clojure.test log names only failing tests, and
-//! an unreadable log or artifact file leaves its tests out, as does an
-//! artifact holding logs that comes back gone when downloaded again for
-//! them. An unreadable log is named, and never counted as green: none of
-//! its tests is recorded.
+//! an unreadable log or artifact file leaves its tests out, as does a job
+//! log gone among readable ones, or an artifact holding logs that comes
+//! back gone when downloaded again for them. An unreadable log is named,
+//! and never counted as green: none of its tests is recorded.
 //! A log that stops before its runner's summary in a run the forge lists
 //! as cancelled (a newer push superseded it, say) is not named: the run
 //! stopped it, and none of its tests is recorded either. A cancelled run
@@ -745,8 +745,10 @@ fn read_run(
     for job in forge.jobs(run)? {
         let bytes = match forge.job_log(&job)? {
             Fetched::Got(bytes) => bytes,
+            // Its tests, if any, are left out.
             Fetched::Gone => {
                 any_gone = true;
+                logs.partial = true;
                 continue;
             }
         };
@@ -2451,6 +2453,65 @@ mod tests {
         let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
         assert_eq!((summary.read, summary.recorded), (1, 1));
         assert_eq!(summary.skipped_total(), 0);
+    }
+
+    /// A forge listing one run with `artifacts`, each with its archive
+    /// (gone when `None`), and a job for each of `logs`, whose log it is
+    /// (gone when `None`).
+    struct Kept {
+        artifacts: Vec<(Artifact, Option<Vec<u8>>)>,
+        logs: Vec<Option<&'static str>>,
+    }
+
+    impl Forge for Kept {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok((0..self.logs.len() as u64)
+                .map(|id| Job {
+                    id,
+                    name: Tainted::raw(format!("job {id}")),
+                    url: format!("https://forge.example/job/{id}"),
+                })
+                .collect())
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(self.artifacts.iter().map(|(a, _)| a.clone()).collect())
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            Ok(match self.logs[job.id as usize] {
+                Some(log) => Fetched::Got(log.as_bytes().to_vec()),
+                None => Fetched::Gone,
+            })
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            let (_, archive) = self
+                .artifacts
+                .iter()
+                .find(|(a, _)| a.id == artifact.id)
+                .unwrap();
+            Ok(archive.clone().map_or(Fetched::Gone, Fetched::Got))
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "kept".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_read_from_job_logs_past_one_gone_is_partial() {
+        let read = |logs| {
+            backfilled_one(&Kept {
+                artifacts: Vec::new(),
+                logs,
+            })
+        };
+        assert_eq!(read(vec![Some(WHOLE_NEXTEST), Some(NO_TESTS)]), (false, 1));
+        assert_eq!(read(vec![Some(WHOLE_NEXTEST), None]), (true, 1));
+        assert_eq!(read(vec![None, Some(WHOLE_NEXTEST)]), (true, 1));
     }
 
     #[test]
