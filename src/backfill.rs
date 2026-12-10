@@ -55,8 +55,8 @@
 //!
 //! A run read and skipped for good (it was cancelled before its tests
 //! finished, its output named no test or showed none ran, it left no test
-//! output, its logs and artifacts expired, or its every log or artifact
-//! file with test output was unreadable)
+//! output, its logs and artifacts expired, or it gave no verdicts and a
+//! log or artifact file with test output was unreadable)
 //! is noted in the store by the same identity, with [`READER`], and a
 //! later backfill skips it for that reason without fetching its jobs,
 //! logs or artifacts (a forge that lists no attempts is still asked the

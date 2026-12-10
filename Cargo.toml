@@ -19,7 +19,8 @@ tempfile = "3"
 thiserror = "2"
 flate2 = "1"
 # Reads CI artifact archives. Only inflating is needed; the inflate backend is
-# flate2's default one, enabled by the flate2 dependency above.
+# flate2's default one, enabled by the flate2 dependency above. A bump that
+# changes which archives it reads raises backfill::READER (src/backfill/zip.rs).
 zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
 secrecy = "0.10"
 sha2 = "0.10"

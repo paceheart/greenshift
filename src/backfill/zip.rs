@@ -15,10 +15,11 @@
 //! bytes between them than the archive holds, so no share of it is decoded
 //! over and over.
 //!
-//! An archive refused here is unreadable, and a run whose test output is
-//! all unreadable is noted by backfill for good under its readers'
-//! version: a change here that reads an archive it refused before, a
-//! raised cap or a new format, raises [`crate::backfill::READER`].
+//! An archive refused here is unreadable, and a run left with no verdicts
+//! by an unreadable file is noted by backfill for good under its readers'
+//! version: a change that reads an archive refused before, here (a raised
+//! cap or a new format) or in the `zip` crate pinned in `Cargo.toml`,
+//! raises [`crate::backfill::READER`].
 
 use std::io::{Cursor, Read};
 
