@@ -1002,8 +1002,8 @@ completed.
   one is downloaded a second time for them. One that comes back gone
   then leaves its logs' tests out, so a run with verdicts from its other
   logs is partial. Any other file (a build's binaries, say) is passed
-  over unread and costs nothing, and a
-  run whose artifacts' JUnit names a test is read as if they held no log.
+  over unread and costs nothing, and a run whose artifacts' JUnit names
+  a test is read as if they held no log.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   by the backfill that reads it (one that finds its run noted, below,
