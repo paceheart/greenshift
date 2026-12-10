@@ -2001,6 +2001,20 @@ mod tests {
         assert_eq!(summary.recorded, 0);
         assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
         assert!(store.history(&[]).unwrap().runs().is_empty());
+
+        // Noted, it is skipped again for that reason, nothing downloaded
+        // and nothing named.
+        let downloaded = forge.downloaded.borrow().len();
+        told.clear();
+        let summary = backfill(&forge, Some(&mut store), true, |event| {
+            if let Event::Unreadable(what) = event {
+                told.push(what.to_owned());
+            }
+        })
+        .unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+        assert_eq!(forge.downloaded.borrow().len(), downloaded);
+        assert!(told.is_empty(), "{told:?}");
     }
 
     #[test]

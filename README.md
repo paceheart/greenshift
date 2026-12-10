@@ -1015,11 +1015,12 @@ completed.
   skipped as `cancelled before its tests finished`.
 - An artifact the forge lists as over 256 MiB is not downloaded, as archives
   are read whole into memory: it is named on stderr by the backfill that
-  reads its run, with its listed size and the cap, and counted unreadable. It makes the run partial only when
-  nothing else in the run gives verdicts, and then the run is skipped as
-  unreadable. When the run's other artifacts or logs give verdicts, they
-  say what ran, so the run is partial only if they make it so (a big build
-  binary uploaded every run still leaves full runs).
+  reads its run, with its listed size and the cap, and counted unreadable.
+  It makes the run partial only when nothing else in the run gives
+  verdicts, and then the run is skipped as unreadable. When the run's other
+  artifacts or logs give verdicts, they say what ran, so the run is partial
+  only if they make it so (a big build binary uploaded every run still
+  leaves full runs).
 - Each run is recorded as started when its run attempt started (GitHub's
   `run_started_at`, Forgejo's `started`), so history orders it among the
   runs of its time, not as the newest.
@@ -1057,14 +1058,16 @@ completed.
   exit 1; what it recorded stays, so run it again later.
 - A run read and skipped for good (cancelled before its tests finished, no
   test named, none ran, no test output, its logs expired, or its test output
-  unreadable, as when a sharded run's shard artifacts expired or its only
-  test output is an artifact over 256 MiB) is noted in the store, and
-  backfilling again skips it for the same reason without fetching its jobs,
-  logs or artifacts (on Forgejo it still costs the one request for the run's
-  latest attempt), so a repository with more runs than one hour's rate limit
-  can read is read over several backfills. A run noted by a greenshift whose
-  readers read differently (such as before artifacts' logs were read) is
-  read again. A snapshot carries none of these notes, and a restore empties them.
+  unreadable, as when a sharded run's shard artifacts expired, or when
+  nothing else in it gives verdicts past an artifact over 256 MiB, which
+  may have held its tests) is noted in the store, and backfilling again
+  skips it for the same reason without fetching its jobs, logs or artifacts
+  (on Forgejo it still costs the one request for the run's latest attempt),
+  so a repository with more runs than one hour's rate limit can read is
+  read over several backfills. A run noted by a greenshift whose readers
+  read differently (such as before artifacts' logs were read) is read
+  again. A snapshot carries none of these notes, and a restore empties
+  them.
 - `--dry-run` reads every run not recorded or noted as skipped, and
   writes nothing. Either way backfill
   says how many runs it found, how many it could read, and why the rest
