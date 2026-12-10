@@ -268,7 +268,9 @@ fn a_cancelled_runs_cut_off_log_is_skipped_as_cancelled_not_unreadable() {
 fn backfilling_again_adds_no_duplicate_runs() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("history.sqlite");
-    backfill(&db, &[]).success();
+    backfill(&db, &[])
+        .success()
+        .stderr(predicate::str::contains("run 104"));
     assert_eq!(count_runs(&db), 5);
     backfill(&db, &[])
         .success()
@@ -276,7 +278,13 @@ fn backfilling_again_adds_no_duplicate_runs() {
             "found 11 runs; read 0; skipped 11",
         ))
         .stdout(predicate::str::contains("5 already recorded"))
-        .stdout(predicate::str::contains("recorded 0 runs"));
+        .stdout(predicate::str::contains("recorded 0 runs"))
+        // 104, unreadable, was noted by the first backfill: it is counted
+        // so again, but not read again, so not named again.
+        .stdout(predicate::str::contains(
+            "1 every log or artifact file with test output was unreadable",
+        ))
+        .stderr(predicate::str::contains("run 104").not());
     assert_eq!(count_runs(&db), 5);
 }
 
@@ -309,7 +317,9 @@ fn a_dry_run_counts_what_it_found_read_and_skipped_and_writes_nothing() {
     backfill(&db, &["--dry-run"])
         .success()
         .stdout(predicate::str::contains("5 already recorded"))
-        .stdout(predicate::str::contains("would record 0 runs"));
+        .stdout(predicate::str::contains("would record 0 runs"))
+        // 104, noted unreadable, is not read again.
+        .stderr(predicate::str::contains("run 104").not());
     assert_eq!(count_runs(&db), 5);
 }
 

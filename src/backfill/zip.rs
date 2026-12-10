@@ -14,6 +14,12 @@
 //! claims stops there. And the data of the files read may take no more
 //! bytes between them than the archive holds, so no share of it is decoded
 //! over and over.
+//!
+//! An archive refused here is unreadable, and a run left with no verdicts
+//! by an unreadable file is noted by backfill for good under its readers'
+//! version: a change that reads an archive refused before, here (a raised
+//! cap or a new format) or in the `zip` crate pinned in `Cargo.toml`,
+//! raises [`crate::backfill::READER`].
 
 use std::io::{Cursor, Read};
 
