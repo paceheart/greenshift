@@ -55,14 +55,15 @@
 //!
 //! A run read and skipped for good (it was cancelled before its tests
 //! finished, its output named no test or showed none ran, it left no test
-//! output, or its logs and artifacts expired)
+//! output, its logs and artifacts expired, or its every log or artifact
+//! file with test output was unreadable)
 //! is noted in the store by the same identity, with [`READER`], and a
 //! later backfill skips it for that reason without fetching its jobs,
 //! logs or artifacts (a forge that lists no attempts is still asked the
 //! run's latest attempt, which its identity names), so a repository whose
 //! runs take more than one rate limit window to read is read across
-//! several backfills. A run whose test output was
-//! unreadable is read again, as a later greenshift may read it.
+//! several backfills. A run noted with readers at another version is read
+//! again, as they may read it.
 //!
 //! Nor is a run recorded that greenshift already recorded natively, by
 //! `ingest` or `run` inside it:
@@ -106,9 +107,11 @@ pub const SOURCE: &str = "backfill";
 /// never equals the key of a report file's bytes.
 const KEY_PREFIX: &[u8] = b"greenshift-backfill-v1\0";
 
-/// The version of what backfill reads a run with: its log readers and the
-/// JUnit it takes. A change that could read a run an earlier version
-/// skipped for good raises it, so those runs are read again.
+/// The version of what backfill reads a run with: its log readers, the
+/// JUnit it takes, and the largest artifact it downloads
+/// ([`zip::MAX_WANTED`]). A change that could read a run an earlier
+/// version skipped for good, an unreadable one included, raises it, so
+/// those runs are read again.
 pub const READER: i64 = 2;
 
 /// The endings, in any case, of the names of the artifact files backfill
@@ -184,10 +187,11 @@ impl Skip {
     }
 
     /// What the store notes, for a run skipped for good after reading it,
-    /// and `None` for any other skip: one decided before reading, which
-    /// costs nothing to decide again, or an unreadable one.
+    /// unreadable ones included, and `None` for any other skip: one
+    /// decided before reading, which costs nothing to decide again.
     fn noted(self) -> Option<&'static str> {
         match self {
+            Skip::Unreadable => Some("unreadable"),
             Skip::Cancelled => Some("cancelled"),
             Skip::NoneNamed => Some("none-named"),
             Skip::NoneRan => Some("none-ran"),
@@ -200,6 +204,7 @@ impl Skip {
     /// The skip the store noted as `noted`, if this greenshift knows it.
     fn from_noted(noted: &str) -> Option<Skip> {
         [
+            Skip::Unreadable,
             Skip::Cancelled,
             Skip::NoneNamed,
             Skip::NoneRan,
@@ -1057,6 +1062,80 @@ mod tests {
         );
     }
 
+    /// [`UnreadableArtifact`], counting the jobs, artifacts, logs and
+    /// archives asked for.
+    #[derive(Default)]
+    struct CountedUnreadable(std::cell::Cell<usize>);
+
+    impl CountedUnreadable {
+        fn ask(&self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    impl Forge for CountedUnreadable {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            UnreadableArtifact.runs()
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            self.ask();
+            UnreadableArtifact.jobs(run)
+        }
+        fn artifacts(&self, run: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            self.ask();
+            UnreadableArtifact.artifacts(run)
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            self.ask();
+            UnreadableArtifact.job_log(job)
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            self.ask();
+            UnreadableArtifact.artifact_archive(artifact)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            UnreadableArtifact.run_identity(run)
+        }
+        fn describe(&self) -> String {
+            "counted unreadable artifact".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_unreadable_run_is_noted_and_not_fetched_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let summary = backfill(&UnreadableArtifact, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+
+        let forge = CountedUnreadable::default();
+        let mut told = 0;
+        let summary = backfill(&forge, Some(&mut store), true, |event| {
+            if let Event::Unreadable(_) = event {
+                told += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(forge.0.get(), 0, "the noted run's output is fetched again");
+        assert_eq!(
+            summary.skipped.into_iter().collect::<Vec<_>>(),
+            [(Skip::Unreadable, 1)]
+        );
+        assert_eq!(told, 0);
+    }
+
+    #[test]
+    fn test_backfill_unreadable_run_noted_by_a_reader_before_is_read_again() {
+        let mut store = Store::open_in_memory().unwrap();
+        let key = ReportKey::from_bytes(None, &keyed(&UnreadableArtifact.run_identity(&run(1, 1))));
+        store
+            .record_backfill_skip(key.digest(), READER - 1, "unreadable")
+            .unwrap();
+        let forge = CountedUnreadable::default();
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_ne!(forge.0.get(), 0, "the run is not read again");
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+    }
+
     /// A forge listing one run with one job, whose log is `log`.
     struct OneLog(&'static str);
 
@@ -1177,13 +1256,12 @@ mod tests {
         assert_eq!(skipped(summary), both);
         assert_eq!(forge.asked(), [1, 2]);
 
-        // Run 1's green log is not fetched again, and is skipped for the
-        // reason it was; run 2's unreadable log is, as a later greenshift
-        // may read it.
+        // Neither run's log is fetched again: run 1's green one and run
+        // 2's unreadable one are each skipped for the reason they were.
         let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
         assert_eq!(summary.found, 2);
         assert_eq!(skipped(summary), both);
-        assert_eq!(forge.asked(), [2]);
+        assert_eq!(forge.asked(), Vec::<u64>::new());
     }
 
     /// A zip archive storing the text `files`, as an artifact upload

@@ -1055,14 +1055,15 @@ completed.
   cannot match. If the forge refuses (a rate limit, say), backfill stops with
   exit 1; what it recorded stays, so run it again later.
 - A run read and skipped for good (cancelled before its tests finished, no
-  test named, none ran, no test output, or its logs expired) is noted in the
-  store, and backfilling again skips it for the same reason without fetching
-  its jobs, logs or artifacts (on Forgejo it still costs the one request for
-  the run's latest attempt), so a repository with more runs than one hour's
-  rate limit can read is read over several backfills. A run whose test
-  output was unreadable is read again, and so is one noted by an older
-  greenshift whose readers read less (such as before artifacts' logs were
-  read). A snapshot carries none of these notes, and a restore empties them.
+  test named, none ran, no test output, its logs expired, or its test output
+  unreadable, as when a sharded run's shard artifacts expired or its only
+  test output is an artifact over 256 MiB) is noted in the store, and
+  backfilling again skips it for the same reason without fetching its jobs,
+  logs or artifacts (on Forgejo it still costs the one request for the run's
+  latest attempt), so a repository with more runs than one hour's rate limit
+  can read is read over several backfills. A run noted by a greenshift whose
+  readers read differently (such as before artifacts' logs were read) is
+  read again. A snapshot carries none of these notes, and a restore empties them.
 - `--dry-run` reads every run not recorded or noted as skipped, and
   writes nothing. Either way backfill
   says how many runs it found, how many it could read, and why the rest
