@@ -27,10 +27,11 @@
 //! which name a file but no namespace. Such a summary's failures are the
 //! `lein test :only <ns>/<var>` lines after it, indented or not, each
 //! failed or in error as the blocks naming its var say; when the blocks
-//! were cut short, or name a var two such lines share, a test they do not
-//! tell apart failed if lein counted no errors, erred if it counted no
-//! failures, and, when every block lein counted is shown, failed or erred
-//! as every block naming its var agrees. A summed summary with failures
+//! were cut short (a failure cut short outweighs the errors shown), or
+//! name a var two such lines share, a test they do not tell apart failed
+//! if lein counted no errors, erred if it counted no failures, and, when
+//! every block lein counted is shown, failed or erred as every block
+//! naming its var agrees. A summed summary with failures
 //! but no such line is unreadable, as it names no namespace: the shards'
 //! own logs, where a run's artifacts keep them, do.
 
@@ -120,7 +121,10 @@ impl Sharded<'_> {
                 .iter()
                 .filter(|(_, b)| names((ns, var), *b))
                 .collect();
-            if !mine.is_empty() && !mine.iter().any(|(_, b)| shared(*b)) {
+            // A failure outweighs an error, so a test whose blocks shown
+            // all erred may have failed in one cut short.
+            let told = shown_fails == fails || mine.iter().any(|(o, _)| *o == Outcome::Failed);
+            if told && !mine.is_empty() && !mine.iter().any(|(_, b)| shared(*b)) {
                 for (outcome, _) in mine {
                     verdicts.note(ns, name, *outcome, None);
                 }
@@ -533,6 +537,24 @@ mod tests {
             read(&sharded("1 failures, 1 errors.", tail)),
             Reading::Unreadable(_)
         ));
+        // A test whose only block shown erred may have failed in a block
+        // cut short: a failure outweighs an error.
+        let tail = "ERROR in (adds) (b_test.clj:3)\n\n\
+                    \x20 lein test :only a.b-test/adds\n";
+        assert!(matches!(
+            read(&sharded("1 failures, 1 errors.", tail)),
+            Reading::Unreadable(_)
+        ));
+        // One whose block shown failed did, whatever was cut short.
+        let tail = "FAIL in (adds) (b_test.clj:3)\n\n\
+                    \x20 lein test :only a.b-test/adds\n";
+        assert_eq!(
+            read(&sharded("1 failures, 1 errors.", tail)),
+            Reading::Read {
+                cases: vec![case("a.b-test", "adds", Outcome::Failed)],
+                complete: false,
+            }
+        );
     }
 
     #[test]
