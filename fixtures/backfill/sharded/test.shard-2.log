@@ -1,0 +1,18 @@
+shard 2 — 4f2a9c1 — src/ and test/ clean
+
+lein test orchard.sluice-test
+
+lein test :only orchard.sluice-test/opens-on-flood
+
+ERROR in (opens-on-flood) (sluice.clj:12)
+Uncaught exception, not in assertion.
+expected: nil
+  actual: java.lang.IllegalStateException: gate jammed
+ at orchard.sluice$open.invokeStatic (sluice.clj:12)
+
+lein test orchard.weir-test
+
+Ran 11 tests containing 23 assertions.
+0 failures, 1 errors.
+Tests failed.
+SHARD-EXIT:1

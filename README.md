@@ -97,9 +97,10 @@ greenshift ingest target/nextest/default/junit.xml \
   `run nextest` records every actual execution separately, even with identical
   reports. Older history has no raw report fingerprints and stays unkeyed;
   its first new keyed import may coexist with an equivalent legacy observation.
-- Stores opened for writing and exported snapshots use schema 7 (5 added
+- Stores opened for writing and exported snapshots use schema 8 (5 added
   report memberships, 6 the Actions run attempt a run was recorded in, 7 when
-  each run started, which orders history), even
+  each run started, which orders history, 8 the runs `backfill` read and
+  skipped, which no snapshot carries), even
   for unkeyed executions. Read-only opens and snapshot export do not migrate
   their input. Upgrade every importer, runner and trusted
   publisher sharing the store or history ref together; older binaries reject
@@ -108,7 +109,7 @@ greenshift ingest target/nextest/default/junit.xml \
   A stale or rolled-back CI pin can leave the job green while printing
   ⚠ warnings containing `unsupported snapshot schema version` and
   `History was not published`: history publication stops and that run's artifact
-  is not recovered automatically. Move the pin forward to a schema-7-capable release; do not
+  is not recovered automatically. Move the pin forward to a schema-8-capable release; do not
   downgrade the database.
   Membership survives snapshot export, merge and restore. Publication keeps
   the remote destination's grouping/provenance; restore into an existing store
@@ -665,9 +666,9 @@ greenshift init nextest --release v0.2.0 \
   --sha256 36a30034902f29885c9763d868aae1ea773ca79ddc710465c025a9f4c524074b
 ```
 
-That example pins a schema-4 release. Before writing or publishing schema-7
+That example pins a schema-4 release. Before writing or publishing schema-8
 history, upgrade all its writers and trusted publishers
-to a schema-7-capable release. Regenerate installed workflows with that
+to a schema-8-capable release. Regenerate installed workflows with that
 release's independently checked checksum and `--force`. Init validates the
 tag and checksum format, not the downloaded binary's schema support. Both
 jobs use the same pin; do not substitute a publisher built by the test job
@@ -941,11 +942,12 @@ greenshift backfill --repo OWNER/REPO [--ci github|forgejo] [--db PATH] [--dry-r
 Records the test results that past GitHub Actions or Forgejo Actions runs
 left behind, from before greenshift was there, as history runs. Nothing is
 re-run: for each completed pushed run, oldest first, it reads the JUnit XML
-files in the run's artifacts, as `ingest` reads them, or, when they hold no
-test, each job's log, for `lein test` (clojure.test) or `cargo nextest run`
-output. It reads every run the forge still lists, as far back as its logs
-and artifacts are kept (90 days by default on GitHub); there is no option
-to read less.
+files in the run's artifacts, as `ingest` reads them; when they hold no
+test, the artifacts' `.log` and `.txt` files, for a test runner's own log;
+and when those name no test, each job's log, for `lein test` (clojure.test)
+or `cargo nextest run` output. It reads every run the forge still lists, as
+far back as its logs and artifacts are kept (90 days by default on GitHub);
+there is no option to read less.
 
 ```
 GITHUB_TOKEN="$(gh auth token)" greenshift backfill --repo acme/widgets --dry-run
@@ -981,6 +983,25 @@ completed.
 - clojure.test names only failing tests, so a run read from `lein test`
   logs holds its failures and errors, and is partial; a green one names no
   test and is skipped. nextest names every test it ran.
+- A suite run as several `lein test`s writing to files of their own (shards)
+  may log only their summed summary, `across N shard(s) in Ts` and the
+  shards' `FAIL in` blocks, which name a file but no namespace. Its
+  failures are the `lein test :only ns/var` lines after that summary, the
+  rerun lines lein prints for each failing test; with failures and no such
+  line, the log is unreadable (`sharded summary names no namespace`).
+  Where the run's artifacts keep the shards' own logs, their failures are
+  read from them instead, and the job's log is not read, so no failure is
+  read twice. Artifacts are often kept for less time than the run is
+  listed, so this reads recent runs.
+- Of a run's artifacts, only files whose names end in `.xml`
+  (`JUNIT_FILES` in `src/backfill.rs`) are unpacked first, under caps of
+  64 MiB each and 256 MiB between them in one artifact. Only when no
+  artifact's JUnit names a test are files whose names end in `.log` or
+  `.txt` (`LOG_FILES`) unpacked, under the same caps, as test logs, each
+  recognised by what it holds, as a job's log is; each artifact holding
+  one is downloaded a second time for them. Any other file (a
+  build's binaries, say) is passed over unread and costs nothing, and a
+  run whose artifacts' JUnit names a test is read as if they held no log.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   and none of its tests is recorded, so none counts as passing; the run's
@@ -1033,7 +1054,17 @@ completed.
   Forgejo at another address (inside a cluster, say) records runs backfill
   cannot match. If the forge refuses (a rate limit, say), backfill stops with
   exit 1; what it recorded stays, so run it again later.
-- `--dry-run` reads everything and writes nothing. Either way backfill
+- A run read and skipped for good (cancelled before its tests finished, no
+  test named, none ran, no test output, or its logs expired) is noted in the
+  store, and backfilling again skips it for the same reason without fetching
+  its jobs, logs or artifacts (on Forgejo it still costs the one request for
+  the run's latest attempt), so a repository with more runs than one hour's
+  rate limit can read is read over several backfills. A run whose test
+  output was unreadable is read again, and so is one noted by an older
+  greenshift whose readers read less (such as before artifacts' logs were
+  read). A snapshot carries none of these notes, and a restore empties them.
+- `--dry-run` reads every run not recorded or noted as skipped, and
+  writes nothing. Either way backfill
   says how many runs it found, how many it could read, and why the rest
   were skipped, among them `already recorded natively` and `not finished
   before the oldest native run, which has no CI run id`.

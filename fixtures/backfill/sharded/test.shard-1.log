@@ -1,0 +1,16 @@
+shard 1 — 4f2a9c1 — src/ and test/ clean
+
+lein test orchard.ledger-test
+
+lein test :only orchard.ledger-test/balances-carry-over
+
+FAIL in (balances-carry-over) (ledger_test.clj:41)
+expected: (= 3 (count rows))
+  actual: (not (= 3 2))
+
+lein test orchard.trellis-test
+
+Ran 19 tests containing 57 assertions.
+1 failures, 0 errors.
+Tests failed.
+SHARD-EXIT:1

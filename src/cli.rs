@@ -120,9 +120,9 @@ pub enum Command {
     /// Restore or publish durable history, or print its immutable cache key.
     History(HistoryArgs),
     /// Record the test results past GitHub or Forgejo Actions runs left
-    /// behind (JUnit artifacts, else job logs), as far back as the forge
-    /// keeps them, as history runs with source `backfill`. Backfilling
-    /// again adds only runs not yet recorded.
+    /// behind (JUnit artifacts, else test logs in artifacts, else job
+    /// logs), as far back as the forge keeps them, as history runs with
+    /// source `backfill`. Backfilling again adds only runs not yet recorded.
     Backfill(BackfillArgs),
     /// Set the repository up to run its tests with greenshift in CI: write
     /// the CI workflow, pinned to a greenshift release, and add

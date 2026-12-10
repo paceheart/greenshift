@@ -1,0 +1,26 @@
+2026-11-15T11:38:19.3100538Z ##[group]Run lein deps && ./scripts/test-parallel.sh :all --jobs 3
+2026-11-15T11:38:19.3101132Z [36;1mlein deps && ./scripts/test-parallel.sh :all --jobs 3[0m
+2026-11-15T11:38:19.3123589Z shell: /usr/bin/bash -e {0}
+2026-11-15T11:38:19.3123929Z env:
+2026-11-15T11:38:19.3126276Z   VAELII_TEST_BACKEND: memory-columnar
+2026-11-15T11:38:19.3126587Z   VAELII_GATE_OUT: logs/test-backends
+2026-11-15T11:38:19.3126855Z ##[endgroup]
+2026-11-15T11:38:22.7526765Z running 441 namespaces at :all across 3 shard(s) — ed354e6 — src/, test/, resources/, bench/ and the project files clean — logs in logs/test-backends
+2026-11-15T13:03:39.1881866Z 
+2026-11-15T13:03:39.1882451Z Ran 7926 tests containing 826955 assertions.
+2026-11-15T13:03:39.1882810Z 1 failures, 0 errors.
+2026-11-15T13:03:39.1883055Z across 3 shard(s) in 5117s
+2026-11-15T13:03:39.2042309Z 
+2026-11-15T13:03:39.2042791Z failing tests:
+2026-11-15T13:03:39.2067611Z FAIL in (the-constraint-only-reading-proves-every-sentence-the-entailment-derives) (starter_test.clj:94)
+2026-11-15T13:03:39.2068225Z expected: (empty? (remove (fn [[c s]] (v/ask? off s c)) derived))
+2026-11-15T13:03:39.2069755Z   actual: (not (empty? ([CxUniverse (binary_predicate nat/a03YdQGg5s9dCELLp0)] [CxUniverse (binary_predicate nat/a0DlLYPRYWsRTbwkD2)] [CxUniverse (binary_predicate nat/a0JSrx76yHzpk0GE0E)] [CxUniverse (binary_pr
+2026-11-15T13:03:39.2070976Z 
+2026-11-15T13:03:39.2114596Z ##[error]Process completed with exit code 1.
+2026-11-15T13:03:39.2166403Z ##[group]Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+2026-11-15T13:03:39.2166706Z with:
+2026-11-15T13:03:39.2166882Z   name: deep-memory-columnar-jdk25
+2026-11-15T13:03:39.2167092Z   path: logs/test-backends/
+2026-11-15T13:03:39.2167280Z   if-no-files-found: ignore
+2026-11-15T13:03:39.2167471Z   retention-days: 14
+2026-11-15T13:03:39.2170466Z ##[endgroup]
