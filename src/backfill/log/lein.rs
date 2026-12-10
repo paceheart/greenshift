@@ -27,8 +27,9 @@
 //! which name a file but no namespace. Such a summary's failures are the
 //! `lein test :only <ns>/<var>` lines after it, indented or not, each
 //! failed or in error as the blocks naming its var say; when the blocks
-//! were cut short, a test none names failed if lein counted no errors,
-//! and erred if it counted no failures. A summed summary with failures
+//! were cut short, or name a var two such lines share, a test they do not
+//! tell apart failed if lein counted no errors, and erred if it counted
+//! no failures. A summed summary with failures
 //! but no such line is unreadable, as it names no namespace: the shards'
 //! own logs, where a run's artifacts keep them, do.
 
@@ -102,14 +103,26 @@ impl Sharded<'_> {
                 block.unwrap_or_default()
             ));
         }
+        // A block another rerun line's var names too names no namespace:
+        // which of them it belongs to, it does not say.
+        let shared = |block: Option<&str>| {
+            self.reruns
+                .iter()
+                .filter(|&&rerun| names(rerun, block))
+                .count()
+                > 1
+        };
         for &(ns, var) in &self.reruns {
             let name = if var == ns { FIXTURES } else { var };
-            let mut named = false;
-            for (outcome, _) in self.blocks.iter().filter(|(_, b)| names((ns, var), *b)) {
-                verdicts.note(ns, name, *outcome, None);
-                named = true;
-            }
-            if named {
+            let mine: Vec<_> = self
+                .blocks
+                .iter()
+                .filter(|(_, b)| names((ns, var), *b))
+                .collect();
+            if !mine.is_empty() && !mine.iter().any(|(_, b)| shared(*b)) {
+                for (outcome, _) in mine {
+                    verdicts.note(ns, name, *outcome, None);
+                }
                 continue;
             }
             let outcome = match (fails, errors) {
@@ -511,6 +524,33 @@ mod tests {
             read(&sharded("1 failures, 1 errors.", tail)),
             Reading::Unreadable(_)
         ));
+    }
+
+    #[test]
+    fn test_read_sharded_summary_does_not_give_a_var_shared_by_two_namespaces_the_others_block() {
+        // Both namespaces' `adds` failed or erred: which did which, the
+        // blocks do not say, as they name no namespace.
+        let tail = "FAIL in (adds) (b_test.clj:3)\n\nERROR in (adds) (c_test.clj:5)\n\n\
+                    \x20 lein test :only a.b-test/adds\n\
+                    \x20 lein test :only a.c-test/adds\n";
+        assert!(matches!(
+            read(&sharded("1 failures, 1 errors.", tail)),
+            Reading::Unreadable(_)
+        ));
+        // With only failures counted, both failed.
+        let tail = "FAIL in (adds) (b_test.clj:3)\n\n\
+                    \x20 lein test :only a.b-test/adds\n\
+                    \x20 lein test :only a.c-test/adds\n";
+        assert_eq!(
+            read(&sharded("2 failures, 0 errors.", tail)),
+            Reading::Read {
+                cases: vec![
+                    case("a.b-test", "adds", Outcome::Failed),
+                    case("a.c-test", "adds", Outcome::Failed),
+                ],
+                complete: false,
+            }
+        );
     }
 
     #[test]
