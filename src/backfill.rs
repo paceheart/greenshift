@@ -2580,11 +2580,20 @@ mod tests {
         assert_eq!(read(vec![Some(CHAIN_LOG), Some(NO_TESTS)]), (false, 3));
         // A second job, with only a log, ran a test its JUnit leaves out.
         assert_eq!(read(vec![Some(CHAIN_LOG), Some(WHOLE_NEXTEST)]), (true, 3));
-        // A second job whose log is gone, or cut off, may have.
+        // One named as a test of its JUnit is, but in another suite.
+        let other_suite = "    Starting 1 test across 1 binary\n\
+                           \x20       PASS [   0.004s] crate-a links-snap\n\
+                           \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n";
+        assert_eq!(read(vec![Some(CHAIN_LOG), Some(other_suite)]), (true, 3));
+        // A second job whose log is gone, cut off or unreadable, may have.
         assert_eq!(read(vec![Some(CHAIN_LOG), None]), (true, 3));
         let cut_off = "    Starting 3 tests across 1 binary\n\
                        \x20       PASS [   0.003s] crate-a passes\n";
         assert_eq!(read(vec![Some(CHAIN_LOG), Some(cut_off)]), (true, 3));
+        let unreadable = "    Starting 2 tests across 1 binary\n\
+                          \x20       PASS [   0.003s] crate-a passes\n\
+                          \x20    Summary [   0.010s] 2 tests run: 2 passed, 0 skipped\n";
+        assert_eq!(read(vec![Some(CHAIN_LOG), Some(unreadable)]), (true, 3));
     }
 
     #[test]
