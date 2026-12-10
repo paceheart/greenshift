@@ -8,7 +8,8 @@
 //! - 101: lein, three jobs: one red (failures, errors and a fixture error),
 //!   one green, and a lint job with no tests.
 //! - 102 (attempt 2): cargo nextest, with a retried flaky test and a timeout.
-//! - 103: a JUnit artifact, preferred to its job's lein log, which disagrees.
+//! - 103: a JUnit artifact, preferred to its job's lein log, which disagrees,
+//!   and a second artifact, expired.
 //! - 104: a lein log cut off by a JVM crash: unreadable.
 //! - 105: a green lein log, which names no test.
 //! - 106: still running.
@@ -166,10 +167,11 @@ fn backfill_records_runs_whose_verdicts_match_the_logs() {
         ]
     );
 
-    // A JUnit artifact is read in preference to the job's log.
+    // A JUnit artifact is read in preference to the job's log. The run is
+    // partial: its expired artifact's tests are left out.
     assert_eq!(
         run(&conn, RUN_103),
-        Some(("backfill".into(), false, Some("main".into())))
+        Some(("backfill".into(), true, Some("main".into())))
     );
     assert_eq!(
         verdicts(&conn, RUN_103),

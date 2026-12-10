@@ -1009,6 +1009,12 @@ completed.
   logs is partial. Any other file (a build's binaries, say) is passed
   over unread and costs nothing, and a run whose artifacts' JUnit names
   a test is read as if they held no log.
+- A run whose artifacts' JUnit names a test has its jobs' logs read too,
+  only to say whether it is whole; their tests are not recorded. It is
+  partial when a job's log names a test the JUnit does not (a job with
+  only a log), or is gone, cut off or unreadable, or when one of its
+  artifacts not listed over 256 MiB expired or came back gone: their
+  tests may be ones the JUnit leaves out.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   by the backfill that reads it (one that finds its run noted, below,
