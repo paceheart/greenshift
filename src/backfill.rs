@@ -200,7 +200,8 @@ impl Skip {
 
     /// What the store notes, for a run skipped for good after reading it,
     /// unreadable ones included, and `None` for any other skip: one
-    /// decided before reading, which costs nothing to decide again.
+    /// decided before reading, which costs nothing to decide again, or
+    /// [`Skip::Unsettled`], which the next backfill reads again on purpose.
     fn noted(self) -> Option<&'static str> {
         match self {
             Skip::Unreadable => Some("unreadable"),
@@ -1407,9 +1408,11 @@ mod tests {
 
     /// A forge listing one run, with one job whose log is a sharded
     /// summary and one artifact, listed `expired` or not, whose download
-    /// is gone; it counts the log's fetches and the artifact's downloads.
+    /// is gone, but for the first one if `first` is set; it counts the
+    /// log's fetches and the artifact's downloads.
     struct ShardsGone {
         expired: bool,
+        first: Option<Vec<u8>>,
         log_fetches: std::cell::Cell<usize>,
         downloads: std::cell::Cell<usize>,
     }
@@ -1418,6 +1421,7 @@ mod tests {
         fn new(expired: bool) -> Self {
             ShardsGone {
                 expired,
+                first: None,
                 log_fetches: std::cell::Cell::new(0),
                 downloads: std::cell::Cell::new(0),
             }
@@ -1454,7 +1458,10 @@ mod tests {
         }
         fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
             self.downloads.set(self.downloads.get() + 1);
-            Ok(Fetched::Gone)
+            Ok(match &self.first {
+                Some(archive) if self.downloads.get() == 1 => Fetched::Got(archive.clone()),
+                _ => Fetched::Gone,
+            })
         }
         fn run_identity(&self, run: &Run) -> String {
             format!("{} {}", run.id, run.attempt)
@@ -1478,6 +1485,25 @@ mod tests {
         let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
         assert_eq!(summary.skipped.get(&Skip::Unsettled), Some(&1));
         assert_eq!(forge.fetched(), (2, 2));
+    }
+
+    #[test]
+    fn test_backfill_run_unreadable_past_an_artifact_gone_when_its_logs_are_read_is_not_noted() {
+        // The artifact holds a log, so it is downloaded again for it, and
+        // is gone then.
+        let forge = ShardsGone {
+            first: Some(stored_zip(&[("test.shard-1.log", "nothing to test\n")])),
+            ..ShardsGone::new(false)
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        let key = ReportKey::from_bytes(None, &keyed(&forge.run_identity(&run(1, 1))));
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unsettled), Some(&1));
+        assert_eq!(forge.fetched(), (1, 2));
+        assert_eq!(store.backfill_skip(key.digest(), READER).unwrap(), None);
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unsettled), Some(&1));
+        assert_eq!(forge.fetched(), (2, 3));
     }
 
     #[test]
