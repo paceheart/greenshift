@@ -1018,7 +1018,8 @@ completed.
   may be ones the JUnit leaves out. An artifact listed as expired does not
   by itself make the run partial, as an artifact kept for a day (a
   build's output, say) would make every older run so; a shard's JUnit
-  that expired is caught by its job's log naming tests the JUnit does not.
+  that expired is caught by its job's log naming tests the JUnit does not,
+  which a green clojure.test log, naming none, cannot.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   by the backfill that reads it (one that finds its run noted, below,

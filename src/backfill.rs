@@ -35,7 +35,8 @@
 //! with only a log), or is gone, cut off or unreadable, or when an
 //! artifact listed, not as expired, is gone when downloaded. One listed as
 //! expired does not by itself make the run partial: it went as its
-//! retention says, and the jobs' logs say whether the JUnit is whole.
+//! retention says, and the jobs' logs say whether the JUnit is whole, as
+//! far as they name tests (a green clojure.test log names none).
 //! Any other unreadable log is named, and never
 //! counted as green: none of its tests is recorded.
 //! A log that stops before its runner's summary in a run the forge lists
