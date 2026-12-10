@@ -1538,8 +1538,9 @@ mod tests {
     }
 
     impl LogPastGone {
-        /// Each run that, past an artifact gone, would be noted, with the
-        /// skip it is noted as: the log's, and whether the run is cancelled.
+        /// Each run that, past an artifact gone, would be noted: the skip
+        /// it is noted as, whether it is cancelled, and its job's log, or
+        /// `None` if gone.
         const NOTED: [(Skip, bool, Option<&'static str>); 4] = [
             (
                 Skip::Cancelled,
