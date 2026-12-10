@@ -451,6 +451,23 @@ pub fn validate(path: &Path) -> Result<(), SnapshotError> {
     load(path).map(|_| ())
 }
 
+/// [`validate`], for a snapshot read from history, which greenshift wrote:
+/// it also rejects one holding a store's own bookkeeping, the runs
+/// `backfill` skipped, which no snapshot carries. A restore into no store
+/// keeps the snapshot as the store, so such rows would be taken as its own.
+pub fn validate_published(path: &Path) -> Result<(), SnapshotError> {
+    let (conn, version) = open_checked(path)?;
+    load_connection(&conn, version)?;
+    if version >= 8
+        && conn.query_row("SELECT EXISTS (SELECT 1 FROM backfill_skips)", [], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Err(invalid("snapshot carries runs backfill skipped"));
+    }
+    Ok(())
+}
+
 /// The history ids of the runs a valid snapshot holds, in row order. Like
 /// [`validate`], it rejects any snapshot that is not canonical greenshift data,
 /// so each id is 32 lowercase hex digits: safe as one Git ref name component.

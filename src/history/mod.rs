@@ -686,7 +686,7 @@ impl Remote {
         }
         let bytes = self.git(["cat-file", "blob", parts[2]], None)?;
         decompress(&bytes, path)?;
-        snapshot::validate(path).map_err(error)
+        snapshot::validate_published(path).map_err(error)
     }
 
     fn cached(&self, dir: &Path, oid: &str, stage: &Path) -> Result<(), HistoryError> {
@@ -717,7 +717,7 @@ impl Remote {
             return Err(error("cached snapshot does not match canonical commit"));
         }
         decompress(&bytes, stage)?;
-        snapshot::validate(stage).map_err(error)
+        snapshot::validate_published(stage).map_err(error)
     }
 
     /// Restore canonical history, optionally using the exact immutable cache
@@ -2040,6 +2040,48 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(2));
         });
         assert!(remote.head().unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn test_restore_refuses_a_ref_whose_snapshot_carries_backfill_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("store");
+        fixture(&database, "ci");
+        let snapshot = dir.path().join("snapshot");
+        snapshot::snapshot(&database, &snapshot).unwrap();
+        // A snapshot greenshift never writes: a store's skip notes in it.
+        crate::store::Store::open(&snapshot)
+            .unwrap()
+            .record_backfill_skip(&"ab".repeat(32), 2, "none-named")
+            .unwrap();
+        snapshot::validate(&snapshot).unwrap();
+        let remote = remote_repository(&dir.path().join("remote.git"));
+        let blob = remote
+            .git(
+                ["hash-object", "-w", "--stdin"],
+                Some(&compress(&snapshot).unwrap()),
+            )
+            .unwrap();
+        let blob = std::str::from_utf8(&blob).unwrap().trim();
+        let tree = remote
+            .git(
+                ["mktree"],
+                Some(format!("100644 blob {blob}\t{BLOB}\n").as_bytes()),
+            )
+            .unwrap();
+        let commit = remote
+            .git(
+                ["commit-tree", std::str::from_utf8(&tree).unwrap().trim()],
+                Some(b"snapshot with skips\n"),
+            )
+            .unwrap();
+        let oid = std::str::from_utf8(&commit).unwrap().trim();
+        remote
+            .git(["push", &remote.url, &format!("{oid}:{HISTORY_REF}")], None)
+            .unwrap();
+        let output = dir.path().join("restored");
+        assert!(remote.restore(&output, None).is_err());
+        assert!(!output.exists());
     }
 
     #[test]
