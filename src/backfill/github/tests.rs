@@ -306,3 +306,47 @@ fn test_backfill_reads_only_pushed_runs() {
         );
     }
 }
+
+#[test]
+fn test_a_skipped_job_which_keeps_no_log_leaves_its_run_whole() {
+    // GitHub lists a job its `if:` skipped, and answers its log 404, as
+    // for an expired one; it never ran, so its run is not partial for it.
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs?per_page=100&page=1".to_owned(),
+        ok(
+            r#"{"workflow_runs":[{"id":5,"event":"push","status":"completed",
+            "conclusion":"success","head_sha":"0123456789abcdef0123456789abcdef01234567"}]}"#,
+        ),
+    );
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/artifacts?per_page=100&page=1".to_owned(),
+        ok(r#"{"artifacts":[]}"#),
+    );
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/attempts/1/jobs?per_page=100&page=1".to_owned(),
+        ok(r#"{"jobs":[
+            {"id":40,"name":"nextest","conclusion":"success"},
+            {"id":41,"name":"deploy","conclusion":"skipped"}
+        ]}"#),
+    );
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/jobs/40/logs".to_owned(),
+        ok("    Starting 1 test across 1 binary\n\
+            \x20       PASS [   0.004s] crate-a mod::passes\n\
+            \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n"),
+    );
+    let forge = GitHub::new(fake, "acme/widgets".parse().unwrap(), "github.com");
+    let mut store = crate::store::Store::open_in_memory().unwrap();
+    let summary = crate::backfill::backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+    assert_eq!(summary.recorded, 1, "{summary:?}");
+    let history = store.history(&[]).unwrap();
+    assert!(!history.runs()[0].partial());
+    let ids: Vec<u64> = forge
+        .jobs(&forge.runs().unwrap()[0])
+        .unwrap()
+        .iter()
+        .map(|job| job.id)
+        .collect();
+    assert_eq!(ids, [40]);
+}

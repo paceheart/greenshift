@@ -1020,7 +1020,9 @@ completed.
   by the backfill that reads it (one that finds its run noted, below,
   only counts it) and none of its tests is recorded, so none counts as
   passing; the run's other jobs still are, as a partial run. So are they
-  when a job's log is gone (expired) and others' are not.
+  when a job's log is gone (expired) and others' are not. A job skipped
+  (GitHub's `conclusion`, Forgejo's `status`: `skipped`) never ran and
+  keeps no log, so it is not read.
 - A run the forge lists as cancelled (GitHub's `conclusion`, Forgejo's
   `status`: `cancelled`), as when a newer push supersedes it, stops its
   logs partway: a log cut off before the runner's summary is not named on

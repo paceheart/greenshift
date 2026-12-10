@@ -27,14 +27,14 @@
 //! artifact files its verdicts came from. It is partial when it does not
 //! name the whole suite: a clojure.test log names only failing tests, and
 //! an unreadable log or artifact file leaves its tests out, as does a job
-//! log gone among readable ones, or an artifact holding logs that comes
-//! back gone when downloaded again for them. A run read from its
-//! artifacts' JUnit has its jobs' logs read too, only for this: it is
-//! partial when one names a test the JUnit does not (a job with only a
-//! log), or is gone, cut off or unreadable, or when an artifact is gone
-//! (expired, or gone when downloaded) that was not listed over the cap.
-//! An unreadable log is named, and never counted as green: none of
-//! its tests is recorded.
+//! log gone among readable ones (a job skipped never ran, keeps no log
+//! and is not listed), or an artifact holding logs that comes back gone
+//! when downloaded again for them. A run read from its artifacts' JUnit
+//! has its jobs' logs read too, only for this: it is partial when one
+//! names a test the JUnit does not (a job with only a log), or is gone,
+//! cut off or unreadable, or when an artifact is gone (expired, or gone
+//! when downloaded) that was not listed over the cap. An unreadable log
+//! is named, and never counted as green: none of its tests is recorded.
 //! A log that stops before its runner's summary in a run the forge lists
 //! as cancelled (a newer push superseded it, say) is not named: the run
 //! stopped it, and none of its tests is recorded either. A cancelled run

@@ -621,6 +621,33 @@ fn a_job_of_a_run_with_no_page_is_named_not_given_a_guessed_address() {
     );
 }
 
+#[test]
+fn test_a_skipped_job_which_keeps_no_log_is_not_listed() {
+    let mut fake = Fake::default();
+    fake.answers.insert(
+        "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
+        ok(r#"[{"id":40,"name":"test","attempt":1,"status":"success"},
+              {"id":41,"name":"deploy","attempt":1,"status":"skipped"}]"#),
+    );
+    let forge = fake_widgets(fake);
+    let run = Run {
+        id: 5,
+        attempt: 1,
+        commit: None,
+        branch: None,
+        tag: None,
+        pushed: true,
+        completed: true,
+        cancelled: false,
+        created_at: String::new(),
+        started_at: String::new(),
+        updated_at: String::new(),
+        url: None,
+    };
+    let ids: Vec<u64> = forge.jobs(&run).unwrap().iter().map(|job| job.id).collect();
+    assert_eq!(ids, [40]);
+}
+
 /// A listing of completed pushed runs 5 and 6, created and finished on
 /// the first and second of January 2020, and the answers run 5 gives to
 /// be read: one job, at attempt 1, whose lein log names a failing test,

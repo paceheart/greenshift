@@ -110,7 +110,8 @@ pub trait Forge {
     fn latest_attempt(&self, run: &Run) -> Result<Option<Run>, ForgeError> {
         Ok(Some(run.clone()))
     }
-    /// The jobs of the run's attempt.
+    /// The jobs of the run's attempt, but those skipped, which never ran
+    /// and keep no log.
     fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError>;
     /// The artifacts the run uploaded.
     fn artifacts(&self, run: &Run) -> Result<Vec<Artifact>, ForgeError>;

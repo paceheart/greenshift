@@ -207,6 +207,8 @@ impl<T: Transport> Forge for GitHub<T> {
         );
         self.listing(&path, "jobs")?
             .iter()
+            // A job its `if:` skipped never ran, and keeps no log.
+            .filter(|job| text(job, "conclusion").as_deref() != Some("skipped"))
             .map(|job| {
                 let id = id(job, &path)?;
                 Ok(Job {
