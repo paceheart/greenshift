@@ -23,10 +23,10 @@
 //! counted unreadable, as an archive over that cap would be.
 //!
 //! A run with verdicts is recorded as one history run, with source
-//! [`SOURCE`], its commit and branch, and as `files` the jobs or artifact
-//! files its verdicts came from. It is partial when it does not name the
-//! whole suite: a clojure.test log names only failing tests, and an
-//! unreadable log or artifact file leaves its tests out, as does an
+//! [`SOURCE`], its commit, its branch or tag, and as `files` the jobs or
+//! artifact files its verdicts came from. It is partial when it does not
+//! name the whole suite: a clojure.test log names only failing tests, and
+//! an unreadable log or artifact file leaves its tests out, as does an
 //! artifact holding logs that comes back gone when downloaded again for
 //! them. An unreadable log is named, and never counted as green: none of
 //! its tests is recorded.
@@ -393,7 +393,7 @@ pub fn backfill(
             files: &verdicts.files,
             partial: verdicts.partial,
             branch: run.branch.as_deref(),
-            tag: None,
+            tag: run.tag.as_deref(),
             ci_run: None,
             started_at: started_at.as_deref(),
         };
@@ -831,6 +831,7 @@ mod tests {
             attempt,
             commit: None,
             branch: None,
+            tag: None,
             pushed: true,
             completed: true,
             cancelled: false,
@@ -2120,6 +2121,52 @@ mod tests {
         // out unread, may be others.
         assert_eq!(recorded.results().len(), 1);
         assert!(recorded.partial());
+    }
+
+    /// [`UnreadableArtifactWholeLog`], its run on a tag.
+    struct OnTag;
+
+    impl Forge for OnTag {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![Run {
+                tag: Some("v1.0.0".to_owned()),
+                ..run(1, 1)
+            }])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            UnreadableArtifactWholeLog.jobs(run)
+        }
+        fn artifacts(&self, run: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            UnreadableArtifactWholeLog.artifacts(run)
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            UnreadableArtifactWholeLog.job_log(job)
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            UnreadableArtifactWholeLog.artifact_archive(artifact)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            UnreadableArtifactWholeLog.run_identity(run)
+        }
+        fn describe(&self) -> String {
+            "on a tag".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_on_a_tag_is_recorded_on_the_tag_with_no_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let summary = backfill(&OnTag, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.recorded, 1);
+        let recorded: (Option<String>, Option<String>) = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT branch, tag FROM runs", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(recorded, (None, Some("v1.0.0".to_owned())));
     }
 
     #[test]

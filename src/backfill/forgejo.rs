@@ -11,9 +11,12 @@
 //!   (`waiting`, `running`, `blocked`); there is no `conclusion`. Any
 //!   other status is taken as not finished.
 //! - Its commit is `commit_sha`; its branch `prettyref`, which for a pull
-//!   request's run is `#N`, no branch. Its times are `created`, `started`
-//!   and `updated` (or `stopped`), written in the Forgejo's own time zone
-//!   (they are moved to UTC); the Unix epoch is unset.
+//!   request's run is `#N`, no branch, and for a tag push's the tag: a run
+//!   whose `event_payload` (the event's own JSON) has a `ref` of
+//!   `refs/tags/NAME` is on tag NAME, with no branch. Its times are
+//!   `created`, `started` and `updated` (or `stopped`), written in the
+//!   Forgejo's own time zone (they are moved to UTC); the Unix epoch is
+//!   unset.
 //! - It was pushed when both `event` and `trigger_event` (if given) are
 //!   `push`.
 //! - A listing (the runs, a run's artifacts) pages by `limit` and `page`,
@@ -327,15 +330,28 @@ fn finished(status: &str) -> bool {
     matches!(status, "success" | "failure" | "cancelled" | "skipped")
 }
 
+/// The tag a run's push event pushed: its `event_payload`'s `ref`, when
+/// that is `refs/tags/NAME`.
+fn pushed_tag(item: &Value) -> Option<String> {
+    let payload: Value = serde_json::from_str(&text(item, "event_payload")?).ok()?;
+    text(&payload, "ref")?
+        .strip_prefix("refs/tags/")
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned)
+}
+
 fn run(item: &Value, request: &str) -> Result<Run, ForgeError> {
     let created_at = time(item, "created").unwrap_or_default();
+    let tag = pushed_tag(item);
     Ok(Run {
         id: id(item, request)?,
         attempt: 1,
         commit: text(item, "commit_sha").and_then(|sha| sha.parse::<CommitId>().ok()),
-        // A pull request's run is `#N`: no branch.
+        // A pull request's run is `#N`: no branch. A tag's is the tag.
         branch: text(item, "prettyref")
-            .filter(|branch| !branch.is_empty() && !branch.starts_with('#')),
+            .filter(|branch| !branch.is_empty() && !branch.starts_with('#'))
+            .filter(|_| tag.is_none()),
+        tag,
         pushed: text(item, "event").as_deref() == Some("push")
             && text(item, "trigger_event").is_none_or(|event| event == "push"),
         completed: text(item, "status").is_some_and(|status| finished(&status)),

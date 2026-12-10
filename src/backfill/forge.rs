@@ -19,6 +19,8 @@ pub struct Run {
     pub commit: Option<CommitId>,
     /// The branch it ran on, if any.
     pub branch: Option<String>,
+    /// The tag it ran on, if a tag's push ran it; never with a branch.
+    pub tag: Option<String>,
     /// Whether a push ran it (on GitHub, a `push` event). History takes
     /// only pushed runs, as `history publish` does: no pull request's,
     /// schedule's, manual dispatch's or any other event's results.

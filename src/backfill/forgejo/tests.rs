@@ -153,6 +153,17 @@ fn a_pull_requests_pretty_ref_is_no_branch() {
 }
 
 #[test]
+fn a_tag_pushs_run_is_on_its_tag_not_a_branch() {
+    // 7201's `prettyref` is `v1.0.0`; its push payload's ref says it is a
+    // tag.
+    let runs = widgets().runs().unwrap();
+    let tagged = find(&runs, 7201);
+    assert_eq!(tagged.branch, None);
+    assert_eq!(tagged.tag.as_deref(), Some("v1.0.0"));
+    assert_eq!(find(&runs, 7203).tag, None);
+}
+
+#[test]
 fn a_run_not_started_has_no_start_and_unset_times_are_none() {
     let runs = widgets().runs().unwrap();
     // 7201's start is Forgejo's unset time, 1970-01-01T00:00:00Z: no start
@@ -361,6 +372,7 @@ fn artifacts_are_read_page_by_page_until_a_page_is_empty() {
         attempt: 1,
         commit: None,
         branch: None,
+        tag: None,
         pushed: true,
         completed: true,
         cancelled: false,
@@ -593,6 +605,7 @@ fn a_job_of_a_run_with_no_page_is_named_not_given_a_guessed_address() {
         attempt: 1,
         commit: None,
         branch: None,
+        tag: None,
         pushed: true,
         completed: true,
         cancelled: false,
