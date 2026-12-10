@@ -1602,8 +1602,7 @@ mod tests {
     }
 
     #[test]
-    fn test_backfill_run_read_from_its_logs_past_an_artifact_gone_when_its_logs_are_read_is_partial(
-    ) {
+    fn test_backfill_run_read_from_its_logs_past_an_artifact_gone_in_its_logs_pass_is_partial() {
         // The gone artifact held a log, whose tests are left out of the
         // verdicts read from the other artifact's log or the job's.
         for kept in [true, false] {
