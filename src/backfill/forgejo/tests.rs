@@ -626,8 +626,8 @@ fn test_a_skipped_job_which_keeps_no_log_is_not_listed() {
     let mut fake = Fake::default();
     fake.answers.insert(
         "/repos/acme/widgets/actions/runs/5/jobs".to_owned(),
-        ok(r#"[{"id":40,"name":"test","attempt":1,"status":"success"},
-              {"id":41,"name":"deploy","attempt":1,"status":"skipped"}]"#),
+        ok(r#"[{"id":40,"name":"gate","attempt":1,"status":"skipped"},
+              {"id":41,"name":"test","attempt":1,"status":"success"}]"#),
     );
     let forge = fake_widgets(fake);
     let run = Run {
@@ -642,10 +642,22 @@ fn test_a_skipped_job_which_keeps_no_log_is_not_listed() {
         created_at: String::new(),
         started_at: String::new(),
         updated_at: String::new(),
-        url: None,
+        url: Some("https://forgejo.example.org/acme/widgets/actions/runs/5".to_owned()),
     };
-    let ids: Vec<u64> = forge.jobs(&run).unwrap().iter().map(|job| job.id).collect();
-    assert_eq!(ids, [40]);
+    // The job after it is still at its place on the run's page.
+    let jobs: Vec<(u64, String)> = forge
+        .jobs(&run)
+        .unwrap()
+        .into_iter()
+        .map(|job| (job.id, job.url))
+        .collect();
+    assert_eq!(
+        jobs,
+        [(
+            41,
+            "https://forgejo.example.org/acme/widgets/actions/runs/5/jobs/1".to_owned()
+        )]
+    );
 }
 
 /// A listing of completed pushed runs 5 and 6, created and finished on
