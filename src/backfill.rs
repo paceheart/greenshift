@@ -26,8 +26,10 @@
 //! [`SOURCE`], its commit and branch, and as `files` the jobs or artifact
 //! files its verdicts came from. It is partial when it does not name the
 //! whole suite: a clojure.test log names only failing tests, and an
-//! unreadable log or artifact file leaves its tests out. An unreadable log
-//! is named, and never counted as green: none of its tests is recorded.
+//! unreadable log or artifact file leaves its tests out, as does an
+//! artifact holding logs that comes back gone when downloaded again for
+//! them. An unreadable log is named, and never counted as green: none of
+//! its tests is recorded.
 //! A log that stops before its runner's summary in a run the forge lists
 //! as cancelled (a newer push superseded it, say) is not named: the run
 //! stopped it, and none of its tests is recorded either. A cancelled run
@@ -670,9 +672,11 @@ fn read_run(
     for artifact in with_logs {
         let archive = match forge.artifact_archive(&artifact)? {
             Fetched::Got(archive) => archive,
+            // Its logs, seen when it was first downloaded, are left out.
             Fetched::Gone => {
                 any_gone = true;
                 any_vanished = true;
+                logged.partial = true;
                 continue;
             }
         };
@@ -1525,6 +1529,87 @@ mod tests {
         let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
         assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
         assert_eq!(forge.fetched(), (1, 0));
+    }
+
+    /// A whole nextest run, naming every test it ran.
+    const WHOLE_NEXTEST: &str = "    Starting 1 test across 1 binary\n\
+        \x20       PASS [   0.004s] crate-a mod::passes\n\
+        \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n";
+
+    /// A forge listing one run with an artifact holding a log, gone when
+    /// downloaded again for it, and a whole nextest run kept in another
+    /// artifact if `kept`, else as its one job's log.
+    struct LogGoneWithWholeRun {
+        kept: bool,
+        downloads: std::cell::Cell<usize>,
+    }
+
+    impl LogGoneWithWholeRun {
+        fn new(kept: bool) -> Self {
+            LogGoneWithWholeRun {
+                kept,
+                downloads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Forge for LogGoneWithWholeRun {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, run: &Run) -> Result<Vec<Job>, ForgeError> {
+            if self.kept {
+                Ok(Vec::new())
+            } else {
+                OneLog(WHOLE_NEXTEST).jobs(run)
+            }
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            let artifact = |id, name| Artifact {
+                id,
+                name: Tainted::raw(name),
+                expired: false,
+                size_in_bytes: Some(64),
+            };
+            let mut artifacts = vec![artifact(8, "shard-output")];
+            if self.kept {
+                artifacts.push(artifact(7, "nextest-output"));
+            }
+            Ok(artifacts)
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            OneLog(WHOLE_NEXTEST).job_log(job)
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            Ok(match artifact.id {
+                7 => Fetched::Got(stored_zip(&[("nextest.log", WHOLE_NEXTEST)])),
+                _ => {
+                    self.downloads.set(self.downloads.get() + 1);
+                    if self.downloads.get() == 1 {
+                        Fetched::Got(stored_zip(&[("test.shard-1.log", SHARD_1)]))
+                    } else {
+                        Fetched::Gone
+                    }
+                }
+            })
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "log gone with whole run".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_read_from_its_logs_past_an_artifact_gone_in_its_logs_pass_is_partial() {
+        // The gone artifact held a log, whose tests are left out of the
+        // verdicts read from the other artifact's log or the job's.
+        for kept in [true, false] {
+            let forge = LogGoneWithWholeRun::new(kept);
+            assert_eq!(backfilled_one(&forge), (true, 1), "kept: {kept}");
+            assert_eq!(forge.downloads.get(), 2, "kept: {kept}");
+        }
     }
 
     /// A forge listing one run, cancelled or not, with one job whose log
