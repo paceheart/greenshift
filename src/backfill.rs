@@ -63,7 +63,10 @@
 //! run's latest attempt, which its identity names), so a repository whose
 //! runs take more than one rate limit window to read is read across
 //! several backfills. A run noted with readers at another version is read
-//! again, as they may read it.
+//! again, as they may read it. A run left unreadable while an artifact the
+//! forge listed, not as expired, came back gone is skipped as
+//! [`Skip::Unsettled`] and not noted: the next backfill reads it again, as
+//! the forge may give that artifact then.
 //!
 //! Nor is a run recorded that greenshift already recorded natively, by
 //! `ingest` or `run` inside it:
@@ -152,6 +155,10 @@ pub enum Skip {
     NotBeforeNative,
     /// Its every log or artifact file with test output was unreadable.
     Unreadable,
+    /// Its every log or artifact file with test output was unreadable,
+    /// and an artifact the forge listed, not as expired, came back gone:
+    /// not noted, as the next backfill may find it.
+    Unsettled,
     /// It was cancelled before its tests finished: its logs with test
     /// output stop before their runner's summary.
     Cancelled,
@@ -178,6 +185,9 @@ impl Skip {
                 "not finished before the oldest native run, which has no CI run id"
             }
             Skip::Unreadable => "every log or artifact file with test output was unreadable",
+            Skip::Unsettled => {
+                "unreadable, and an artifact the forge listed came back gone: read again next backfill"
+            }
             Skip::Cancelled => "cancelled before its tests finished",
             Skip::NoneNamed => {
                 "no test named: clojure.test names only failing tests, and none failed"
@@ -551,6 +561,8 @@ fn read_run(
     // Output that names only failing tests (clojure.test's) named none.
     let mut none_named = false;
     let mut any_gone = false;
+    // An artifact listed, not as expired, that came back gone.
+    let mut any_vanished = false;
 
     let mut junit = Verdicts {
         cases: Vec::new(),
@@ -589,6 +601,7 @@ fn read_run(
             Fetched::Got(archive) => archive,
             Fetched::Gone => {
                 any_gone = true;
+                any_vanished = true;
                 continue;
             }
         };
@@ -657,6 +670,7 @@ fn read_run(
             Fetched::Got(archive) => archive,
             Fetched::Gone => {
                 any_gone = true;
+                any_vanished = true;
                 continue;
             }
         };
@@ -756,6 +770,8 @@ fn read_run(
     }
     Ok(if !logs.cases.is_empty() {
         Ok(logs)
+    } else if any_unreadable && any_vanished {
+        Err(Skip::Unsettled)
     } else if any_unreadable {
         Err(Skip::Unreadable)
     } else if any_cancelled {
@@ -1389,6 +1405,101 @@ mod tests {
         );
     }
 
+    /// A forge listing one run, with one job whose log is a sharded
+    /// summary and one artifact, listed `expired` or not, whose download
+    /// is gone; it counts the log's fetches and the artifact's downloads.
+    struct ShardsGone {
+        expired: bool,
+        log_fetches: std::cell::Cell<usize>,
+        downloads: std::cell::Cell<usize>,
+    }
+
+    impl ShardsGone {
+        fn new(expired: bool) -> Self {
+            ShardsGone {
+                expired,
+                log_fetches: std::cell::Cell::new(0),
+                downloads: std::cell::Cell::new(0),
+            }
+        }
+
+        /// The log's fetches and the artifact's downloads so far.
+        fn fetched(&self) -> (usize, usize) {
+            (self.log_fetches.get(), self.downloads.get())
+        }
+    }
+
+    impl Forge for ShardsGone {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok(vec![Job {
+                id: 11,
+                name: Tainted::raw("suite (:all)"),
+                url: "https://forge.example/job/11".to_owned(),
+            }])
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(vec![Artifact {
+                id: 7,
+                name: Tainted::raw("suite-output"),
+                expired: self.expired,
+                size_in_bytes: Some(64),
+            }])
+        }
+        fn job_log(&self, _: &Job) -> Result<Fetched, ForgeError> {
+            self.log_fetches.set(self.log_fetches.get() + 1);
+            Ok(Fetched::Got(SHARDED_JOB.as_bytes().to_vec()))
+        }
+        fn artifact_archive(&self, _: &Artifact) -> Result<Fetched, ForgeError> {
+            self.downloads.set(self.downloads.get() + 1);
+            Ok(Fetched::Gone)
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "shards gone".to_owned()
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_unreadable_past_an_artifact_listed_but_gone_is_not_noted() {
+        let forge = ShardsGone::new(false);
+        let mut store = Store::open_in_memory().unwrap();
+        let key = ReportKey::from_bytes(None, &keyed(&forge.run_identity(&run(1, 1))));
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unsettled), Some(&1));
+        assert_eq!(forge.fetched(), (1, 1));
+        // The forge listed the artifact, then said it was gone: a later
+        // pass may find it, so nothing is noted and the run is read again.
+        assert_eq!(store.backfill_skip(key.digest(), READER).unwrap(), None);
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unsettled), Some(&1));
+        assert_eq!(forge.fetched(), (2, 2));
+    }
+
+    #[test]
+    fn test_backfill_run_unreadable_past_an_artifact_listed_expired_is_noted() {
+        let forge = ShardsGone::new(true);
+        let mut store = Store::open_in_memory().unwrap();
+        let key = ReportKey::from_bytes(None, &keyed(&forge.run_identity(&run(1, 1))));
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+        assert_eq!(forge.fetched(), (1, 0));
+        assert_eq!(
+            store
+                .backfill_skip(key.digest(), READER)
+                .unwrap()
+                .as_deref(),
+            Some("unreadable")
+        );
+        let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+        assert_eq!(summary.skipped.get(&Skip::Unreadable), Some(&1));
+        assert_eq!(forge.fetched(), (1, 0));
+    }
+
     #[test]
     fn test_backfill_prefers_shard_logs_to_the_job_log_and_reads_each_failure_once() {
         for job in [SHARDED_JOB, SHARDED_JOB_RERUN] {
@@ -1984,8 +2095,11 @@ mod tests {
     #[test]
     fn test_backfill_run_whose_only_test_output_would_be_an_artifact_over_the_cap_is_not_full() {
         // Nothing else in the run gives verdicts: the artifact over the
-        // cap may have held all its tests, so no full run is recorded.
+        // cap may have held all its tests, so no full run is recorded. The
+        // other artifact holds no test output: one that came back gone
+        // would leave the run unsettled, not noted.
         let forge = ListedSize {
+            archive: Some(stored_zip(&[("notes.md", "nothing to test\n")])),
             log: Some(NO_TESTS),
             ..ListedSize::new(zip::MAX_WANTED + 1)
         };
