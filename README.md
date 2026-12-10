@@ -1014,8 +1014,8 @@ completed.
   their tests are still recorded, as a partial run; with none, the run is
   skipped as `cancelled before its tests finished`.
 - An artifact the forge lists as over 256 MiB is not downloaded, as archives
-  are read whole into memory: it is named on stderr, with its listed size
-  and the cap, and counted unreadable. It makes the run partial only when
+  are read whole into memory: it is named on stderr by the backfill that
+  reads its run, with its listed size and the cap, and counted unreadable. It makes the run partial only when
   nothing else in the run gives verdicts, and then the run is skipped as
   unreadable. When the run's other artifacts or logs give verdicts, they
   say what ran, so the run is partial only if they make it so (a big build
