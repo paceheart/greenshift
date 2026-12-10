@@ -182,6 +182,7 @@ impl<T: Transport> Forge for GitHub<T> {
                     attempt: run.get("run_attempt").and_then(Value::as_u64).unwrap_or(1),
                     commit: text(run, "head_sha").and_then(|sha| sha.parse::<CommitId>().ok()),
                     branch: text(run, "head_branch").filter(|branch| !branch.is_empty()),
+                    tag: None,
                     pushed: text(run, "event").as_deref() == Some("push"),
                     completed: text(run, "status").as_deref() == Some("completed"),
                     cancelled: text(run, "conclusion").as_deref() == Some("cancelled"),

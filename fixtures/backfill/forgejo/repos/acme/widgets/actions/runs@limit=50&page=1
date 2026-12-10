@@ -205,7 +205,7 @@
       "need_approval": false,
       "approved_by": 0,
       "event": "push",
-      "event_payload": "{}",
+      "event_payload": "{\"ref\":\"refs/tags/v1.0.0\",\"before\":\"0000000000000000000000000000000000000000\",\"after\":\"1c2b3a49581c2b3a49581c2b3a49581c2b3a4958\",\"compare_url\":\"https://forgejo.example.org/acme/widgets/compare/0000000000000000000000000000000000000000...1c2b3a49581c2b3a49581c2b3a49581c2b3a4958\",\"commits\":[],\"total_commits\":0,\"head_commit\":null,\"pusher\":{\"id\":2,\"login\":\"dev\"},\"sender\":{\"id\":2,\"login\":\"dev\"}}",
       "trigger_event": "push",
       "status": "success",
       "started": "1970-01-01T00:00:00Z",
