@@ -57,8 +57,8 @@
 //! version 7 opened read-only is read as if migrated so.
 //!
 //! Schema version 8 adds `backfill_skips`: one row per forge run attempt
-//! `backfill` read and skipped for good (no test output, no test named,
-//! none ran, or its logs expired), keyed by the same digest as
+//! `backfill` read and skipped for good (cancelled before its tests
+//! finished, no test output, no test named, none ran, or its logs expired), keyed by the same digest as
 //! `runs.ci_run`, with the version of backfill's readers that read it and
 //! why it was skipped, so a later backfill does not fetch it again. It is
 //! this store's own bookkeeping, not history: a snapshot carries none of

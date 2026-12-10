@@ -1054,8 +1054,8 @@ completed.
   Forgejo at another address (inside a cluster, say) records runs backfill
   cannot match. If the forge refuses (a rate limit, say), backfill stops with
   exit 1; what it recorded stays, so run it again later.
-- A run read and skipped for good (no test named, none ran, no test
-  output, or its logs expired) is noted in the store, and backfilling
+- A run read and skipped for good (cancelled before its tests finished,
+  no test named, none ran, no test output, or its logs expired) is noted in the store, and backfilling
   again skips it for the same reason without fetching its jobs, logs or
   artifacts (on Forgejo it still costs the one request for the run's
   latest attempt), so a repository with more runs than one hour's rate

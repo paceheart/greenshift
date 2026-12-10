@@ -53,8 +53,9 @@
 //! run listed with no start of its own is not taken as started when it
 //! was created for this: a re-run not yet started would read the same.
 //!
-//! A run read and skipped for good (its output named no test or showed
-//! none ran, it left no test output, or its logs and artifacts expired)
+//! A run read and skipped for good (it was cancelled before its tests
+//! finished, its output named no test or showed none ran, it left no test
+//! output, or its logs and artifacts expired)
 //! is noted in the store by the same identity, with [`READER`], and a
 //! later backfill skips it for that reason without fetching its jobs,
 //! logs or artifacts (a forge that lists no attempts is still asked the
@@ -187,6 +188,7 @@ impl Skip {
     /// costs nothing to decide again, or an unreadable one.
     fn noted(self) -> Option<&'static str> {
         match self {
+            Skip::Cancelled => Some("cancelled"),
             Skip::NoneNamed => Some("none-named"),
             Skip::NoneRan => Some("none-ran"),
             Skip::Expired => Some("expired"),
@@ -198,6 +200,7 @@ impl Skip {
     /// The skip the store noted as `noted`, if this greenshift knows it.
     fn from_noted(noted: &str) -> Option<Skip> {
         [
+            Skip::Cancelled,
             Skip::NoneNamed,
             Skip::NoneRan,
             Skip::Expired,
@@ -1561,6 +1564,34 @@ mod tests {
         fn describe(&self) -> String {
             "cancelled log".to_owned()
         }
+    }
+
+    #[test]
+    fn test_backfill_notes_a_run_cancelled_before_its_tests_finished() {
+        let forge = CancelledLog(
+            "    Starting 3 tests across 1 binary\n\
+             \x20       PASS [   0.003s] crate-a passes\n",
+        );
+        let mut store = Store::open_in_memory().unwrap();
+        for _ in 0..2 {
+            let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
+            assert_eq!(
+                summary.skipped.into_iter().collect::<Vec<_>>(),
+                [(Skip::Cancelled, 1)]
+            );
+        }
+        let listed = Run {
+            cancelled: true,
+            ..run(1, 1)
+        };
+        let key = ReportKey::from_bytes(None, &keyed(&forge.run_identity(&listed)));
+        assert_eq!(
+            store
+                .backfill_skip(key.digest(), READER)
+                .unwrap()
+                .as_deref(),
+            Some("cancelled")
+        );
     }
 
     #[test]
