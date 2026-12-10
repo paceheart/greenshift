@@ -976,7 +976,9 @@ completed.
 
 - Each run read is recorded as one run with source `backfill`, its commit
   and branch, and as files the jobs or artifact files it came from. On
-  Forgejo, a tag push's run is recorded on its tag, with no branch. GitHub
+  Forgejo, a tag push's run is recorded on its tag, with no branch; one
+  backfilled before greenshift did so keeps a branch of the tag's name and
+  no tag, and a later backfill skips it as already recorded. GitHub
   names no ref for a run, only a `head_branch`, which for a tag push's run
   is the tag's name, so there it is recorded on a branch of that name.
 - Only a run a push started (the `push` event) is read: history
