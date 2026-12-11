@@ -446,6 +446,9 @@ impl<T: Transport> Forge for Forgejo<T> {
         self.items(&request, "jobs")?
             .iter()
             .enumerate()
+            // A job skipped never ran, and keeps no log; its place on the
+            // run's page is kept.
+            .filter(|(_, job)| text(job, "status").as_deref() != Some("skipped"))
             .map(|(place, job)| {
                 let id = id(job, &request)?;
                 Ok(Job {

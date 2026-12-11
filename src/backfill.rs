@@ -26,10 +26,19 @@
 //! [`SOURCE`], its commit, its branch or tag, and as `files` the jobs or
 //! artifact files its verdicts came from. It is partial when it does not
 //! name the whole suite: a clojure.test log names only failing tests, and
-//! an unreadable log or artifact file leaves its tests out, as does an
-//! artifact holding logs that comes back gone when downloaded again for
-//! them. An unreadable log is named, and never counted as green: none of
-//! its tests is recorded.
+//! an unreadable log or artifact file leaves its tests out, as does a job
+//! log gone among readable ones (a job skipped never ran, keeps no log
+//! and is not listed), or an artifact holding logs that comes back gone
+//! when downloaded again for them. A run read from its artifacts' JUnit
+//! has its jobs' logs read too, only for this, none of them recorded or
+//! named: it is partial when one names a test the JUnit does not (a job
+//! with only a log), or is gone, cut off or unreadable, or when an
+//! artifact listed, not as expired, is gone when downloaded. One listed as
+//! expired does not by itself make the run partial: it went as its
+//! retention says, and the jobs' logs say whether the JUnit is whole, as
+//! far as they name tests (a green clojure.test log names none).
+//! Any other unreadable log is named, and never
+//! counted as green: none of its tests is recorded.
 //! A log that stops before its runner's summary in a run the forge lists
 //! as cancelled (a newer push superseded it, say) is not named: the run
 //! stopped it, and none of its tests is recorded either. A cancelled run
@@ -565,7 +574,8 @@ fn read_run(
     // Output that names only failing tests (clojure.test's) named none.
     let mut none_named = false;
     let mut any_gone = false;
-    // An artifact listed, not as expired, that came back gone.
+    // An artifact listed, not as expired, that came back gone: its JUnit
+    // is left out of the other artifacts'.
     let mut any_vanished = false;
 
     let mut junit = Verdicts {
@@ -577,6 +587,9 @@ fn read_run(
     // names them, never their bytes, which are downloaded again if needed.
     let mut with_logs = Vec::new();
     for artifact in forge.artifacts(run)? {
+        // One listed as expired went as its retention says, most often a
+        // build's output with no test output: the jobs' logs, not it, say
+        // whether a run's JUnit is whole.
         if artifact.expired {
             any_gone = true;
             continue;
@@ -660,6 +673,7 @@ fn read_run(
         }
     }
     if !junit.cases.is_empty() {
+        junit.partial |= any_vanished || logs_name_more(forge, run, &junit.cases)?;
         return Ok(Ok(junit));
     }
 
@@ -745,8 +759,10 @@ fn read_run(
     for job in forge.jobs(run)? {
         let bytes = match forge.job_log(&job)? {
             Fetched::Got(bytes) => bytes,
+            // Its tests, if any, are left out.
             Fetched::Gone => {
                 any_gone = true;
+                logs.partial = true;
                 continue;
             }
         };
@@ -791,6 +807,35 @@ fn read_run(
     } else {
         Err(Skip::NoTestOutput)
     })
+}
+
+/// Whether the run's jobs' logs may name tests `cases`, its artifacts'
+/// JUnit, leave out: a job with only a log, say. A log naming only tests
+/// they name (as a runner's log names them, a job's whose JUnit they hold)
+/// leaves none out, and one with no test output none; any other, gone, cut
+/// off or unreadable, may. Its verdicts are not recorded, nor is it named:
+/// the JUnit's are the run's.
+fn logs_name_more(forge: &dyn Forge, run: &Run, cases: &[TestCase]) -> anyhow::Result<bool> {
+    let named: std::collections::HashSet<_> = cases
+        .iter()
+        .map(|case| (case.suite().as_raw(), case.name().as_raw()))
+        .collect();
+    for job in forge.jobs(run)? {
+        let more = match forge.job_log(&job)? {
+            Fetched::Got(bytes) => match log::read(&bytes) {
+                log::Reading::NoTests => false,
+                log::Reading::Read { cases, .. } => cases
+                    .iter()
+                    .any(|case| !named.contains(&(case.suite().as_raw(), case.name().as_raw()))),
+                log::Reading::CutOff(_) | log::Reading::Unreadable(_) => true,
+            },
+            Fetched::Gone => true,
+        };
+        if more {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -2363,6 +2408,7 @@ mod tests {
     fn test_backfill_run_whose_junit_gives_verdicts_past_an_artifact_over_the_cap_is_not_partial() {
         let forge = ListedSize {
             archive: Some(junit_archive()),
+            log: Some(NO_TESTS),
             ..ListedSize::new(zip::MAX_WANTED + 1)
         };
         assert_eq!(backfilled_one(&forge), (false, 3));
@@ -2451,6 +2497,205 @@ mod tests {
         let summary = backfill(&forge, Some(&mut store), true, |_| {}).unwrap();
         assert_eq!((summary.read, summary.recorded), (1, 1));
         assert_eq!(summary.skipped_total(), 0);
+    }
+
+    /// A forge listing one run with `artifacts`, each with its archive
+    /// (gone when `None`), and a job for each of `logs`, whose log it is
+    /// (gone when `None`).
+    struct Kept {
+        artifacts: Vec<(Artifact, Option<Vec<u8>>)>,
+        logs: Vec<Option<&'static str>>,
+    }
+
+    /// An artifact listed with an archive of 64 bytes, or `size`.
+    fn kept(id: u64, name: &str, expired: bool, size: Option<u64>) -> Artifact {
+        Artifact {
+            id,
+            name: Tainted::raw(name),
+            expired,
+            size_in_bytes: Some(size.unwrap_or(64)),
+        }
+    }
+
+    impl Forge for Kept {
+        fn runs(&self) -> Result<Vec<Run>, ForgeError> {
+            Ok(vec![run(1, 1)])
+        }
+        fn jobs(&self, _: &Run) -> Result<Vec<Job>, ForgeError> {
+            Ok((0..self.logs.len() as u64)
+                .map(|id| Job {
+                    id,
+                    name: Tainted::raw(format!("job {id}")),
+                    url: format!("https://forge.example/job/{id}"),
+                })
+                .collect())
+        }
+        fn artifacts(&self, _: &Run) -> Result<Vec<Artifact>, ForgeError> {
+            Ok(self.artifacts.iter().map(|(a, _)| a.clone()).collect())
+        }
+        fn job_log(&self, job: &Job) -> Result<Fetched, ForgeError> {
+            Ok(match self.logs[job.id as usize] {
+                Some(log) => Fetched::Got(log.as_bytes().to_vec()),
+                None => Fetched::Gone,
+            })
+        }
+        fn artifact_archive(&self, artifact: &Artifact) -> Result<Fetched, ForgeError> {
+            let (_, archive) = self
+                .artifacts
+                .iter()
+                .find(|(a, _)| a.id == artifact.id)
+                .unwrap();
+            Ok(archive.clone().map_or(Fetched::Gone, Fetched::Got))
+        }
+        fn run_identity(&self, run: &Run) -> String {
+            format!("{} {}", run.id, run.attempt)
+        }
+        fn describe(&self) -> String {
+            "kept".to_owned()
+        }
+    }
+
+    /// The `lein test` log of the job that wrote [`junit_archive`]'s
+    /// JUnit, naming its one failing test.
+    const CHAIN_LOG: &str = "lein test widgets.chain-test\n\n\
+        lein test :only widgets.chain-test/links-snap\n\n\
+        FAIL in (links-snap) (chain_test.clj:9)\n\
+        expected: 3\n  actual: 2\n\n\
+        Ran 3 tests containing 3 assertions.\n1 failures, 0 errors.\n";
+
+    /// The artifact holding [`junit_archive`].
+    fn junit_kept() -> (Artifact, Option<Vec<u8>>) {
+        (kept(3, "junit", false, None), Some(junit_archive()))
+    }
+
+    #[test]
+    fn test_backfill_junit_run_with_a_job_whose_log_its_junit_leaves_out_is_partial() {
+        let read = |logs| {
+            backfilled_one(&Kept {
+                artifacts: vec![junit_kept()],
+                logs,
+            })
+        };
+        // Its jobs log only tests its JUnit names, or none: whole.
+        assert_eq!(read(vec![Some(CHAIN_LOG)]), (false, 3));
+        assert_eq!(read(vec![Some(CHAIN_LOG), Some(NO_TESTS)]), (false, 3));
+        // A second job, with only a log, ran a test its JUnit leaves out.
+        assert_eq!(read(vec![Some(CHAIN_LOG), Some(WHOLE_NEXTEST)]), (true, 3));
+        // One named as a test of its JUnit is, but in another suite.
+        let other_suite = "    Starting 1 test across 1 binary\n\
+                           \x20       PASS [   0.004s] crate-a links-snap\n\
+                           \x20    Summary [   0.010s] 1 test run: 1 passed, 0 skipped\n";
+        assert_eq!(read(vec![Some(CHAIN_LOG), Some(other_suite)]), (true, 3));
+        // Its one job logs a test its JUnit names and another of its suite
+        // it does not.
+        let one_more = "lein test widgets.chain-test\n\n\
+            lein test :only widgets.chain-test/links-snap\n\n\
+            FAIL in (links-snap) (chain_test.clj:9)\n\
+            expected: 3\n  actual: 2\n\n\
+            lein test :only widgets.chain-test/links-fray\n\n\
+            FAIL in (links-fray) (chain_test.clj:21)\n\
+            expected: 1\n  actual: 0\n\n\
+            Ran 4 tests containing 4 assertions.\n2 failures, 0 errors.\n";
+        assert_eq!(read(vec![Some(one_more)]), (true, 3));
+        // A second job whose log is gone, cut off or unreadable, may have.
+        assert_eq!(read(vec![Some(CHAIN_LOG), None]), (true, 3));
+        let cut_off = "    Starting 3 tests across 1 binary\n\
+                       \x20       PASS [   0.003s] crate-a passes\n";
+        assert_eq!(read(vec![Some(CHAIN_LOG), Some(cut_off)]), (true, 3));
+        let unreadable = "    Starting 2 tests across 1 binary\n\
+                          \x20       PASS [   0.003s] crate-a passes\n\
+                          \x20    Summary [   0.010s] 2 tests run: 2 passed, 0 skipped\n";
+        assert_eq!(read(vec![Some(CHAIN_LOG), Some(unreadable)]), (true, 3));
+    }
+
+    #[test]
+    fn test_backfill_junit_run_past_a_second_artifact_gone_when_downloaded_is_partial() {
+        let forge = Kept {
+            artifacts: vec![junit_kept(), (kept(4, "junit-2", false, None), None)],
+            logs: vec![Some(CHAIN_LOG)],
+        };
+        // Listed, not as expired, it came back gone: its JUnit is left out.
+        assert_eq!(backfilled_one(&forge), (true, 3));
+    }
+
+    #[test]
+    fn test_backfill_junit_run_past_an_unreadable_junit_file_is_partial_though_its_logs_name_no_more(
+    ) {
+        let broken = (
+            kept(4, "junit-2", false, None),
+            Some(stored_zip(&[("junit/broken.xml", "<testsuite><testcase")])),
+        );
+        let forge = Kept {
+            artifacts: vec![junit_kept(), broken],
+            logs: vec![Some(CHAIN_LOG)],
+        };
+        assert_eq!(backfilled_one(&forge), (true, 3));
+    }
+
+    #[test]
+    fn test_backfill_junit_run_past_a_second_artifact_expired_is_partial_only_when_a_log_names_more(
+    ) {
+        let read = |second, logs| {
+            backfilled_one(&Kept {
+                artifacts: vec![junit_kept(), second],
+                logs,
+            })
+        };
+        // An artifact expired as its retention says, under the cap or over
+        // it: its jobs' logs say whether the JUnit is whole.
+        let huge = Some(zip::MAX_WANTED + 1);
+        for (name, size) in [("junit-2", None), ("huge", huge)] {
+            let expired = || (kept(4, name, true, size), None);
+            assert_eq!(read(expired(), vec![Some(CHAIN_LOG)]), (false, 3));
+            assert_eq!(
+                read(expired(), vec![Some(CHAIN_LOG), Some(WHOLE_NEXTEST)]),
+                (true, 3)
+            );
+        }
+    }
+
+    #[test]
+    fn test_backfill_run_read_from_logs_past_an_unreadable_artifact_is_partial_for_it() {
+        // The logs, kept in another artifact or a job's, name every test
+        // they ran: the unreadable artifact's left out makes it partial.
+        let unreadable = (kept(3, "junit", false, None), Some(b"not a zip".to_vec()));
+        let nextest = (
+            kept(4, "nextest-output", false, None),
+            Some(stored_zip(&[("nextest.log", WHOLE_NEXTEST)])),
+        );
+        let forge = Kept {
+            artifacts: vec![unreadable.clone(), nextest],
+            logs: Vec::new(),
+        };
+        assert_eq!(backfilled_one(&forge), (true, 1));
+        let forge = Kept {
+            artifacts: vec![unreadable],
+            logs: vec![Some(WHOLE_NEXTEST)],
+        };
+        assert_eq!(backfilled_one(&forge), (true, 1));
+        // A JUnit file unreadable in an artifact readable otherwise too.
+        let broken = (
+            kept(3, "junit", false, None),
+            Some(stored_zip(&[("junit/broken.xml", "<testsuite><testcase")])),
+        );
+        let forge = Kept {
+            artifacts: vec![broken],
+            logs: vec![Some(WHOLE_NEXTEST)],
+        };
+        assert_eq!(backfilled_one(&forge), (true, 1));
+    }
+
+    #[test]
+    fn test_backfill_run_read_from_job_logs_past_one_gone_is_partial() {
+        let read = |logs| {
+            backfilled_one(&Kept {
+                artifacts: Vec::new(),
+                logs,
+            })
+        };
+        assert_eq!(read(vec![Some(WHOLE_NEXTEST), Some(NO_TESTS)]), (false, 1));
+        assert_eq!(read(vec![Some(WHOLE_NEXTEST), None]), (true, 1));
+        assert_eq!(read(vec![None, Some(WHOLE_NEXTEST)]), (true, 1));
     }
 
     #[test]

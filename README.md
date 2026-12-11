@@ -1009,11 +1009,25 @@ completed.
   logs is partial. Any other file (a build's binaries, say) is passed
   over unread and costs nothing, and a run whose artifacts' JUnit names
   a test is read as if they held no log.
+- A run whose artifacts' JUnit names a test has its jobs' logs read too,
+  only to say whether it is whole; their tests are not recorded, and one
+  that cannot be read is not named on stderr. It is
+  partial when a job's log names a test the JUnit does not (a job with
+  only a log), or is gone, cut off or unreadable, or when one of its
+  artifacts the forge listed, not as expired, came back gone: its tests
+  may be ones the JUnit leaves out. An artifact listed as expired does not
+  by itself make the run partial, as an artifact kept for a day (a
+  build's output, say) would make every older run so; a shard's JUnit
+  that expired is caught by its job's log naming tests the JUnit does not,
+  which a green clojure.test log, naming none, cannot.
 - A log that cannot be read (cut off before the runner's summary in a run
   not cancelled, or with counts that disagree with it) is named on stderr
   by the backfill that reads it (one that finds its run noted, below,
   only counts it) and none of its tests is recorded, so none counts as
-  passing; the run's other jobs still are, as a partial run.
+  passing; the run's other jobs still are, as a partial run. So are they
+  when a job's log is gone (expired) and others' are not. A job skipped
+  (GitHub's `conclusion`, Forgejo's `status`: `skipped`) never ran and
+  keeps no log, so it is not read.
 - A run the forge lists as cancelled (GitHub's `conclusion`, Forgejo's
   `status`: `cancelled`), as when a newer push supersedes it, stops its
   logs partway: a log cut off before the runner's summary is not named on
