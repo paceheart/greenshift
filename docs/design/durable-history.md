@@ -175,6 +175,9 @@ with the release and SHA-256 given on its command line and a stricter install
 step (the download is moved into place only once `sha256sum --check --strict`
 passes), and a Forgejo variant that states the capability gate below instead
 of claiming isolation; `greenshift init lein` generates the same two jobs.
+Both run on pushes and by hand, not on pull requests: pushes to the default
+branch, or to the branches the repository's own test workflows filter their
+pushes to, or that `--branches` names.
 In each, the test job exports only the run it recorded
 (`--history-artifact-mode delta`) and the publish job runs for every branch
 push, never a tag push or pull request: on the default branch it runs
