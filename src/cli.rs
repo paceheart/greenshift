@@ -334,7 +334,10 @@ pub struct InitWorkflowArgs {
     pub branches: Vec<crate::init::push::BranchName>,
 }
 
+/// `init nextest` has no `--project-dir`: its `--test-args-file` is
+/// relative to the repository root, and its refusals say so.
 #[derive(Debug, Args)]
+#[command(mut_arg("test_args_file", |arg| arg.value_parser(nextest_test_args_file)))]
 pub struct InitNextestArgs {
     /// The forge to write the CI workflow for. Default: the one whose
     /// directory (.github or .forgejo) the repository has.
@@ -868,6 +871,25 @@ fn forgejo_notes(root: &std::path::Path) {
              move them into .forgejo/workflows to keep them"
         );
     }
+}
+
+/// `text` as `init nextest`'s `--test-args-file`, a file relative to the
+/// repository root, with refusals that name the root rather than a
+/// project directory, which only `init lein` has.
+fn nextest_test_args_file(text: &str) -> Result<crate::init::workflow::TestArgsFile, String> {
+    use crate::init::workflow::TestArgsFileError;
+    text.parse().map_err(|error| match error {
+        TestArgsFileError::Empty => {
+            "expected a file relative to the repository root, such as test-args".to_owned()
+        }
+        TestArgsFileError::Absolute => {
+            "expected a file relative to the repository root, not an absolute path".to_owned()
+        }
+        TestArgsFileError::Parent => {
+            "expected a file inside the repository: no `..` parts".to_owned()
+        }
+        other => other.to_string(),
+    })
 }
 
 /// The branches the workflow `init` writes for `forge` into the

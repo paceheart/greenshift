@@ -283,12 +283,18 @@ fn a_bad_setup_or_test_args_file_is_a_usage_error_and_nothing_is_written() {
             ("--setup", "make\r\nall", "no carriage returns"),
             ("--test-args-file", "../args", "no `..` parts"),
             ("--test-args-file", "ci/", "not a directory"),
+            ("--test-args-file", "", "relative to the repository root"),
+            ("--test-args-file", "/args", "not an absolute path"),
         ] {
             let dir = scratch();
+            // `init nextest` has no --project-dir: its refusals name the
+            // repository root, not a project directory.
             init(dir.path(), forge, &[flag, bad])
                 .assert()
                 .code(2)
-                .stderr(predicate::str::contains(why));
+                .stderr(predicate::str::contains(why))
+                .stderr(predicate::str::contains("project dir").not())
+                .stderr(predicate::str::contains("--project-dir").not());
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
         }
     }
