@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 
+use super::workflow::indent;
 use super::{Forge, Release, RunnerLabel, Sha256, Want};
 
 /// The cargo-nextest version the workflow installs, as the durable-history
@@ -49,27 +50,19 @@ pub fn workflow(settings: &Settings<'_>) -> String {
 fn fill(template: &str, settings: &Settings<'_>) -> String {
     let install = indent(include_str!("nextest/install.sh"), 10);
     let install_rust = indent(include_str!("nextest/install-rust.sh"), 10);
-    super::forgejo_paragraphs(template)
-        .replace("@INSTALL@\n", &install)
-        .replace("@INSTALL_RUST@\n", &install_rust)
-        .replace("@RELEASE@", settings.release.as_str())
-        .replace("@SHA256@", settings.sha256.as_str())
-        .replace("@RUNS_ON@", settings.runs_on.as_str())
-        .replace("@NEXTEST@", NEXTEST_VERSION)
-}
-
-/// Every line of `text` indented by `by` spaces.
-pub(super) fn indent(text: &str, by: usize) -> String {
-    let pad = " ".repeat(by);
-    text.lines()
-        .map(|line| {
-            if line.is_empty() {
-                "\n".to_owned()
-            } else {
-                format!("{pad}{line}\n")
-            }
-        })
-        .collect()
+    super::workflow::fill(
+        template,
+        &[
+            ("@NOT_ISOLATED@\n", include_str!("forgejo/not-isolated.txt")),
+            ("@FORGEJO_ACTIONS@\n", include_str!("forgejo/actions.txt")),
+            ("@INSTALL@\n", &install),
+            ("@INSTALL_RUST@\n", &install_rust),
+            ("@RELEASE@", settings.release.as_str()),
+            ("@SHA256@", settings.sha256.as_str()),
+            ("@RUNS_ON@", settings.runs_on.as_str()),
+            ("@NEXTEST@", NEXTEST_VERSION),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -105,11 +98,5 @@ mod tests {
                 .collect();
             assert!(left.is_empty(), "{forge:?}: {left:?}");
         }
-    }
-
-    #[test]
-    fn indent_pads_every_line_but_leaves_blank_ones_empty() {
-        assert_eq!(indent("a\n\n  b\n", 2), "  a\n\n    b\n");
-        assert_eq!(indent("", 2), "");
     }
 }

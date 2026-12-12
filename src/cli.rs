@@ -229,7 +229,27 @@ pub enum InitBackend {
     Lein(InitLeinArgs),
 }
 
+/// What `--setup` and `--test-args-file` say for `init lein`, where they
+/// also need `--ci`, as the workflow options all do.
 #[derive(Debug, Args)]
+#[command(
+    mut_arg("setup", |arg| arg.requires("ci").help(
+        "A shell command the workflow runs in bash, in the repository root, as a step of \
+         its own after setting up the JDK and Leiningen and before the tests: to assemble \
+         the project, say. With --project-dir, DIR/project.clj may then be missing when \
+         init runs: the selector is left for the command to add"
+    )),
+    mut_arg("test_args_file", |arg| arg.requires("ci").help(
+        "A file of `lein test` arguments, relative to the project directory (--project-dir, \
+         or the root), one per line, blank lines skipped: the workflow's test step reads \
+         it, after --setup, and runs `greenshift run lein -- ARGS` rather than `lein \
+         test`'s default selection. It need not be there when init runs, but a missing or \
+         empty one fails the step"
+    )),
+    mut_arg("timeout_minutes", |arg| arg.requires("ci")),
+    mut_arg("default_branch", |arg| arg.requires("ci")),
+    mut_arg("branches", |arg| arg.requires("ci")),
+)]
 pub struct InitLeinArgs {
     /// Also write a workflow that runs `greenshift run lein` with durable
     /// history: .github/workflows/greenshift.yml for github (the default
@@ -265,26 +285,35 @@ pub struct InitLeinArgs {
     #[arg(long, value_name = "DIR")]
     pub project_dir: Option<crate::init::lein::ProjectDir>,
 
-    /// A shell command the workflow runs in bash, in the repository root,
-    /// as a step of its own after setting up the JDK and Leiningen and
-    /// before the tests: to assemble the project, say. With --project-dir,
-    /// DIR/project.clj may then be missing when init runs: the selector
-    /// is left for the command to add.
-    #[arg(long, value_name = "CMD", requires = "ci")]
-    pub setup: Option<crate::init::lein::SetupCommand>,
+    #[command(flatten)]
+    pub workflow: InitWorkflowArgs,
 
-    /// A file of `lein test` arguments, relative to the project directory
-    /// (--project-dir, or the root), one per line, blank lines skipped:
-    /// the workflow's test step reads it, after --setup, and runs
-    /// `greenshift run lein -- ARGS` rather than `lein test`'s default
-    /// selection. It need not be there when init runs, but a missing or
-    /// empty one fails the step.
-    #[arg(long, value_name = "FILE", requires = "ci")]
-    pub test_args_file: Option<crate::init::lein::TestArgsFile>,
+    /// Replace a :greenshift selector or a workflow that exists and differs.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// The workflow options `init nextest` and `init lein` share, with the
+/// same meaning for both; each backend says how its own test step takes
+/// them.
+#[derive(Debug, Args)]
+pub struct InitWorkflowArgs {
+    /// A shell command the workflow runs in bash, in the repository root,
+    /// as a step of its own after setting up the toolchain and before the
+    /// tests: to assemble the project, say.
+    #[arg(long, value_name = "CMD")]
+    pub setup: Option<crate::init::workflow::SetupCommand>,
+
+    /// A file of test arguments, relative to the project directory, one
+    /// per line, blank lines skipped: the workflow's test step reads it,
+    /// after --setup, and passes them on. It need not be there when init
+    /// runs, but a missing or empty one fails the step.
+    #[arg(long, value_name = "FILE")]
+    pub test_args_file: Option<crate::init::workflow::TestArgsFile>,
 
     /// How long the workflow's test job may run before the forge stops
     /// it, in minutes. Default: 120.
-    #[arg(long, value_name = "MINUTES", requires = "ci",
+    #[arg(long, value_name = "MINUTES",
           value_parser = clap::value_parser!(u32).range(1..))]
     pub timeout_minutes: Option<u32>,
 
@@ -293,18 +322,14 @@ pub struct InitLeinArgs {
     /// names, else the one of its main and master there is, trying the
     /// remote on the --ci forge, then the branch's push remote, then
     /// origin; else main.
-    #[arg(long, value_name = "NAME", requires = "ci")]
+    #[arg(long, value_name = "NAME")]
     pub default_branch: Option<crate::init::push::BranchName>,
 
     /// A branch the workflow runs on for pushes, given once for each:
     /// these, with the default branch added when they lack it, rather
     /// than the push branch filter of the repository's test workflows.
-    #[arg(long = "branches", value_name = "NAME", requires = "ci")]
+    #[arg(long = "branches", value_name = "NAME")]
     pub branches: Vec<crate::init::push::BranchName>,
-
-    /// Replace a :greenshift selector or a workflow that exists and differs.
-    #[arg(long)]
-    pub force: bool,
 }
 
 #[derive(Debug, Args)]
@@ -833,6 +858,82 @@ fn forgejo_notes(root: &std::path::Path) {
     }
 }
 
+/// The branches the workflow `init` writes for `forge` into the
+/// repository at `root` runs on for pushes, as `args` and the repository
+/// say ([`crate::init::push::detect`]), saying on stdout which default
+/// branch it took, from where, and any remote `HEAD` it refused.
+fn init_push(
+    root: &std::path::Path,
+    forge: crate::init::Forge,
+    args: &InitWorkflowArgs,
+) -> crate::init::push::Push {
+    use crate::init;
+    let push = init::push::detect(root, forge, args.default_branch.as_ref(), &args.branches);
+    let default = &push.default;
+    for refused in &default.refused {
+        println!("greenshift: note: {refused}");
+    }
+    if let init::push::Found::Guessed { remote } = &default.found {
+        let remote = Tainted::raw(remote.as_str());
+        // A refused HEAD is there: the note above says so, not "no HEAD".
+        let (none, why) = match default.refused.len() {
+            0 => (
+                "",
+                format!("no {remote}/HEAD, and not just one of {remote}/main and {remote}/master"),
+            ),
+            1 => (" init can take", "see the note above".to_owned()),
+            _ => (" init can take", "see the notes above".to_owned()),
+        };
+        println!(
+            "greenshift: default branch: {} ({}): git names no default branch{none} here \
+             ({why}), \
+             so the workflow takes {} for it and runs on pushes to {}; if that is not the default \
+             branch, run `git remote set-head {remote} --auto` and init again with --force, \
+             or init again with --default-branch NAME and --force",
+            Tainted::raw(default.branch.as_str()),
+            default.source(),
+            init::push::FALLBACK,
+            Tainted::raw(push.pushed_to())
+        );
+    } else {
+        let hint = if default.found == init::push::Found::Given {
+            ""
+        } else {
+            "; if that is not the default branch, init again with --default-branch NAME \
+             and --force"
+        };
+        println!(
+            "greenshift: default branch: {} ({}){hint}",
+            Tainted::raw(default.branch.as_str()),
+            default.source()
+        );
+    }
+    push
+}
+
+impl InitWorkflowArgs {
+    /// What every workflow is made from: these options, and the rest.
+    fn common<'a>(
+        &'a self,
+        forge: crate::init::Forge,
+        release: &'a crate::init::Release,
+        sha256: &'a crate::init::Sha256,
+        runs_on: &'a crate::init::RunnerLabel,
+        push: &'a crate::init::push::Push,
+    ) -> crate::init::workflow::Common<'a> {
+        crate::init::workflow::Common {
+            forge,
+            release,
+            sha256,
+            runs_on,
+            setup: self.setup.as_ref(),
+            test_args: self.test_args_file.as_ref(),
+            push,
+            timeout_minutes: self.timeout_minutes,
+        }
+    }
+}
+
 /// Set the Leiningen project at `root` up for `greenshift run lein`; see
 /// [`crate::init::lein`].
 pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<ExitCode> {
@@ -867,7 +968,7 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
         }
     };
     let project = args.project_dir.clone().unwrap_or_default();
-    let assembled = args.setup.is_some();
+    let assembled = args.workflow.setup.is_some();
     let mut actions = Vec::new();
     match init::lein::project_action(root, &project, assembled, args.force)? {
         Some(action) => actions.push(action),
@@ -887,59 +988,13 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             .clone()
             .unwrap_or_else(|| forge.default_runner());
         let java = args.java_version.clone().unwrap_or_default();
-        let push = init::push::detect(root, forge, args.default_branch.as_ref(), &args.branches);
-        let default = &push.default;
-        for refused in &default.refused {
-            println!("greenshift: note: {refused}");
-        }
-        if let init::push::Found::Guessed { remote } = &default.found {
-            let remote = Tainted::raw(remote.as_str());
-            // A refused HEAD is there: the note above says so, not "no HEAD".
-            let (none, why) = match default.refused.len() {
-                0 => (
-                    "",
-                    format!(
-                        "no {remote}/HEAD, and not just one of {remote}/main and {remote}/master"
-                    ),
-                ),
-                1 => (" init can take", "see the note above".to_owned()),
-                _ => (" init can take", "see the notes above".to_owned()),
-            };
-            println!(
-                "greenshift: default branch: {} ({}): git names no default branch{none} here \
-                 ({why}), \
-                 so the workflow takes {} for it and runs on pushes to {}; if that is not the default \
-                 branch, run `git remote set-head {remote} --auto` and init again with --force, \
-                 or init again with --default-branch NAME and --force",
-                Tainted::raw(default.branch.as_str()),
-                default.source(),
-                init::push::FALLBACK,
-                Tainted::raw(push.pushed_to())
-            );
-        } else {
-            let hint = if default.found == init::push::Found::Given {
-                ""
-            } else {
-                "; if that is not the default branch, init again with --default-branch NAME \
-                 and --force"
-            };
-            println!(
-                "greenshift: default branch: {} ({}){hint}",
-                Tainted::raw(default.branch.as_str()),
-                default.source()
-            );
-        }
+        let push = init_push(root, forge, &args.workflow);
         let settings = init::lein::Settings {
-            forge,
-            release,
-            sha256,
-            runs_on: &runs_on,
+            common: args
+                .workflow
+                .common(forge, release, sha256, &runs_on, &push),
             java: &java,
             project: &project,
-            setup: args.setup.as_ref(),
-            test_args: args.test_args_file.as_ref(),
-            push: &push,
-            timeout_minutes: args.timeout_minutes,
         };
         actions.extend(init::decide(
             root,

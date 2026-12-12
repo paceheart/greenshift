@@ -1,4 +1,4 @@
-# From --test-args-file: the arguments for lein test, one per line, blank
+# From --test-args-file: the arguments for @COMMAND@, one per line, blank
 # (empty or whitespace-only) lines skipped, each given as it is.
 args_file='@ARGS_FILE@'
 if [[ ! -f $args_file ]]; then
@@ -15,6 +15,6 @@ for line in "${lines[@]}"; do
   [[ $line =~ ^[[:space:]]*$ ]] || args+=("$line")
 done
 if [[ ${#args[@]} -eq 0 ]]; then
-  echo "::error::@SHOWN@ (from --test-args-file) has no arguments; give one per line, or leave out --test-args-file to run lein test's default selection"
+  echo "::error::@SHOWN@ (from --test-args-file) has no arguments; give one per line, or leave out --test-args-file to run @COMMAND@'s default selection"
   exit 1
 fi
