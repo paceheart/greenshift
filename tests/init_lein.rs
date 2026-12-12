@@ -7,8 +7,10 @@
 //! `--project-dir` as an overlay repository such as vaelii-lacuna gives
 //! them, `tests/golden/init-lein-forgejo-overlay.yml`, and with
 //! `--test-args-file`, `tests/golden/init-lein-github-test-args.yml` and
-//! `tests/golden/init-lein-forgejo-overlay-test-args.yml`; after a deliberate change to a
-//! template, rewrite them with
+//! `tests/golden/init-lein-forgejo-overlay-test-args.yml`, and with every
+//! workflow option at once, `tests/golden/init-lein-github-every-option.yml`
+//! and `tests/golden/init-lein-forgejo-every-option.yml`; after a deliberate
+//! change to a template, rewrite them with
 //! `GREENSHIFT_BLESS=1 cargo test --test init_lein` and review the diff.
 //!
 //! With `GREENSHIFT_VAELII_PROJECT_CLJ` naming a vaelii checkout's
@@ -2782,5 +2784,52 @@ fn every_branch_push_publishes_its_run_and_only_the_default_branch_canonically()
         let (workflow, _) = written(dir.path(), forge);
         publish_job::assert_publishes_every_branch_push(&workflow);
         publish_job::assert_exports_a_delta(&workflow);
+    }
+}
+
+/// Every option the workflow takes, given at once, so that the goldens
+/// pin the whole of what `init lein --ci` writes, byte for byte.
+fn every_workflow_option() -> [&'static str; 18] {
+    [
+        "--runs-on",
+        "self-hosted-x64",
+        "--java-version",
+        "21",
+        "--project-dir",
+        "app",
+        "--setup",
+        "make assemble",
+        "--test-args-file",
+        "ci/args",
+        "--timeout-minutes",
+        "45",
+        "--default-branch",
+        "trunk",
+        "--branches",
+        "develop",
+        "--branches",
+        "trunk",
+    ]
+}
+
+#[test]
+fn every_workflow_option_writes_the_golden_workflows() {
+    for (args, path, golden) in [
+        (
+            &ci_args()[..],
+            WORKFLOW,
+            "init-lein-github-every-option.yml",
+        ),
+        (
+            &forgejo_args()[..],
+            FORGEJO_WORKFLOW,
+            "init-lein-forgejo-every-option.yml",
+        ),
+    ] {
+        let dir = nested("app", VAELII);
+        init(dir.path(), &[args, &every_workflow_option()].concat())
+            .assert()
+            .success();
+        assert_golden(&read(dir.path(), path), golden);
     }
 }
