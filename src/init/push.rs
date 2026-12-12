@@ -1,7 +1,8 @@
-//! The branches a workflow `init lein --ci` writes runs on for pushes: the
-//! `push` branch filter of the repository's own test workflows, when each
-//! has the same one, and otherwise the default branch alone, so that the
-//! whole-suite run goes to no more branches than the project's own CI. A
+//! The branches the workflow `init nextest` or `init lein --ci` writes
+//! runs on for pushes: the `push` branch filter of the repository's own
+//! test workflows, when each has the same one, and otherwise the default
+//! branch alone, so that the whole-suite run goes to no more branches than
+//! the project's own CI. A
 //! copied filter gets the default branch added when it lacks it, as only
 //! the publisher's runs there publish canonical history. Only the
 //! branches are copied, not a `paths` or `paths-ignore` filter beside

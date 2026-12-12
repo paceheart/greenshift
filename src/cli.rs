@@ -294,20 +294,22 @@ pub struct InitLeinArgs {
 }
 
 /// The workflow options `init nextest` and `init lein` share, with the
-/// same meaning for both; each backend says how its own test step takes
-/// them.
+/// same meaning for both, as `init nextest` describes them: `init lein`
+/// says what is its own ([`InitLeinArgs`]).
 #[derive(Debug, Args)]
 pub struct InitWorkflowArgs {
     /// A shell command the workflow runs in bash, in the repository root,
     /// as a step of its own after setting up the toolchain and before the
-    /// tests: to assemble the project, say.
+    /// tests: to assemble the project, say, or to give the tests job
+    /// environment, as NAME=VALUE lines appended to "$GITHUB_ENV".
     #[arg(long, value_name = "CMD")]
     pub setup: Option<crate::init::workflow::SetupCommand>,
 
-    /// A file of test arguments, relative to the project directory, one
-    /// per line, blank lines skipped: the workflow's test step reads it,
-    /// after --setup, and passes them on. It need not be there when init
-    /// runs, but a missing or empty one fails the step.
+    /// A file of arguments for `cargo nextest run`, relative to the
+    /// repository root, one per line, blank lines skipped: the workflow's
+    /// test step reads it, after --setup, and runs `greenshift run nextest
+    /// -- --no-fail-fast ARGS`. It need not be there when init runs, but a
+    /// missing or empty one fails the step.
     #[arg(long, value_name = "FILE")]
     pub test_args_file: Option<crate::init::workflow::TestArgsFile>,
 
@@ -358,6 +360,9 @@ pub struct InitNextestArgs {
     /// GitHub, docker on Forgejo.
     #[arg(long, value_name = "LABEL")]
     pub runs_on: Option<crate::init::RunnerLabel>,
+
+    #[command(flatten)]
+    pub workflow: InitWorkflowArgs,
 
     /// Replace generated files that exist and differ.
     #[arg(long)]
@@ -828,11 +833,11 @@ pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::R
         .runs_on
         .clone()
         .unwrap_or_else(|| forge.default_runner());
+    let push = init_push(root, forge, &args.workflow);
     let settings = init::nextest::Settings {
-        forge,
-        release: &args.release,
-        sha256,
-        runs_on: &runs_on,
+        common: args
+            .workflow
+            .common(forge, &args.release, sha256, &runs_on, &push),
     };
     let wants = init::nextest::wants(&settings);
     let mut actions = init::decide(root, wants, args.force)?;

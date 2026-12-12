@@ -4,8 +4,8 @@
 
 use std::path::PathBuf;
 
-use super::workflow::indent;
-use super::{Forge, Release, RunnerLabel, Sha256, Want};
+use super::workflow::{indent, Common, ProjectDir, Runner};
+use super::{Forge, Want};
 
 /// The cargo-nextest version the workflow installs, as the durable-history
 /// reference workflow pins it (a test holds them together).
@@ -14,11 +14,9 @@ const NEXTEST_VERSION: &str = "0.9.143";
 /// What the workflow is made from.
 #[derive(Debug, Clone)]
 pub struct Settings<'a> {
-    pub forge: Forge,
-    pub release: &'a Release,
-    pub sha256: &'a Sha256,
-    /// The runner label every job runs on.
-    pub runs_on: &'a RunnerLabel,
+    /// What every workflow is made from; its `test_args` are `cargo
+    /// nextest run` arguments.
+    pub common: Common<'a>,
 }
 
 /// Where the workflow goes for `forge`.
@@ -31,35 +29,33 @@ pub fn workflow_path(forge: Forge) -> PathBuf {
 /// the repository's `.config/nextest.toml` needs nothing and is left alone.
 pub fn wants(settings: &Settings<'_>) -> Vec<Want> {
     vec![Want {
-        path: workflow_path(settings.forge),
+        path: workflow_path(settings.common.forge),
         content: workflow(settings),
     }]
 }
 
-/// The CI workflow for `settings`.
+/// What the nextest workflow's shared parts say it runs. The test step
+/// gives `run nextest` `-- --no-fail-fast` and then the arguments file's.
+const RUNNER: Runner = Runner {
+    tests: "the Rust tests",
+    command: "cargo nextest run",
+    pass_args: r#" "${args[@]}""#,
+};
+
+/// The CI workflow for `settings`. The scripts it splices in have no
+/// placeholders of their own.
 pub fn workflow(settings: &Settings<'_>) -> String {
-    let template = match settings.forge {
+    let template = match settings.common.forge {
         Forge::Github => include_str!("nextest/github.yml"),
         Forge::Forgejo => include_str!("nextest/forgejo.yml"),
     };
-    fill(template, settings)
-}
-
-/// `template` with its `@NAME@` placeholders filled in. The scripts it
-/// splices in have none of their own.
-fn fill(template: &str, settings: &Settings<'_>) -> String {
-    let install = indent(include_str!("nextest/install.sh"), 10);
     let install_rust = indent(include_str!("nextest/install-rust.sh"), 10);
-    super::workflow::fill(
+    settings.common.fill(
         template,
+        &RUNNER,
+        &ProjectDir::default(),
         &[
-            ("@NOT_ISOLATED@\n", include_str!("forgejo/not-isolated.txt")),
-            ("@FORGEJO_ACTIONS@\n", include_str!("forgejo/actions.txt")),
-            ("@INSTALL@\n", &install),
             ("@INSTALL_RUST@\n", &install_rust),
-            ("@RELEASE@", settings.release.as_str()),
-            ("@SHA256@", settings.sha256.as_str()),
-            ("@RUNS_ON@", settings.runs_on.as_str()),
             ("@NEXTEST@", NEXTEST_VERSION),
         ],
     )
@@ -68,6 +64,9 @@ fn fill(template: &str, settings: &Settings<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::init::push::{DefaultBranch, Found, Push, Source};
+    use crate::init::workflow::{SetupCommand, TestArgsFile};
+    use crate::init::{Release, Sha256};
 
     #[test]
     fn every_placeholder_is_filled() {
@@ -75,14 +74,33 @@ mod tests {
         let sha256: Sha256 = "a".repeat(64).parse().unwrap();
         for forge in [Forge::Github, Forge::Forgejo] {
             let runs_on = forge.default_runner();
+            let push = Push {
+                branches: vec!["main".into()],
+                source: Source::DefaultBranch,
+                default: DefaultBranch {
+                    branch: "main".into(),
+                    found: Found::Guessed {
+                        remote: "origin".into(),
+                    },
+                    refused: Vec::new(),
+                },
+            };
+            let setup: SetupCommand = "make".parse().unwrap();
+            let test_args: TestArgsFile = "ci/args".parse().unwrap();
             let settings = Settings {
-                forge,
-                release: &release,
-                sha256: &sha256,
-                runs_on: &runs_on,
+                common: Common {
+                    forge,
+                    release: &release,
+                    sha256: &sha256,
+                    runs_on: &runs_on,
+                    setup: Some(&setup),
+                    test_args: Some(&test_args),
+                    push: &push,
+                    timeout_minutes: Some(30),
+                },
             };
             let text = workflow(&settings);
-            // Any `@NAME@` left, whether or not `fill` knows the name.
+            // Any `@NAME@` left, whether or not `workflow` knows the name.
             let parts: Vec<&str> = text.split('@').collect();
             // Every piece with an `@` on both sides; `split` yields at
             // least one piece, so `len() - 1` cannot underflow.
