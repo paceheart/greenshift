@@ -361,6 +361,12 @@ pub struct InitNextestArgs {
     #[arg(long, value_name = "LABEL")]
     pub runs_on: Option<crate::init::RunnerLabel>,
 
+    /// The cargo-nextest version the workflow installs, with `cargo
+    /// install --locked`.
+    #[arg(long, value_name = "VERSION",
+          default_value_t = crate::init::nextest::NextestVersion::default())]
+    pub nextest_version: crate::init::nextest::NextestVersion,
+
     #[command(flatten)]
     pub workflow: InitWorkflowArgs,
 
@@ -838,6 +844,7 @@ pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::R
         common: args
             .workflow
             .common(forge, &args.release, sha256, &runs_on, &push),
+        nextest: &args.nextest_version,
     };
     let wants = init::nextest::wants(&settings);
     let mut actions = init::decide(root, wants, args.force)?;

@@ -1,8 +1,9 @@
 //! The workflow options `greenshift init nextest` shares with `init lein`
 //! (`--setup`, `--test-args-file`, `--timeout-minutes`,
-//! `--default-branch` and `--branches`) and its triggers, which are
-//! lein's, on scratch repositories, on both forges. Needs bash and
-//! mikefarah's yq v4, as the other workflow tests do.
+//! `--default-branch` and `--branches`), its triggers, which are lein's,
+//! and its own `--nextest-version`, on scratch repositories, on both
+//! forges. Needs bash and mikefarah's yq v4, as the other workflow tests
+//! do.
 //!
 //! With every option at once, the workflows are compared with
 //! `tests/golden/init-nextest-github-every-option.yml` and
@@ -394,10 +395,35 @@ fn test_args_file_passes_each_line_to_cargo_nextest_run_after_no_fail_fast() {
 }
 
 #[test]
+fn nextest_version_names_the_cargo_nextest_installed() {
+    for (args, version) in [
+        (&[][..], "0.9.143"),
+        (&["--nextest-version", "0.9.100"][..], "0.9.100"),
+    ] {
+        for (workflow, _, _) in written(args, scratch) {
+            assert_eq!(
+                step(&workflow, "test", "Install cargo-nextest")["run"],
+                format!("cargo install --locked cargo-nextest --version {version}")
+            );
+        }
+    }
+    for (forge, _) in FORGES {
+        for bad in ["", "0.9", "v0.9.100", "0.9.100 --force", "0.9.x", "0.09.1"] {
+            init(scratch().path(), forge, &["--nextest-version", bad])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("--nextest-version"));
+        }
+    }
+}
+
+#[test]
 fn every_workflow_option_writes_the_golden_workflows() {
     let args = [
         "--runs-on",
         "self-hosted-x64",
+        "--nextest-version",
+        "0.9.100",
         "--setup",
         SETUP,
         "--test-args-file",

@@ -120,7 +120,7 @@ jobs:
           path: .greenshift/cache
           key: ${{ steps.history.outputs.key }}
       - name: Install cargo-nextest
-        run: cargo install --locked cargo-nextest --version 0.9.143
+        run: cargo install --locked cargo-nextest --version 0.9.100
       # From --setup: run in the repository root, before the tests.
       - name: Set up the project
         shell: bash
