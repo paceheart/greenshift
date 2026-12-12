@@ -656,7 +656,10 @@ refused for a namespace outside `:test-paths`.
 
 ```
 greenshift init nextest --release TAG --sha256 HEX [--ci github|forgejo]
-                        [--runs-on LABEL] [--force]
+                        [--runs-on LABEL] [--nextest-version VERSION]
+                        [--setup CMD] [--test-args-file FILE]
+                        [--timeout-minutes MINUTES] [--default-branch NAME]
+                        [--branches NAME]... [--force]
 ```
 
 For example, to pin v0.2.0 (its `.sha256` file gives this checksum):
@@ -681,10 +684,20 @@ one step. Commit what it writes as is:
 - **The workflow**, `.github/workflows/greenshift.yml` or
   `.forgejo/workflows/greenshift.yml`: a test job that restores the
   history, runs the tests and uploads the run it recorded as a data
-  artifact, and a separate publisher that runs for every branch push:
-  on the default branch it publishes the run, folding in the runs other
-  branches saved, and on any other branch it saves the run as pending
-  history. `--ci` picks the forge; without it, the one of `.github` and
+  artifact, and a separate publisher that runs for every push the
+  workflow runs on: on the default branch it publishes the run, folding
+  in the runs other branches saved, and on any other branch it saves the
+  run as pending history. It runs on pushes and by hand, not on pull
+  requests, to the branches `init lein` would choose (see **Set up a lein
+  project**): those the repository's test workflows filter their pushes
+  to, with the default branch added, or else the default branch alone;
+  `--default-branch NAME` names the default branch and `--branches NAME`,
+  given once for each, the branches, and `init` says on stdout which
+  default branch it took and where from. The test job stops after
+  `--timeout-minutes` (default 120) and runs one at a time on each
+  branch, as for `init lein`. It installs cargo-nextest 0.9.143 with
+  `cargo install --locked`, or the version `--nextest-version` names.
+  `--ci` picks the forge; without it, the one of `.github` and
   `.forgejo` the repository has. `--runs-on` names the runner label
   (default `ubuntu-latest` on GitHub, `docker` on Forgejo), which must be
   an x86_64 Linux runner: releases ship only for
@@ -706,6 +719,46 @@ one step. Commit what it writes as is:
   ```
   curl -fsSL https://github.com/paceheart/greenshift/releases/download/TAG/greenshift-TAG-x86_64-unknown-linux-musl.sha256 | cut -d ' ' -f 1
   ```
+- **`--setup CMD`**: a shell command the workflow runs in bash, in the
+  repository's root, as a step of its own after cargo-nextest is
+  installed and before the tests, as for `init lein`: to assemble the
+  project, say, or to give the tests job environment, which a step does
+  by appending `NAME=VALUE` lines to `$GITHUB_ENV`:
+
+  ```
+  greenshift init nextest --release TAG --sha256 HEX \
+    --setup 'echo CARGO_BUILD_JOBS=2 >> "$GITHUB_ENV"; echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"'
+  ```
+
+  Give it once; for several commands, join them or call a script. It
+  goes into the workflow as given, `${{ }}` expressions included, which
+  the forge evaluates.
+- **`--test-args-file FILE`**: a file of `cargo nextest run` arguments,
+  one per line, relative to the repository's root, with no `..` parts.
+  The test step reads it after `--setup` has run, skips blank lines, and
+  runs `greenshift run nextest -- --no-fail-fast ARGS`, each line one
+  argument as it is: never split, expanded or run. `run nextest` gives
+  them to `cargo nextest list` too, where it takes them (see **Run
+  nextest**). A file of
+
+  ```
+  --workspace
+  --locked
+  --features
+  fake-clock
+  ```
+
+  runs `cargo nextest run --no-fail-fast --workspace --locked --features
+  fake-clock`. It need not exist when `init` runs, but at run time a
+  missing or empty file, or one with a NUL or carriage return, fails the
+  step with an `::error`, as for `init lein`. The workflow runs the tests
+  once: a second `cargo nextest run` with other arguments, say without
+  the feature, stays in the repository's own CI.
+
+  Running `init` again to pin a new release needs the same
+  `--default-branch`, `--branches`, `--setup`, `--test-args-file` and
+  `--timeout-minutes`, as the workflow's header says; with them, an
+  unchanged release writes the same workflow.
 - **`.gitignore`.** It adds `.greenshift/`, greenshift's own directory
   (the history store `run` keeps by default, and the workflow's history
   cache and artifact), as a line at the end of the repository's

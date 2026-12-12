@@ -7,8 +7,10 @@
 //! `--project-dir` as an overlay repository such as vaelii-lacuna gives
 //! them, `tests/golden/init-lein-forgejo-overlay.yml`, and with
 //! `--test-args-file`, `tests/golden/init-lein-github-test-args.yml` and
-//! `tests/golden/init-lein-forgejo-overlay-test-args.yml`; after a deliberate change to a
-//! template, rewrite them with
+//! `tests/golden/init-lein-forgejo-overlay-test-args.yml`, and with every
+//! workflow option at once, `tests/golden/init-lein-github-every-option.yml`
+//! and `tests/golden/init-lein-forgejo-every-option.yml`; after a deliberate
+//! change to a template, rewrite them with
 //! `GREENSHIFT_BLESS=1 cargo test --test init_lein` and review the diff.
 //!
 //! With `GREENSHIFT_VAELII_PROJECT_CLJ` naming a vaelii checkout's
@@ -23,6 +25,9 @@ use predicates::prelude::*;
 mod action_pins;
 #[path = "common/publish_job.rs"]
 mod publish_job;
+#[path = "common/test_step.rs"]
+mod test_step;
+use test_step::run_test_step;
 
 const RELEASE: &str = "v0.3.0";
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1223,80 +1228,6 @@ fn words(text: &str) -> String {
         .filter(|word| *word != "#")
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// What the workflow's test step does, run in bash as the forge runs it
-/// (`bash --noprofile --norc -eo pipefail`), in a scratch workspace with
-/// `files` in the project directory and a stub greenshift that records
-/// its arguments.
-struct TestStep {
-    ok: bool,
-    stdout: String,
-    /// The stub's arguments, if it ran.
-    argv: Option<Vec<String>>,
-    /// The project directory the step ran in.
-    _workspace: tempfile::TempDir,
-    project: PathBuf,
-}
-
-fn run_test_step(workflow: &serde_json::Value, files: &[(&str, &[u8])]) -> TestStep {
-    let run = step(workflow, "test", "Run tests and export data");
-    assert_eq!(run["shell"], "bash");
-    let script = run["run"].as_str().unwrap();
-    let workspace = tempfile::tempdir().unwrap();
-    let project = match run["working-directory"].as_str() {
-        Some(dir) => workspace.path().join(dir),
-        None => workspace.path().to_owned(),
-    };
-    std::fs::create_dir_all(&project).unwrap();
-    for (name, content) in files {
-        let path = project.join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, content).unwrap();
-    }
-    let temp = workspace.path().join("runner-temp");
-    std::fs::create_dir(&temp).unwrap();
-    let argv_file = workspace.path().join("argv");
-    let stub = temp.join("greenshift");
-    std::fs::write(
-        &stub,
-        "#!/usr/bin/env bash\nprintf '%s\\0' \"$@\" > \"$GREENSHIFT_TEST_ARGV\"\n",
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let output = std::process::Command::new("bash")
-        .args(["--noprofile", "--norc", "-eo", "pipefail", "-c", script])
-        .current_dir(&project)
-        .env("RUNNER_TEMP", &temp)
-        .env("GITHUB_WORKSPACE", workspace.path())
-        .env("GITHUB_SHA", "f".repeat(40))
-        .env("HISTORY_REMOTE", "https://example.invalid/repo.git")
-        .env("GREENSHIFT_TEST_ARGV", &argv_file)
-        .output()
-        .unwrap();
-    let argv = std::fs::read(&argv_file).ok().map(|bytes| {
-        bytes
-            .split(|b| *b == 0)
-            .map(|arg| String::from_utf8(arg.to_vec()).unwrap())
-            .collect::<Vec<_>>()
-    });
-    // `printf '%s\0'` ends every argument with a NUL: drop the empty
-    // piece after the last.
-    let argv = argv.map(|mut argv| {
-        assert_eq!(argv.pop().as_deref(), Some(""));
-        argv
-    });
-    TestStep {
-        ok: output.status.success(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        argv,
-        _workspace: workspace,
-        project,
-    }
 }
 
 /// The arguments greenshift was given after `--`, which it gives `lein
@@ -2782,5 +2713,52 @@ fn every_branch_push_publishes_its_run_and_only_the_default_branch_canonically()
         let (workflow, _) = written(dir.path(), forge);
         publish_job::assert_publishes_every_branch_push(&workflow);
         publish_job::assert_exports_a_delta(&workflow);
+    }
+}
+
+/// Every option the workflow takes, given at once, so that the goldens
+/// pin the whole of what `init lein --ci` writes, byte for byte.
+fn every_workflow_option() -> [&'static str; 18] {
+    [
+        "--runs-on",
+        "self-hosted-x64",
+        "--java-version",
+        "21",
+        "--project-dir",
+        "app",
+        "--setup",
+        "make assemble",
+        "--test-args-file",
+        "ci/args",
+        "--timeout-minutes",
+        "45",
+        "--default-branch",
+        "trunk",
+        "--branches",
+        "develop",
+        "--branches",
+        "trunk",
+    ]
+}
+
+#[test]
+fn every_workflow_option_writes_the_golden_workflows() {
+    for (args, path, golden) in [
+        (
+            &ci_args()[..],
+            WORKFLOW,
+            "init-lein-github-every-option.yml",
+        ),
+        (
+            &forgejo_args()[..],
+            FORGEJO_WORKFLOW,
+            "init-lein-forgejo-every-option.yml",
+        ),
+    ] {
+        let dir = nested("app", VAELII);
+        init(dir.path(), &[args, &every_workflow_option()].concat())
+            .assert()
+            .success();
+        assert_golden(&read(dir.path(), path), golden);
     }
 }
