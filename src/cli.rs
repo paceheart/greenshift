@@ -433,9 +433,19 @@ pub struct HistoryPublishOptions {
     /// changes nothing, and
     /// a ref holding anything else is an error. In CI, allowed for pushes
     /// to any branch; pull requests are refused. Everyone who can read the
-    /// history remote can read what every branch push saves.
+    /// history remote can read what every branch push saves. In a
+    /// `workflow_run` job (see --test-workflow), saves a pull request's run
+    /// at refs/greenshift/pending-pr/<run id>-<attempt> instead.
     #[arg(long)]
     pub pending: bool,
+    /// With --pending in a GitHub `workflow_run` job: the test workflow's
+    /// file, as the event's `workflow_run.path` names it (for example
+    /// .github/workflows/test.yml). Only a run of it triggered by
+    /// `pull_request` for a head in the repository itself is saved, from
+    /// the event payload at GITHUB_EVENT_PATH; runs of forks or of any
+    /// other workflow are refused. Ignored, with a warning, elsewhere.
+    #[arg(long, value_name = "PATH", value_parser = NonEmptyStringValueParser::new())]
+    pub test_workflow: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1159,6 +1169,38 @@ pub fn backfill(args: &BackfillArgs) -> anyhow::Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// The pull request run a GitHub `workflow_run` job's `history publish
+/// --pending` saves, read from its event payload at `GITHUB_EVENT_PATH`;
+/// the error says why it may not.
+fn workflow_run_save(
+    options: &HistoryPublishOptions,
+) -> Result<crate::history::PullRequestRun, String> {
+    let Some(test_workflow) = options.test_workflow.as_deref() else {
+        return Err(
+            "a workflow_run job's pending save requires --test-workflow, the test workflow's file"
+                .to_owned(),
+        );
+    };
+    let Some(path) = std::env::var_os("GITHUB_EVENT_PATH").filter(|path| !path.is_empty()) else {
+        return Err(
+            "a workflow_run job's pending save needs its event at GITHUB_EVENT_PATH".to_owned(),
+        );
+    };
+    let payload = std::fs::read(&path).map_err(|err| {
+        format!(
+            "the workflow_run event at {} could not be read: {err}",
+            Tainted::from(std::path::Path::new(&path))
+        )
+    })?;
+    crate::history::workflow_run::pull_request_run(&payload, test_workflow)
+        .map_err(|refusal| refusal.to_string())
+}
+
+/// The host of the GitHub a job runs on, from `GITHUB_SERVER_URL`.
+fn forge_host() -> String {
+    crate::backfill::github::actions_host(|var| std::env::var_os(var))
+}
+
 /// The ref a forge's push event is for (`GITHUB_REF` when
 /// `GITHUB_EVENT_NAME` is `push`); `None` for any other event.
 fn pushed_ref() -> Option<String> {
@@ -1181,6 +1223,7 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
     }
     // Policy mistakes are configuration errors, not unavailable storage. Check
     // them before constructing a transport or touching its remote.
+    let mut pull_request_run = None;
     if let HistoryCommand::Publish(options) = &args.operation {
         if std::env::var("GITHUB_EVENT_NAME")
             .is_ok_and(|event| event == "pull_request" || event == "pull_request_target")
@@ -1190,8 +1233,24 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
         }
         let in_actions = std::env::var("GITHUB_ACTIONS").is_ok_and(|value| value == "true");
         let pushed = pushed_ref();
+        if options.pending
+            && std::env::var("GITHUB_EVENT_NAME").is_ok_and(|event| event == "workflow_run")
+        {
+            match workflow_run_save(options) {
+                Ok(run) => pull_request_run = Some(run),
+                Err(refusal) => {
+                    eprintln!("greenshift: usage error: {refusal}");
+                    return Ok(ExitCode::from(2));
+                }
+            }
+        } else if options.test_workflow.is_some() {
+            eprintln!(
+                "greenshift: ⚠ --test-workflow governs workflow_run pending saves only; ignored"
+            );
+        }
         if options.pending {
-            if in_actions
+            if pull_request_run.is_none()
+                && in_actions
                 && !pushed
                     .as_deref()
                     .and_then(|reference| reference.strip_prefix("refs/heads/"))
@@ -1270,7 +1329,10 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                 }
             }
             HistoryCommand::Publish(options) if options.pending => {
-                let saved = remote.publish_pending(&options.data.db)?;
+                let saved = match &pull_request_run {
+                    Some(run) => remote.publish_pending_pr(&options.data.db, run, &forge_host())?,
+                    None => remote.publish_pending(&options.data.db)?,
+                };
                 println!("{}", saved.oid());
                 if saved.created() {
                     eprintln!("greenshift: saved {}", saved.reference());
@@ -1289,6 +1351,7 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                         .default_branch
                         .as_deref()
                         .filter(|branch| !branch.is_empty()),
+                    &forge_host(),
                     std::time::Duration::from_secs(
                         u64::from(
                             options

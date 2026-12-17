@@ -1,0 +1,210 @@
+//! The pull request run a `workflow_run` event names, read from the event
+//! payload GitHub Actions writes at `GITHUB_EVENT_PATH` (issue #73).
+//!
+//! A `workflow_run` job runs the base repository's own workflow, from its
+//! default branch, with the base repository's token, and runs none of the
+//! pull request's code. So it may save the verdicts a pull request's test
+//! run uploaded, but only when that run is one the base repository trusts as
+//! much as a branch push: a `pull_request` run of the configured test
+//! workflow whose head is in the base repository itself. A fork can edit
+//! the workflow it runs and upload any verdict bytes it likes, so a fork's
+//! head is refused until an allowlist exists.
+
+use crate::report_key::CommitId;
+use crate::tainted::Tainted;
+
+use super::PENDING_PR_REF_PREFIX;
+
+/// Attempt `attempt` of the pull request workflow run `id`, which ran its
+/// tests for the head commit `head_sha`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestRun {
+    id: u64,
+    attempt: u64,
+    head_sha: CommitId,
+}
+
+impl PullRequestRun {
+    /// The workflow run's id.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The workflow run's attempt.
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    /// The pull request head the run tested, in lower case.
+    pub fn head_sha(&self) -> &str {
+        self.head_sha.as_str()
+    }
+
+    /// The pending ref it is saved at:
+    /// `refs/greenshift/pending-pr/<run id>-<attempt>`.
+    pub fn reference(&self) -> String {
+        format!("{PENDING_PR_REF_PREFIX}{}", key(self.id, self.attempt))
+    }
+}
+
+/// The name of a pull request run's pending ref under
+/// [`PENDING_PR_REF_PREFIX`].
+fn key(id: u64, attempt: u64) -> String {
+    format!("{id}-{attempt}")
+}
+
+/// The run id and attempt a pending pull request ref's `name` (below
+/// [`PENDING_PR_REF_PREFIX`]) is keyed by; `None` for any name that is not
+/// exactly how [`PullRequestRun::reference`] writes one.
+pub(super) fn parse_key(name: &str) -> Option<(u64, u64)> {
+    let (id, attempt) = name.split_once('-')?;
+    let parsed = (id.parse().ok()?, attempt.parse().ok()?);
+    (key(parsed.0, parsed.1) == name).then_some(parsed)
+}
+
+/// Why a `workflow_run` event may not save its run as pending history.
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    #[error("the workflow_run event payload could not be read: {0}")]
+    Unreadable(String),
+    #[error("the workflow_run event payload lacks {0}")]
+    Missing(&'static str),
+    #[error(
+        "only workflow runs triggered by pull_request may save pending history; this one was triggered by {0}"
+    )]
+    NotPullRequest(Tainted),
+    #[error("the workflow run of {path} is not the test workflow {expected}; it is not saved")]
+    OtherWorkflow { path: Tainted, expected: Tainted },
+    #[error(
+        "the pull request head is in {head}, a fork of {base}; pull request runs from forks are refused"
+    )]
+    Fork { head: Tainted, base: Tainted },
+}
+
+/// The pull request run the `workflow_run` event `payload` names, if it may
+/// be saved: one triggered by `pull_request`, of the workflow at
+/// `test_workflow` (as `workflow_run.path` names it), whose head repository
+/// is the base repository the event is delivered to.
+pub fn pull_request_run(payload: &[u8], test_workflow: &str) -> Result<PullRequestRun, Refusal> {
+    let event: serde_json::Value =
+        serde_json::from_slice(payload).map_err(|err| Refusal::Unreadable(err.to_string()))?;
+    let run = event
+        .get("workflow_run")
+        .filter(|run| run.is_object())
+        .ok_or(Refusal::Missing("workflow_run"))?;
+    let text = |value: &serde_json::Value, field: &'static str| {
+        value
+            .pointer(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or(Refusal::Missing(field))
+    };
+    let number = |value: &serde_json::Value, field: &'static str| {
+        value
+            .pointer(field)
+            .and_then(serde_json::Value::as_u64)
+            .ok_or(Refusal::Missing(field))
+    };
+    let triggered_by = text(run, "/event")?;
+    if triggered_by != "pull_request" {
+        return Err(Refusal::NotPullRequest(Tainted::raw(triggered_by)));
+    }
+    let path = text(run, "/path")?;
+    if path != test_workflow {
+        return Err(Refusal::OtherWorkflow {
+            path: Tainted::raw(path),
+            expected: Tainted::raw(test_workflow),
+        });
+    }
+    let base = number(&event, "/repository/id")?;
+    let head = number(run, "/head_repository/id")?;
+    if head != base {
+        let name = |value: &serde_json::Value, field| {
+            Tainted::raw(text(value, field).unwrap_or_else(|_| "another repository".to_owned()))
+        };
+        return Err(Refusal::Fork {
+            head: name(run, "/head_repository/full_name"),
+            base: name(&event, "/repository/full_name"),
+        });
+    }
+    let head_sha = text(run, "/head_sha")?
+        .parse::<CommitId>()
+        .ok()
+        .filter(|sha| matches!(sha.as_str().len(), 40 | 64))
+        .ok_or(Refusal::Missing(
+            "a full commit id at workflow_run.head_sha",
+        ))?;
+    Ok(PullRequestRun {
+        id: number(run, "/id")?,
+        attempt: number(run, "/run_attempt")?,
+        head_sha,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "0123456789ABCDEF0123456789abcdef01234567";
+
+    fn payload(event: &str, path: &str, head: u64) -> Vec<u8> {
+        serde_json::json!({
+            "workflow_run": {
+                "id": 4001, "run_attempt": 3, "event": event, "path": path,
+                "head_sha": SHA,
+                "head_repository": {"id": head, "full_name": "example-fork/example-repo"},
+            },
+            "repository": {"id": 7001, "full_name": "example-org/example-repo"},
+        })
+        .to_string()
+        .into_bytes()
+    }
+
+    #[test]
+    fn a_same_repository_pull_request_run_of_the_test_workflow_is_named() {
+        let run = pull_request_run(&payload("pull_request", "t.yml", 7001), "t.yml").unwrap();
+        assert_eq!((run.id(), run.attempt()), (4001, 3));
+        assert_eq!(run.head_sha(), SHA.to_ascii_lowercase());
+        assert_eq!(run.reference(), "refs/greenshift/pending-pr/4001-3");
+    }
+
+    #[test]
+    fn other_triggers_workflows_and_forks_are_refused() {
+        assert!(matches!(
+            pull_request_run(&payload("pull_request_target", "t.yml", 7001), "t.yml"),
+            Err(Refusal::NotPullRequest(_))
+        ));
+        assert!(matches!(
+            pull_request_run(&payload("pull_request", "fast.yml", 7001), "t.yml"),
+            Err(Refusal::OtherWorkflow { .. })
+        ));
+        let fork = pull_request_run(&payload("pull_request", "t.yml", 7002), "t.yml");
+        assert_eq!(
+            fork.unwrap_err().to_string(),
+            "the pull request head is in example-fork/example-repo, a fork of example-org/example-repo; pull request runs from forks are refused"
+        );
+    }
+
+    #[test]
+    fn a_short_or_missing_head_is_refused() {
+        let short = String::from_utf8(payload("pull_request", "t.yml", 7001))
+            .unwrap()
+            .replace(SHA, "0123456");
+        assert!(matches!(
+            pull_request_run(short.as_bytes(), "t.yml"),
+            Err(Refusal::Missing(_))
+        ));
+        assert!(matches!(
+            pull_request_run(b"{}", "t.yml"),
+            Err(Refusal::Missing("workflow_run"))
+        ));
+    }
+
+    #[test]
+    fn only_canonical_keys_parse() {
+        assert_eq!(parse_key("4001-3"), Some((4001, 3)));
+        for name in ["4001", "4001-03", "+4001-3", "4001-3-1", "a-1", "-1"] {
+            assert_eq!(parse_key(name), None, "{name}");
+        }
+    }
+}
