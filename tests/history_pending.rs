@@ -375,13 +375,23 @@ fn canonical_only_options_are_ignored_with_a_warning() {
         .arg(&cache)
         .args(["--default-branch", "main"])
         .args(["--pending-ttl-days", "3"])
+        .args(["--test-workflow", ".github/workflows/test.yml"])
         .assert()
         .success()
         .stderr(predicates::str::contains("--cache-dir"))
         .stderr(predicates::str::contains("--default-branch"))
-        .stderr(predicates::str::contains("--pending-ttl-days"));
+        .stderr(predicates::str::contains("--pending-ttl-days"))
+        .stderr(predicates::str::contains(
+            "--test-workflow governs workflow_run pending saves only; ignored",
+        ));
     assert!(!cache.exists());
-    assert_eq!(greenshift_refs(&repo).len(), 1);
+    // Outside a workflow_run job, a branch push's run is saved as ever.
+    let refs = greenshift_refs(&repo);
+    assert_eq!(refs.len(), 1);
+    assert!(
+        refs[0].0.starts_with("refs/greenshift/pending/"),
+        "{refs:?}"
+    );
 }
 
 /// Storage trouble during a pending save warns and leaves the job's exit
