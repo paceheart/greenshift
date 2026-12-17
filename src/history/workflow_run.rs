@@ -68,7 +68,7 @@ pub enum Refusal {
     #[error("the workflow_run event payload could not be read: {0}")]
     Unreadable(String),
     #[error("the workflow_run event payload lacks {0}")]
-    Missing(&'static str),
+    Missing(String),
     #[error(
         "only workflow runs triggered by pull_request may save pending history; this one was triggered by {0}"
     )]
@@ -88,55 +88,57 @@ pub enum Refusal {
 pub fn pull_request_run(payload: &[u8], test_workflow: &str) -> Result<PullRequestRun, Refusal> {
     let event: serde_json::Value =
         serde_json::from_slice(payload).map_err(|err| Refusal::Unreadable(err.to_string()))?;
-    let run = event
+    if !event
         .get("workflow_run")
-        .filter(|run| run.is_object())
-        .ok_or(Refusal::Missing("workflow_run"))?;
-    let text = |value: &serde_json::Value, field: &'static str| {
-        value
+        .is_some_and(serde_json::Value::is_object)
+    {
+        return Err(Refusal::Missing("workflow_run".to_owned()));
+    }
+    // Each field by its JSON pointer from the payload's root, named in a
+    // refusal as the dotted path GitHub documents, `workflow_run.id`.
+    let missing = |field: &str| Refusal::Missing(field[1..].replace('/', "."));
+    let text = |field: &str| {
+        event
             .pointer(field)
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
-            .ok_or(Refusal::Missing(field))
+            .ok_or_else(|| missing(field))
     };
-    let number = |value: &serde_json::Value, field: &'static str| {
-        value
+    let number = |field: &str| {
+        event
             .pointer(field)
             .and_then(serde_json::Value::as_u64)
-            .ok_or(Refusal::Missing(field))
+            .ok_or_else(|| missing(field))
     };
-    let triggered_by = text(run, "/event")?;
+    let triggered_by = text("/workflow_run/event")?;
     if triggered_by != "pull_request" {
         return Err(Refusal::NotPullRequest(Tainted::raw(triggered_by)));
     }
-    let path = text(run, "/path")?;
+    let path = text("/workflow_run/path")?;
     if path != test_workflow {
         return Err(Refusal::OtherWorkflow {
             path: Tainted::raw(path),
             expected: Tainted::raw(test_workflow),
         });
     }
-    let base = number(&event, "/repository/id")?;
-    let head = number(run, "/head_repository/id")?;
+    let base = number("/repository/id")?;
+    let head = number("/workflow_run/head_repository/id")?;
     if head != base {
-        let name = |value: &serde_json::Value, field| {
-            Tainted::raw(text(value, field).unwrap_or_else(|_| "another repository".to_owned()))
-        };
+        let name =
+            |field| Tainted::raw(text(field).unwrap_or_else(|_| "another repository".to_owned()));
         return Err(Refusal::Fork {
-            head: name(run, "/head_repository/full_name"),
-            base: name(&event, "/repository/full_name"),
+            head: name("/workflow_run/head_repository/full_name"),
+            base: name("/repository/full_name"),
         });
     }
-    let head_sha = text(run, "/head_sha")?
+    let head_sha = text("/workflow_run/head_sha")?
         .parse::<CommitId>()
         .ok()
         .filter(|sha| matches!(sha.as_str().len(), 40 | 64))
-        .ok_or(Refusal::Missing(
-            "a full commit id at workflow_run.head_sha",
-        ))?;
+        .ok_or_else(|| Refusal::Missing("a full commit id at workflow_run.head_sha".to_owned()))?;
     Ok(PullRequestRun {
-        id: number(run, "/id")?,
-        attempt: number(run, "/run_attempt")?,
+        id: number("/workflow_run/id")?,
+        attempt: number("/workflow_run/run_attempt")?,
         head_sha,
     })
 }
@@ -196,8 +198,28 @@ mod tests {
         ));
         assert!(matches!(
             pull_request_run(b"{}", "t.yml"),
-            Err(Refusal::Missing("workflow_run"))
+            Err(Refusal::Missing(field)) if field == "workflow_run"
         ));
+    }
+
+    /// A refusal names a missing field by its full dotted path, so a run's
+    /// `id` is never mistaken for the repository's.
+    #[test]
+    fn a_missing_field_is_named_by_its_full_path() {
+        let mut event: serde_json::Value =
+            serde_json::from_slice(&payload("pull_request", "t.yml", 7001)).unwrap();
+        event["workflow_run"].as_object_mut().unwrap().remove("id");
+        let refusal = pull_request_run(event.to_string().as_bytes(), "t.yml").unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "the workflow_run event payload lacks workflow_run.id"
+        );
+        event["repository"].as_object_mut().unwrap().remove("id");
+        let refusal = pull_request_run(event.to_string().as_bytes(), "t.yml").unwrap_err();
+        assert_eq!(
+            refusal.to_string(),
+            "the workflow_run event payload lacks repository.id"
+        );
     }
 
     #[test]
