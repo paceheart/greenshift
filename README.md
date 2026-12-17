@@ -1177,6 +1177,62 @@ place until it is older than `--pending-ttl-days` (14 by default, counted from
 its commit), when that publish deletes it, with a warning; one it could not
 fetch, or that holds no commit, has no age and stays.
 
+### Pull request runs
+
+A pull request's test run cannot save its own verdicts: fork code must never
+hold the history token, so `history publish` refuses `pull_request` and
+`pull_request_target`. Instead a `workflow_run` job on the base repository, which
+runs the default branch's workflow and none of the pull request's code, saves
+the run's delta artifact with `history publish --pending --test-workflow PATH`.
+greenshift reads the event payload at `GITHUB_EVENT_PATH` and saves only a run
+that was triggered by `pull_request`, whose `workflow_run.path` is exactly
+`PATH`, and whose head repository is the base repository itself; forks (until an
+allowlist exists) and every other workflow, such as a draft-only fast job, are
+refused with exit status 2 and nothing is written. The run is saved create-only
+at `refs/greenshift/pending-pr/<run id>-<attempt>`, keyed by the triggering
+run's id and attempt from the payload, and must have been recorded inside that
+run attempt at the payload's `head_sha` (record with `--commit` at the pull
+request head: the merge commit the suite ran on is ephemeral). The default
+branch's publish folds these refs in as it folds branch pushes', under the same
+rules and time to live.
+
+```yaml
+# .github/workflows/history-pr.yml
+on:
+  workflow_run:
+    workflows: [Tests]   # the workflow at .github/workflows/test.yml
+    types: [completed]
+jobs:
+  save-pr-history:
+    if: >-
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # the history remote
+      actions: read     # the triggering run's artifacts
+    env:
+      HISTORY_REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
+    steps:
+      # No checkout: install the pinned, checksummed greenshift release
+      # to "$RUNNER_TEMP/greenshift" as the generated publish job does.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: greenshift-history
+          path: data
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - env:
+          GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
+        run: |
+          "$RUNNER_TEMP/greenshift" history publish --pending \
+            --test-workflow .github/workflows/test.yml \
+            --remote "$HISTORY_REMOTE" --db data/publish.sqlite
+```
+
+The `if:` only saves runner time; greenshift repeats both checks itself, and
+checks the workflow path, which the `workflows:` filter matches by name only.
+
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone
 with access to the destination repository can read that metadata. Use relative
