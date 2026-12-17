@@ -1007,11 +1007,11 @@ impl Remote {
                 self.fetch(oid)?;
                 fetched.set(true);
                 self.read_fetched(oid, &pending)?;
-                match snapshot::run_branches(&pending).map_err(error)?.as_slice() {
-                    [(id, _)] if id != name => {
+                match snapshot::run_heads(&pending).map_err(error)?.as_slice() {
+                    [run] if run.history_id != name => {
                         Err(error("pending ref holds a run other than the one it names"))
                     }
-                    [(_, Some(branch))] if branch == default_branch => Err(error(
+                    [run] if run.branch.as_deref() == Some(default_branch) => Err(error(
                         "pending run claims the default branch, whose runs only its own publish adds",
                     )),
                     [_] => {

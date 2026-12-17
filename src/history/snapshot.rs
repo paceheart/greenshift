@@ -480,19 +480,32 @@ pub fn history_ids(path: &Path) -> Result<Vec<String>, SnapshotError> {
         .collect())
 }
 
-/// The history id and branch of each run a valid snapshot holds, in row
-/// order, validated as by [`history_ids`].
-pub fn run_branches(path: &Path) -> Result<Vec<(String, Option<String>)>, SnapshotError> {
+/// What names a run a snapshot holds, and where it ran: its history id,
+/// branch, commit and the CI run attempt it was recorded in (its digest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunHead {
+    pub history_id: String,
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    pub ci_run: Option<String>,
+}
+
+/// The [`RunHead`] of each run a valid snapshot holds, in row order,
+/// validated as by [`history_ids`].
+pub fn run_heads(path: &Path) -> Result<Vec<RunHead>, SnapshotError> {
     let data = load(path)?;
+    let text = |text: Option<&FrozenText>| text.map(|text| text.as_str().to_owned());
     Ok(data
         .runs
         .iter()
         .map(|run| {
             let metadata = run.metadata();
-            (
-                metadata.history_id().as_str().to_owned(),
-                metadata.branch().map(|branch| branch.as_str().to_owned()),
-            )
+            RunHead {
+                history_id: metadata.history_id().as_str().to_owned(),
+                branch: text(metadata.branch()),
+                commit: text(metadata.commit()),
+                ci_run: text(metadata.ci_run()),
+            }
         })
         .collect())
 }
