@@ -16,6 +16,7 @@ greenshift history restore --remote URL [--db PATH] [--cache-dir DIRECTORY]
 greenshift history publish --remote URL [--db PATH] [--cache-dir DIRECTORY]
                            [--default-branch NAME] [--pending-ttl-days DAYS]
 greenshift history publish --pending --remote URL [--db PATH]
+                           [--test-workflow PATH]
 greenshift run nextest --history-remote URL --history-artifact PATH
                       [--history-artifact-mode full|delta]
                       [--history-cache-dir DIRECTORY] [other run options]
@@ -63,11 +64,33 @@ save, whichever branch it is; `pull_request` (fork or not) and
 `pull_request_target` runs are refused, as are tag pushes and other events,
 with exit status 2. Plain publish stays default-branch-only.
 
+The one other event that may save is `workflow_run` (issue #73), for a pull
+request's run. A `workflow_run` job runs the base repository's workflow from its
+default branch with the base repository's token and runs none of the pull
+request's code; it downloads the triggering run's delta artifact by run id and
+runs `publish --pending --test-workflow PATH`. greenshift reads the event payload
+at `GITHUB_EVENT_PATH` and refuses, with exit status 2 and before touching the
+remote, unless `workflow_run.event` is `pull_request`, `workflow_run.path` is
+exactly `PATH`, and `workflow_run.head_repository.id` is the event's
+`repository.id`, the base repository: a fork can edit the workflow it runs and
+upload any verdict bytes it likes, so fork heads are refused until an allowlist
+exists, and checking the path keeps every other workflow, such as a draft-only
+fast job running part of the suite, from recording. `--test-workflow` is
+required there, and ignored with a warning elsewhere. The artifact's one run must
+have been recorded inside the triggering run attempt (its `ci_run` digest is
+that of `workflow_run.id` and `workflow_run.run_attempt` on the GitHub at
+`GITHUB_SERVER_URL`) at the payload's `head_sha`, not the ephemeral merge commit
+the suite ran on; otherwise it is a usage error. It is saved as a branch push's
+is, create-only, at `refs/greenshift/pending-pr/<run id>-<attempt>`. Plain
+`pull_request` and `pull_request_target` events stay refused.
+
 A plain publish that names its default branch (`--default-branch`, required
 in CI) folds pending runs in. After merging its artifact it lists the
 pending refs, then fetches and validates each one's snapshot as it does
 canonical history. A ref whose snapshot holds exactly the one run its name
-says is merged into the candidate; a run history already has adds nothing
+says is merged into the candidate (for a `pending-pr` ref, a run recorded in
+the workflow run attempt its name gives, on the GitHub at the publish's
+`GITHUB_SERVER_URL`); a run history already has adds nothing
 again, nor does one replaying reports history already holds (with a
 warning when its source, partial flag, branch, tag or grouping differ from history's). The push that compare-and-swaps the history ref also deletes exactly
 the pending refs folded in, each leased at the object that was read, as
@@ -188,8 +211,9 @@ default branch's publishes share one repository-wide concurrency group,
 saves stay out of it, each run in a group of its own
 (`greenshift-history-pending-<run id>`): a pending save writes only its own
 create-only ref and needs no queue, and in the shared group a branch push
-could replace a default-branch publish waiting to start. Saving in-repository
-pull request runs as pending, multi-invocation keys and cache-only mode are
+could replace a default-branch publish waiting to start. Pull request runs
+are saved by a separate `workflow_run` job (above), which the generated
+workflows do not include yet; multi-invocation keys and cache-only mode are
 separate work.
 
 Reusable workflows cannot elevate their caller's permissions. A caller must
@@ -226,7 +250,10 @@ that policy for CI invocations and requires `--default-branch` there.
 `publish --pending` is the one exception: in CI it saves from a push to any
 branch, so a job that runs it holds write access to the history remote on
 every branch push, not only the default branch's, as the generated and
-reference workflows' publish jobs do; pull requests stay refused. That event
+reference workflows' publish jobs do; pull requests stay refused, except
+that a `workflow_run` job may save a same-repository pull request's run of
+the test workflow. Whoever can open such a pull request can already push
+its branch, so this trusts no one a branch push does not. That event
 check guards against
 misconfiguration, not against the pusher: whoever can push a branch controls
 the workflow it runs, so a pending run's branch, commit and results are that

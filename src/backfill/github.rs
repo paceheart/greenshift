@@ -290,8 +290,18 @@ pub fn actions_run_identity(env: impl Fn(&str) -> Option<std::ffi::OsString>) ->
         Some(attempt) => attempt.parse().ok()?,
         None => 1,
     };
-    let server = var("GITHUB_SERVER_URL").unwrap_or_else(|| "https://github.com".to_owned());
-    Some(run_identity(&host_of(&server), id, attempt))
+    Some(run_identity(&actions_host(env), id, attempt))
+}
+
+/// The host of the GitHub the environment `env` is inside, as
+/// [`run_identity`] takes it, from `GITHUB_SERVER_URL`
+/// (`https://github.com` when unset or empty).
+pub fn actions_host(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> String {
+    let server = env("GITHUB_SERVER_URL")
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "https://github.com".to_owned());
+    host_of(&server)
 }
 
 /// The GitHub an API URL belongs to: `api.github.com` is `github.com`,

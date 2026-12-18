@@ -18,12 +18,20 @@ use tempfile::TempDir;
 
 mod outcome;
 pub mod snapshot;
+pub mod workflow_run;
 pub use outcome::{GroupOverlap, MergeReport, PendingOutcome, PublishOutcome, RestoreOutcome};
+pub use workflow_run::PullRequestRun;
 
 /// The portable history protocol's canonical reference.
 pub const HISTORY_REF: &str = "refs/greenshift/history";
 /// Where a branch run is saved as pending history, under its run's history id.
 pub const PENDING_REF_PREFIX: &str = "refs/greenshift/pending/";
+/// Where a pull request's workflow run, saved by a trusted `workflow_run`
+/// job, is pending, under its run id and attempt (issue #73).
+pub const PENDING_PR_REF_PREFIX: &str = "refs/greenshift/pending-pr/";
+/// The GitHub host a pending pull request run is keyed on when none is
+/// given: `github.com`, as `GITHUB_SERVER_URL` defaults to.
+pub const DEFAULT_FORGE_HOST: &str = "github.com";
 /// How long a pending ref that cannot fold in is kept, from its commit,
 /// before a default-branch publish deletes it (issue #81).
 pub const DEFAULT_PENDING_TTL_DAYS: u32 = 14;
@@ -810,6 +818,7 @@ impl Remote {
             artifact,
             cache,
             None,
+            DEFAULT_FORGE_HOST,
             DEFAULT_PENDING_TTL,
             &PublishBackoff::default(),
         )
@@ -828,11 +837,17 @@ impl Remote {
     /// committed `pending_ttl` or longer ago, and otherwise left in place.
     /// `backoff` sets the waits between the [`PUBLISH_ATTEMPTS`]
     /// compare-and-swap attempts.
+    ///
+    /// Pull request runs pending at [`PENDING_PR_REF_PREFIX`] fold in the
+    /// same way, except that a ref's run must have been recorded in the
+    /// workflow run attempt its name gives, on the GitHub at `forge_host`,
+    /// rather than have the history id it names.
     pub fn publish_folding(
         &self,
         artifact: &Path,
         cache: Option<&Path>,
         default_branch: Option<&str>,
+        forge_host: &str,
         pending_ttl: Duration,
         backoff: &PublishBackoff,
     ) -> Result<PublishOutcome, HistoryError> {
@@ -850,7 +865,7 @@ impl Remote {
                 MergeReport::default()
             };
             let Pending { folded, expired } = match default_branch {
-                Some(branch) => self.fold_pending(&candidate, branch, pending_ttl)?,
+                Some(branch) => self.fold_pending(&candidate, branch, forge_host, pending_ttl)?,
                 None => Pending::default(),
             };
             let deleted: Vec<_> = folded
@@ -959,14 +974,15 @@ impl Remote {
         }
     }
 
-    /// Merge into `candidate` each pending run that may fold in under
-    /// `default_branch`, skipping every other pending ref: one committed
-    /// `ttl` or longer ago is to be deleted, and any other is warned of and
-    /// left in place.
+    /// Merge into `candidate` each pending run, a branch push's or a pull
+    /// request's, that may fold in under `default_branch`, skipping every
+    /// other pending ref: one committed `ttl` or longer ago is to be
+    /// deleted, and any other is warned of and left in place.
     fn fold_pending(
         &self,
         candidate: &Path,
         default_branch: &str,
+        forge_host: &str,
         ttl: Duration,
     ) -> Result<Pending, HistoryError> {
         let listed = self.git(
@@ -975,6 +991,7 @@ impl Remote {
                 "--refs",
                 &self.url,
                 &format!("{PENDING_REF_PREFIX}*"),
+                &format!("{PENDING_PR_REF_PREFIX}*"),
             ],
             None,
         )?;
@@ -989,9 +1006,17 @@ impl Remote {
             let Some((oid, reference)) = line.split_once('\t') else {
                 continue;
             };
-            let Some(name) = reference.strip_prefix(PENDING_REF_PREFIX) else {
-                continue;
-            };
+            // Whether the one run a ref holds is the run its name says.
+            let names: Box<dyn Fn(&snapshot::RunHead) -> bool> =
+                if let Some(name) = reference.strip_prefix(PENDING_REF_PREFIX) {
+                    Box::new(move |run| run.history_id == name)
+                } else if let Some(name) = reference.strip_prefix(PENDING_PR_REF_PREFIX) {
+                    let ci_run = workflow_run::parse_key(name)
+                        .map(|(id, attempt)| pull_request_ci_run(forge_host, id, attempt));
+                    Box::new(move |run| ci_run.is_some() && run.ci_run == ci_run)
+                } else {
+                    continue;
+                };
             // Whether this pass fetched the ref's object: only then is its
             // commit time read from what the ref holds now, never from a
             // copy an earlier pass left in the scratch repository.
@@ -1007,11 +1032,11 @@ impl Remote {
                 self.fetch(oid)?;
                 fetched.set(true);
                 self.read_fetched(oid, &pending)?;
-                match snapshot::run_branches(&pending).map_err(error)?.as_slice() {
-                    [(id, _)] if id != name => {
+                match snapshot::run_heads(&pending).map_err(error)?.as_slice() {
+                    [run] if !names(run) => {
                         Err(error("pending ref holds a run other than the one it names"))
                     }
-                    [(_, Some(branch))] if branch == default_branch => Err(error(
+                    [run] if run.branch.as_deref() == Some(default_branch) => Err(error(
                         "pending run claims the default branch, whose runs only its own publish adds",
                     )),
                     [_] => {
@@ -1101,18 +1126,58 @@ impl Remote {
     /// [`HistoryError::Conflict`] and is left alone. Canonical history is
     /// neither read nor changed.
     pub fn publish_pending(&self, artifact: &Path) -> Result<PendingOutcome, HistoryError> {
+        self.save_pending(artifact, |run| {
+            Ok(format!("{PENDING_REF_PREFIX}{}", run.history_id))
+        })
+    }
+
+    /// Save a delta artifact holding the one run of the pull request
+    /// workflow run `run`, as [`Self::publish_pending`] saves a branch
+    /// push's, at `refs/greenshift/pending-pr/<run id>-<attempt>`. The run
+    /// must have been recorded at the pull request head `run` names, inside
+    /// that very workflow run attempt on the GitHub at `forge_host`.
+    pub fn publish_pending_pr(
+        &self,
+        artifact: &Path,
+        run: &PullRequestRun,
+        forge_host: &str,
+    ) -> Result<PendingOutcome, HistoryError> {
+        let ci_run = pull_request_ci_run(forge_host, run.id(), run.attempt());
+        self.save_pending(artifact, |head| {
+            if head.commit.as_deref() != Some(run.head_sha()) {
+                return Err(HistoryError::Artifact(
+                    "its run is not at the head commit the workflow run names; \
+                     record it with --commit at the pull request head",
+                ));
+            }
+            if head.ci_run.as_deref() != Some(ci_run.as_str()) {
+                return Err(HistoryError::Artifact(
+                    "its run was not recorded in the workflow run attempt the event names",
+                ));
+            }
+            Ok(run.reference())
+        })
+    }
+
+    /// Save a delta artifact, which must hold exactly one run, create-only
+    /// at the pending ref `reference` names for that run.
+    fn save_pending(
+        &self,
+        artifact: &Path,
+        reference: impl FnOnce(&snapshot::RunHead) -> Result<String, HistoryError>,
+    ) -> Result<PendingOutcome, HistoryError> {
         // Name the ref from the very copy that is saved, never from a
         // separate read of an artifact that could change in between.
         let candidate = self.scratch.path().join("pending.sqlite");
         snapshot::snapshot(artifact, &candidate).map_err(error)?;
-        let ids = snapshot::history_ids(&candidate).map_err(error)?;
-        let [id] = ids.as_slice() else {
+        let runs = snapshot::run_heads(&candidate).map_err(error)?;
+        let [run] = runs.as_slice() else {
             return Err(HistoryError::Artifact(
                 "a pending save needs exactly one run; \
                  write it with `run --history-artifact-mode delta`",
             ));
         };
-        let reference = format!("{PENDING_REF_PREFIX}{id}");
+        let reference = reference(run)?;
         let SnapshotCommit { tree, commit: oid } = self.commit_snapshot(&compress(&candidate)?)?;
         let lease = format!("--force-with-lease={reference}:");
         let refspec = format!("{oid}:{reference}");
@@ -1159,6 +1224,14 @@ impl Remote {
             Err(err) => Err(err),
         }
     }
+}
+
+/// The digest of attempt `attempt` of GitHub Actions run `id` on the GitHub
+/// at `forge_host`, as a run recorded inside it carries it.
+fn pull_request_ci_run(forge_host: &str, id: u64, attempt: u64) -> String {
+    crate::backfill::ci_run(&crate::backfill::github::run_identity(
+        forge_host, id, attempt,
+    ))
 }
 
 /// The history ids of the runs in `artifact` that the merged snapshot at

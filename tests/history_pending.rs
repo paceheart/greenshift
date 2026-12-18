@@ -375,13 +375,23 @@ fn canonical_only_options_are_ignored_with_a_warning() {
         .arg(&cache)
         .args(["--default-branch", "main"])
         .args(["--pending-ttl-days", "3"])
+        .args(["--test-workflow", ".github/workflows/test.yml"])
         .assert()
         .success()
         .stderr(predicates::str::contains("--cache-dir"))
         .stderr(predicates::str::contains("--default-branch"))
-        .stderr(predicates::str::contains("--pending-ttl-days"));
+        .stderr(predicates::str::contains("--pending-ttl-days"))
+        .stderr(predicates::str::contains(
+            "--test-workflow governs workflow_run pending saves only; ignored",
+        ));
     assert!(!cache.exists());
-    assert_eq!(greenshift_refs(&repo).len(), 1);
+    // Outside a workflow_run job, a branch push's run is saved as ever.
+    let refs = greenshift_refs(&repo);
+    assert_eq!(refs.len(), 1);
+    assert!(
+        refs[0].0.starts_with("refs/greenshift/pending/"),
+        "{refs:?}"
+    );
 }
 
 /// Storage trouble during a pending save warns and leaves the job's exit
@@ -1993,4 +2003,440 @@ fn an_expired_pending_ref_the_retry_cannot_fetch_is_left_in_place() {
         vec!["refs/greenshift/history".to_owned(), branch.clone()]
     );
     assert_eq!(object_at(&repo, &branch), commit);
+}
+
+// Pull request runs, saved by a trusted `workflow_run` follow-up job on the
+// base repository as `refs/greenshift/pending-pr/<run id>-<attempt>`.
+
+/// The workflow whose pull request runs may be saved.
+const TEST_WORKFLOW: &str = ".github/workflows/test.yml";
+/// The base repository, as its `workflow_run` event names it.
+const BASE: (u64, &str) = (7001, "example-org/example-repo");
+/// A pull request head commit.
+const HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+/// The tests of `fixtures/nextest.xml`, one failing and one erroring, or,
+/// when `green`, with every failure and error taken out.
+fn nextest_junit(green: bool) -> String {
+    let xml =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/nextest.xml"))
+            .unwrap();
+    if !green {
+        return xml;
+    }
+    let mut out = xml;
+    for tag in ["failure", "error"] {
+        let (open, close) = (format!("<{tag} "), format!("</{tag}>"));
+        while let Some(start) = out.find(&open) {
+            let end = start + out[start..].find(&close).unwrap() + close.len();
+            out.replace_range(start..end, "");
+        }
+    }
+    out
+}
+
+/// `greenshift ingest` of the nextest fixture into a fresh store at `db`,
+/// as a pull request's test job does it: inside attempt `attempt` of
+/// GitHub Actions run `id`, at `commit`, on branch `feature`.
+fn record_pull_request_run(db: &Path, id: u64, attempt: u64, commit: &str, green: bool) {
+    let junit = db.with_extension("xml");
+    std::fs::write(&junit, nextest_junit(green)).unwrap();
+    let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
+    for var in greenshift::cli::CI_REF_VARS {
+        command.env_remove(var);
+    }
+    command
+        .env_remove("GITHUB_SERVER_URL")
+        .env("GITHUB_RUN_ID", id.to_string())
+        .env("GITHUB_RUN_ATTEMPT", attempt.to_string())
+        .env("GITHUB_HEAD_REF", "feature")
+        .args(["ingest", "--source", "nextest", "--commit", commit, "--db"])
+        .arg(db)
+        .arg(&junit)
+        .assert()
+        .success();
+}
+
+/// A `workflow_run` event payload for attempt `attempt` of run `id` of the
+/// workflow at `path`, triggered by `event` for a head at `head_sha` in
+/// the repository `head`, as the base repository's follow-up job gets it.
+fn workflow_run_payload(
+    event: &str,
+    path: &str,
+    head: (u64, &str),
+    id: u64,
+    attempt: u64,
+    head_sha: &str,
+) -> String {
+    serde_json::json!({
+        "action": "completed",
+        "workflow_run": {
+            "id": id,
+            "run_attempt": attempt,
+            "event": event,
+            "path": path,
+            "head_sha": head_sha,
+            "head_branch": "feature",
+            "conclusion": "failure",
+            "head_repository": {"id": head.0, "full_name": head.1},
+            "repository": {"id": BASE.0, "full_name": BASE.1},
+        },
+        "repository": {"id": BASE.0, "full_name": BASE.1},
+    })
+    .to_string()
+}
+
+/// `history publish --pending --test-workflow` of `db` to `repo`, as the
+/// base repository's `workflow_run` job runs it, on the default branch in a
+/// run of its own, with `payload` as its event; `event` is the follow-up
+/// job's own event name.
+fn pending_pr(repo: &Path, db: &Path, event: &str, payload: &str) -> assert_cmd::assert::Assert {
+    let path = db.with_extension("event.json");
+    std::fs::write(&path, payload).unwrap();
+    let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
+    command
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_EVENT_NAME", event)
+        .env("GITHUB_EVENT_PATH", &path)
+        .env("GITHUB_REF", "refs/heads/main")
+        .env("GITHUB_RUN_ID", "9001")
+        .env("GITHUB_RUN_ATTEMPT", "1")
+        .env_remove("GITHUB_SERVER_URL")
+        .args([
+            "history",
+            "publish",
+            "--pending",
+            "--test-workflow",
+            TEST_WORKFLOW,
+        ])
+        .arg("--remote")
+        .arg(repo)
+        .arg("--db")
+        .arg(db);
+    command.assert()
+}
+
+/// The commit of each run the snapshot at `reference` holds.
+fn commits_at(repo: &Path, reference: &str, scratch: &Path) -> Vec<Option<String>> {
+    runs_at(repo, reference, scratch);
+    let path = scratch.join(format!("read-{}.sqlite", reference.replace('/', "-")));
+    let conn = Connection::open(path).unwrap();
+    let mut statement = conn.prepare("SELECT commit_sha FROM runs").unwrap();
+    let commits = statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    commits
+}
+
+#[test]
+fn a_same_repository_pull_request_run_is_saved_under_its_run_id_and_attempt_at_its_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 2, HEAD_SHA, false);
+    let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4001, 2, HEAD_SHA);
+    let reference = "refs/greenshift/pending-pr/4001-2";
+    let output = pending_pr(&repo, &delta, "workflow_run", &payload)
+        .success()
+        .stderr(predicates::str::contains(format!("saved {reference}")))
+        .get_output()
+        .stdout
+        .clone();
+    let refs = greenshift_refs(&repo);
+    assert_eq!(
+        refs.iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        vec![reference]
+    );
+    assert_eq!(String::from_utf8(output).unwrap().trim(), refs[0].1);
+    assert_eq!(runs_at(&repo, reference, dir.path()), vec![id]);
+    assert_eq!(
+        commits_at(&repo, reference, dir.path()),
+        vec![Some(HEAD_SHA.to_owned())]
+    );
+    // Saved again, it is already there.
+    pending_pr(&repo, &delta, "workflow_run", &payload)
+        .success()
+        .stderr(predicates::str::contains("already holds this run"));
+    assert_eq!(greenshift_refs(&repo), refs);
+}
+
+#[test]
+fn a_pull_request_run_from_a_fork_is_refused_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let fork = (7002, "example-fork/example-repo");
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, fork, 4001, 1, HEAD_SHA);
+    pending_pr(&repo, &delta, "workflow_run", &payload)
+        .code(2)
+        .stderr(predicates::str::contains("usage error"))
+        .stderr(predicates::str::contains("fork"));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn a_pull_request_run_of_another_workflow_is_refused_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload(
+        "pull_request",
+        ".github/workflows/lint.yml",
+        BASE,
+        4001,
+        1,
+        HEAD_SHA,
+    );
+    pending_pr(&repo, &delta, "workflow_run", &payload)
+        .code(2)
+        .stderr(predicates::str::contains("is not the test workflow"));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+/// A fast job that runs only part of the suite on draft pull requests is a
+/// workflow of its own, so its runs never record, from the same repository
+/// or not.
+#[test]
+fn a_draft_only_fast_job_never_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("draft.sqlite");
+    record_pull_request_run(&delta, 4005, 1, HEAD_SHA, true);
+    let payload = workflow_run_payload(
+        "pull_request",
+        ".github/workflows/draft-fast.yml",
+        BASE,
+        4005,
+        1,
+        HEAD_SHA,
+    );
+    pending_pr(&repo, &delta, "workflow_run", &payload)
+        .code(2)
+        .stderr(predicates::str::contains(
+            "workflow run of .github/workflows/draft-fast.yml is not the test workflow",
+        ));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn pull_request_events_stay_refused_with_a_test_workflow() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4001, 1, HEAD_SHA);
+    for event in ["pull_request", "pull_request_target"] {
+        pending_pr(&repo, &delta, event, &payload)
+            .code(2)
+            .stderr(predicates::str::contains(
+                "publishing history from pull requests is refused",
+            ));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn a_workflow_run_not_triggered_by_a_pull_request_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    for event in ["pull_request_target", "push", "workflow_dispatch"] {
+        let payload = workflow_run_payload(event, TEST_WORKFLOW, BASE, 4001, 1, HEAD_SHA);
+        pending_pr(&repo, &delta, "workflow_run", &payload)
+            .code(2)
+            .stderr(predicates::str::contains(
+                "only workflow runs triggered by pull_request may save pending history",
+            ));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn a_workflow_run_save_needs_its_test_workflow_and_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4001, 1, HEAD_SHA);
+    let event = dir.path().join("event.json");
+    std::fs::write(&event, &payload).unwrap();
+    pending_with(
+        &repo,
+        &delta,
+        "workflow_run",
+        "refs/heads/main",
+        |command| {
+            command.env("GITHUB_EVENT_PATH", &event);
+        },
+    )
+    .code(2)
+    .stderr(predicates::str::contains("requires --test-workflow"));
+    pending_with(
+        &repo,
+        &delta,
+        "workflow_run",
+        "refs/heads/main",
+        |command| {
+            command
+                .env_remove("GITHUB_EVENT_PATH")
+                .args(["--test-workflow", TEST_WORKFLOW]);
+        },
+    )
+    .code(2)
+    .stderr(predicates::str::contains("GITHUB_EVENT_PATH"));
+    for broken in [
+        "not json",
+        "{}",
+        r#"{"workflow_run": {"event": "pull_request"}}"#,
+    ] {
+        pending_pr(&repo, &delta, "workflow_run", broken)
+            .code(2)
+            .stderr(predicates::str::contains("workflow_run event"));
+    }
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn a_pull_request_artifact_not_recorded_in_that_run_at_its_head_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    // Recorded at the ephemeral merge commit, not the head.
+    let merge = dir.path().join("merge.sqlite");
+    record_pull_request_run(
+        &merge,
+        4001,
+        1,
+        "89abcdef0123456789abcdef0123456789abcdef",
+        false,
+    );
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4001, 1, HEAD_SHA);
+    pending_pr(&repo, &merge, "workflow_run", &payload)
+        .code(2)
+        .stderr(predicates::str::contains("not at the head commit"));
+    // Recorded in another attempt of the run than the event names.
+    let other = dir.path().join("other.sqlite");
+    record_pull_request_run(&other, 4001, 2, HEAD_SHA, false);
+    pending_pr(&repo, &other, "workflow_run", &payload)
+        .code(2)
+        .stderr(predicates::str::contains(
+            "not recorded in the workflow run",
+        ));
+    // A run recorded outside any CI run names none.
+    let local = dir.path().join("local.sqlite");
+    history_fixtures::record_on(&local, "nextest", "feature");
+    pending_pr(&repo, &local, "workflow_run", &payload).code(2);
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+/// A pull request's red run, then the green run of its fix: once both fold
+/// in, the test that failed is still rich, as it is for branch pushes.
+#[test]
+fn a_folded_red_pull_request_run_keeps_its_failing_test_rich() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let red = dir.path().join("red.sqlite");
+    record_pull_request_run(&red, 4001, 1, HEAD_SHA, false);
+    let red_payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4001, 1, HEAD_SHA);
+    pending_pr(&repo, &red, "workflow_run", &red_payload).success();
+    let fix_sha = "fedcba9876543210fedcba9876543210fedcba98";
+    let green = dir.path().join("green.sqlite");
+    record_pull_request_run(&green, 4002, 1, fix_sha, true);
+    let green_payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4002, 1, fix_sha);
+    pending_pr(&repo, &green, "workflow_run", &green_payload).success();
+    assert_eq!(
+        ref_names(&repo),
+        vec![
+            "refs/greenshift/pending-pr/4001-1",
+            "refs/greenshift/pending-pr/4002-1"
+        ]
+    );
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish_with(&repo, &main, |command| {
+        command.env_remove("GITHUB_SERVER_URL");
+    })
+    .success();
+    assert_eq!(ref_names(&repo), vec!["refs/greenshift/history"]);
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        sorted([history_ids(&main), history_ids(&red), history_ids(&green)].concat())
+    );
+    let restored = dir.path().join("restored.sqlite");
+    assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .args(["history", "restore", "--remote"])
+        .arg(&repo)
+        .arg("--db")
+        .arg(&restored)
+        .assert()
+        .success();
+    let selected = assert_cmd::Command::cargo_bin("greenshift")
+        .unwrap()
+        .args(["select", "--source", "nextest", "--min-runs", "1", "--db"])
+        .arg(&restored)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let selected = String::from_utf8(selected).unwrap();
+    assert!(
+        selected.lines().any(|line| line.starts_with("rich\t")
+            && line.ends_with("\tsprocket-works\twidgets::rejects_a_bent_cog")),
+        "{selected}"
+    );
+}
+
+/// A pending pull request run must name its run in its contents as its ref
+/// does, as a branch push's must: one moved to another run's ref stays out.
+#[test]
+fn a_pending_pull_request_ref_holding_another_run_is_skipped_and_left_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4001, 1, HEAD_SHA);
+    pending_pr(&repo, &delta, "workflow_run", &payload).success();
+    let saved = object_at(&repo, "refs/greenshift/pending-pr/4001-1");
+    let moved = "refs/greenshift/pending-pr/4001-2";
+    git(&repo, &["update-ref", moved, &saved]);
+    git(
+        &repo,
+        &["update-ref", "-d", "refs/greenshift/pending-pr/4001-1"],
+    );
+    let main = dir.path().join("main.sqlite");
+    history_fixtures::record_on(&main, "main", "main");
+    publish_with(&repo, &main, |command| {
+        command.env_remove("GITHUB_SERVER_URL");
+    })
+    .success()
+    .stderr(predicates::str::contains(format!(
+        "pending history {moved} was skipped and left in place"
+    )));
+    assert_eq!(
+        ref_names(&repo),
+        vec!["refs/greenshift/history".to_owned(), moved.to_owned()]
+    );
+    assert_eq!(
+        runs_at(&repo, "refs/greenshift/history", dir.path()),
+        history_ids(&main)
+    );
 }
