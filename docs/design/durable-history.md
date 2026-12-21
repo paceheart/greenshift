@@ -262,8 +262,10 @@ branch, so a job that runs it holds write access to the history remote on
 every branch push, not only the default branch's, as the generated and
 reference workflows' publish jobs do; pull requests stay refused, except
 that a `workflow_run` job may save a same-repository pull request's run of
-the test workflow. Whoever can open such a pull request can already push
-its branch, so this trusts no one a branch push does not. That event
+the test workflow, or the `--vouched-fork`'s run. Whoever can open a
+same-repository pull request can already push its branch, so its run
+trusts no one a branch push does not. A vouched fork's run trusts its
+fork's author, as far as the caller's checks do. That event
 check guards against
 misconfiguration, not against the pusher: whoever can push a branch controls
 the workflow it runs, so a pending run's branch, commit and results are that
