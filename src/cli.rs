@@ -452,8 +452,8 @@ pub struct HistoryPublishOptions {
     /// `workflow_run.head_repository.full_name`. greenshift checks nothing
     /// about the fork's trust; pass it only after the caller's own trust
     /// checks, run from base-branch code, passed for this run. No effect on
-    /// a run from the repository itself. Ignored, with a warning, outside a
-    /// workflow_run job.
+    /// a run from the repository itself. Ignored, with a warning, elsewhere,
+    /// as --test-workflow is.
     #[arg(long, value_name = "OWNER/REPO")]
     pub vouched_fork: Option<crate::history::workflow_run::VouchedFork>,
 }
