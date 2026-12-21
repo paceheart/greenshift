@@ -1186,9 +1186,9 @@ runs the default branch's workflow and none of the pull request's code, saves
 the run's delta artifact with `history publish --pending --test-workflow PATH`.
 greenshift reads the event payload at `GITHUB_EVENT_PATH` and saves only a run
 that was triggered by `pull_request`, whose `workflow_run.path` is exactly
-`PATH`, and whose head repository is the base repository itself; forks (until an
-allowlist exists) and every other workflow, such as a draft-only fast job, are
-refused with exit status 2 and nothing is written. The run is saved create-only
+`PATH`, and whose head repository is the base repository itself; other forks
+and every other workflow, such as a draft-only fast job, are refused with exit
+status 2 and nothing is written. The run is saved create-only
 at `refs/greenshift/pending-pr/<run id>-<attempt>`, keyed by the triggering
 run's id and attempt from the payload, and must have been recorded inside that
 run attempt at the payload's `head_sha` (record with `--commit` at the pull
@@ -1232,6 +1232,15 @@ jobs:
 
 The `if:` only saves runner time; greenshift repeats both checks itself, and
 checks the workflow path, which the `workflows:` filter matches by name only.
+
+A fork's run is saved only with `--vouched-fork OWNER/REPO`, and only when the
+event's `workflow_run.head_repository.full_name` is that fork (compared
+case-insensitively); any other fork is still refused. greenshift checks nothing
+about the fork's trust. The caller must run its own trust checks, from
+base-branch code in the `workflow_run` job, and pass the flag only when they
+pass for this run. The flag is exactly as strong as those checks: a result the
+fork's own workflow produced, such as its run of an authorship check, proves
+nothing.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone

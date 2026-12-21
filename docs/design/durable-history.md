@@ -73,8 +73,8 @@ at `GITHUB_EVENT_PATH` and refuses, with exit status 2 and before touching the
 remote, unless `workflow_run.event` is `pull_request`, `workflow_run.path` is
 exactly `PATH`, and `workflow_run.head_repository.id` is the event's
 `repository.id`, the base repository: a fork can edit the workflow it runs and
-upload any verdict bytes it likes, so fork heads are refused until an allowlist
-exists, and checking the path keeps every other workflow, such as a draft-only
+upload any verdict bytes it likes, so fork heads are refused, and checking the
+path keeps every other workflow, such as a draft-only
 fast job running part of the suite, from recording. `--test-workflow` is
 required there, and ignored with a warning elsewhere. The artifact's one run must
 have been recorded inside the triggering run attempt (its `ci_run` digest is
@@ -83,6 +83,15 @@ that of `workflow_run.id` and `workflow_run.run_attempt` on the GitHub at
 the suite ran on; otherwise it is a usage error. It is saved as a branch push's
 is, create-only, at `refs/greenshift/pending-pr/<run id>-<attempt>`. Plain
 `pull_request` and `pull_request_target` events stay refused.
+
+A fork's run is saved only when the job passes `--vouched-fork OWNER/REPO` and
+`workflow_run.head_repository.full_name` is that fork, compared
+case-insensitively; another fork is refused naming both, and a malformed value
+is a usage error before anything is read. Every other check above still
+applies, and the flag has no effect on a run from the base repository.
+greenshift checks nothing about the fork's trust: the caller runs its trust
+checks with base-branch code and passes the flag only when they pass, so the
+flag is exactly as strong as those checks.
 
 A plain publish that names its default branch (`--default-branch`, required
 in CI) folds pending runs in. After merging its artifact it lists the
