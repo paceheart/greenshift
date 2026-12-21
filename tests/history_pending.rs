@@ -376,6 +376,7 @@ fn canonical_only_options_are_ignored_with_a_warning() {
         .args(["--default-branch", "main"])
         .args(["--pending-ttl-days", "3"])
         .args(["--test-workflow", ".github/workflows/test.yml"])
+        .args(["--vouched-fork", "fork-owner-example/example-repo"])
         .assert()
         .success()
         .stderr(predicates::str::contains("--cache-dir"))
@@ -383,6 +384,9 @@ fn canonical_only_options_are_ignored_with_a_warning() {
         .stderr(predicates::str::contains("--pending-ttl-days"))
         .stderr(predicates::str::contains(
             "--test-workflow governs workflow_run pending saves only; ignored",
+        ))
+        .stderr(predicates::str::contains(
+            "--vouched-fork governs workflow_run pending saves only; ignored",
         ));
     assert!(!cache.exists());
     // Outside a workflow_run job, a branch push's run is saved as ever.
@@ -2091,6 +2095,17 @@ fn workflow_run_payload(
 /// run of its own, with `payload` as its event; `event` is the follow-up
 /// job's own event name.
 fn pending_pr(repo: &Path, db: &Path, event: &str, payload: &str) -> assert_cmd::assert::Assert {
+    pending_pr_with(repo, db, event, payload, &[])
+}
+
+/// [`pending_pr`], with `extra` appended to its arguments.
+fn pending_pr_with(
+    repo: &Path,
+    db: &Path,
+    event: &str,
+    payload: &str,
+    extra: &[&str],
+) -> assert_cmd::assert::Assert {
     let path = db.with_extension("event.json");
     std::fs::write(&path, payload).unwrap();
     let mut command = assert_cmd::Command::cargo_bin("greenshift").unwrap();
@@ -2112,7 +2127,8 @@ fn pending_pr(repo: &Path, db: &Path, event: &str, payload: &str) -> assert_cmd:
         .arg("--remote")
         .arg(repo)
         .arg("--db")
-        .arg(db);
+        .arg(db)
+        .args(extra);
     command.assert()
 }
 
@@ -2179,6 +2195,159 @@ fn a_pull_request_run_from_a_fork_is_refused_and_nothing_is_written() {
         .code(2)
         .stderr(predicates::str::contains("usage error"))
         .stderr(predicates::str::contains("fork"));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+/// A fork, as its pull request run's `workflow_run` event names it.
+const FORK: (u64, &str) = (7002, "fork-owner-example/example-repo");
+
+#[test]
+fn a_fork_run_without_a_vouched_fork_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, FORK, 4001, 1, HEAD_SHA);
+    pending_pr(&repo, &delta, "workflow_run", &payload)
+        .code(2)
+        .stderr(predicates::str::contains(
+            "pull request runs from forks are refused",
+        ));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn the_vouched_fork_run_is_saved_whatever_the_case_of_its_name() {
+    for vouched in [FORK.1, "Fork-Owner-Example/EXAMPLE-repo"] {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("remote.git");
+        repository(&repo);
+        let delta = dir.path().join("pr.sqlite");
+        record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+        let [id] = <[String; 1]>::try_from(history_ids(&delta)).unwrap();
+        let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, FORK, 4001, 1, HEAD_SHA);
+        let reference = "refs/greenshift/pending-pr/4001-1";
+        pending_pr_with(
+            &repo,
+            &delta,
+            "workflow_run",
+            &payload,
+            &["--vouched-fork", vouched],
+        )
+        .success()
+        .stderr(predicates::str::contains(format!("saved {reference}")));
+        assert_eq!(ref_names(&repo), vec![reference], "{vouched}");
+        assert_eq!(runs_at(&repo, reference, dir.path()), vec![id]);
+    }
+}
+
+#[test]
+fn a_fork_other_than_the_vouched_one_is_refused_naming_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, FORK, 4001, 1, HEAD_SHA);
+    pending_pr_with(
+        &repo,
+        &delta,
+        "workflow_run",
+        &payload,
+        &["--vouched-fork", "ada-example/example-repo"],
+    )
+    .code(2)
+    .stderr(predicates::str::contains(
+        "the pull request head is in fork-owner-example/example-repo, a fork of example-org/example-repo, \
+         not the vouched fork ada-example/example-repo; it is refused",
+    ));
+    assert_eq!(greenshift_refs(&repo), vec![]);
+}
+
+#[test]
+fn a_vouched_fork_changes_nothing_for_a_same_repository_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload("pull_request", TEST_WORKFLOW, BASE, 4001, 1, HEAD_SHA);
+    let reference = "refs/greenshift/pending-pr/4001-1";
+    pending_pr_with(
+        &repo,
+        &delta,
+        "workflow_run",
+        &payload,
+        &["--vouched-fork", FORK.1],
+    )
+    .success()
+    .stderr(predicates::str::contains(format!("saved {reference}")))
+    .stderr(predicates::str::contains("⚠").not());
+    assert_eq!(ref_names(&repo), vec![reference]);
+}
+
+/// A malformed `--vouched-fork` is refused before the event, the store or
+/// the remote is read: none of them exists here.
+#[test]
+fn a_malformed_vouched_fork_is_refused_before_anything_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+    for malformed in [
+        "noslash",
+        "a/b/c",
+        "/repo",
+        "owner/",
+        "owner/re po",
+        "owner/..",
+    ] {
+        assert_cmd::Command::cargo_bin("greenshift")
+            .unwrap()
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_EVENT_NAME", "workflow_run")
+            .env("GITHUB_EVENT_PATH", missing.join("event.json"))
+            .env("GITHUB_REF", "refs/heads/main")
+            .args([
+                "history",
+                "publish",
+                "--pending",
+                "--test-workflow",
+                TEST_WORKFLOW,
+                "--vouched-fork",
+                malformed,
+            ])
+            .arg("--remote")
+            .arg(missing.join("remote.git"))
+            .arg("--db")
+            .arg(missing.join("pr.sqlite"))
+            .assert()
+            .code(2)
+            .stderr(predicates::str::contains("--vouched-fork"))
+            .stderr(predicates::str::contains("OWNER/REPO"))
+            .stderr(predicates::str::contains("could not be read").not());
+    }
+    assert!(!missing.exists());
+}
+
+#[test]
+fn a_vouched_fork_run_not_triggered_by_a_pull_request_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let delta = dir.path().join("pr.sqlite");
+    record_pull_request_run(&delta, 4001, 1, HEAD_SHA, false);
+    let payload = workflow_run_payload("push", TEST_WORKFLOW, FORK, 4001, 1, HEAD_SHA);
+    pending_pr_with(
+        &repo,
+        &delta,
+        "workflow_run",
+        &payload,
+        &["--vouched-fork", FORK.1],
+    )
+    .code(2)
+    .stderr(predicates::str::contains(
+        "only workflow runs triggered by pull_request may save pending history",
+    ));
     assert_eq!(greenshift_refs(&repo), vec![]);
 }
 

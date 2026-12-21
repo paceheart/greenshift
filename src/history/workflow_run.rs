@@ -8,7 +8,9 @@
 //! much as a branch push: a `pull_request` run of the configured test
 //! workflow whose head is in the base repository itself. A fork can edit
 //! the workflow it runs and upload any verdict bytes it likes, so a fork's
-//! head is refused until an allowlist exists.
+//! head is refused, unless the caller vouches for that one fork with a
+//! [`VouchedFork`]. greenshift checks nothing about a vouched fork's trust:
+//! the vouch is exactly as strong as the checks the caller ran before it.
 
 use crate::report_key::CommitId;
 use crate::tainted::Tainted;
@@ -62,6 +64,49 @@ pub(super) fn parse_key(name: &str) -> Option<(u64, u64)> {
     (key(parsed.0, parsed.1) == name).then_some(parsed)
 }
 
+/// The one fork, `OWNER/REPO`, whose pull request runs a `workflow_run` job
+/// vouches for. GitHub names are case-insensitive, so it matches a head
+/// repository's `full_name` whatever the case of either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VouchedFork(String);
+
+impl VouchedFork {
+    /// Whether the repository named `full_name` is this fork.
+    fn is(&self, full_name: &str) -> bool {
+        self.0.eq_ignore_ascii_case(full_name)
+    }
+}
+
+impl std::str::FromStr for VouchedFork {
+    type Err = String;
+
+    /// `OWNER/REPO`: exactly one `/`, an owner of ASCII letters, digits and
+    /// `-`, and a repository of ASCII letters, digits, `-`, `_` and `.`
+    /// that is neither `.` nor `..`.
+    fn from_str(text: &str) -> Result<Self, String> {
+        let valid = |name: &str, extra: &[u8]| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || extra.contains(&byte))
+        };
+        match text.split_once('/') {
+            Some((owner, repo))
+                if valid(owner, b"-") && valid(repo, b"-_.") && repo != "." && repo != ".." =>
+            {
+                Ok(Self(text.to_owned()))
+            }
+            _ => Err("expected OWNER/REPO, a GitHub repository's full name".to_owned()),
+        }
+    }
+}
+
+impl std::fmt::Display for VouchedFork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 /// Why a `workflow_run` event may not save its run as pending history.
 #[derive(Debug, thiserror::Error)]
 pub enum Refusal {
@@ -79,13 +124,25 @@ pub enum Refusal {
         "the pull request head is in {head}, a fork of {base}; pull request runs from forks are refused"
     )]
     Fork { head: Tainted, base: Tainted },
+    #[error(
+        "the pull request head is in {head}, a fork of {base}, not the vouched fork {vouched}; it is refused"
+    )]
+    UnvouchedFork {
+        head: Tainted,
+        base: Tainted,
+        vouched: Tainted,
+    },
 }
 
 /// The pull request run the `workflow_run` event `payload` names, if it may
 /// be saved: one triggered by `pull_request`, of the workflow at
 /// `test_workflow` (as `workflow_run.path` names it), whose head repository
-/// is the base repository the event is delivered to.
-pub fn pull_request_run(payload: &[u8], test_workflow: &str) -> Result<PullRequestRun, Refusal> {
+/// is the base repository the event is delivered to or the `vouched` fork.
+pub fn pull_request_run(
+    payload: &[u8],
+    test_workflow: &str,
+    vouched: Option<&VouchedFork>,
+) -> Result<PullRequestRun, Refusal> {
     let event: serde_json::Value =
         serde_json::from_slice(payload).map_err(|err| Refusal::Unreadable(err.to_string()))?;
     if !event
@@ -124,12 +181,26 @@ pub fn pull_request_run(payload: &[u8], test_workflow: &str) -> Result<PullReque
     let base = number("/repository/id")?;
     let head = number("/workflow_run/head_repository/id")?;
     if head != base {
-        let name =
-            |field| Tainted::raw(text(field).unwrap_or_else(|_| "another repository".to_owned()));
-        return Err(Refusal::Fork {
-            head: name("/workflow_run/head_repository/full_name"),
-            base: name("/repository/full_name"),
-        });
+        let head_name = text("/workflow_run/head_repository/full_name");
+        let name = |field: Result<String, Refusal>| {
+            Tainted::raw(field.unwrap_or_else(|_| "another repository".to_owned()))
+        };
+        match vouched {
+            Some(fork) if head_name.as_deref().is_ok_and(|head| fork.is(head)) => {}
+            Some(fork) => {
+                return Err(Refusal::UnvouchedFork {
+                    head: name(head_name),
+                    base: name(text("/repository/full_name")),
+                    vouched: Tainted::raw(fork.to_string()),
+                });
+            }
+            None => {
+                return Err(Refusal::Fork {
+                    head: name(head_name),
+                    base: name(text("/repository/full_name")),
+                });
+            }
+        }
     }
     let head_sha = text("/workflow_run/head_sha")?
         .parse::<CommitId>()
@@ -164,7 +235,7 @@ mod tests {
 
     #[test]
     fn a_same_repository_pull_request_run_of_the_test_workflow_is_named() {
-        let run = pull_request_run(&payload("pull_request", "t.yml", 7001), "t.yml").unwrap();
+        let run = pull_request_run(&payload("pull_request", "t.yml", 7001), "t.yml", None).unwrap();
         assert_eq!((run.id(), run.attempt()), (4001, 3));
         assert_eq!(run.head_sha(), SHA.to_ascii_lowercase());
         assert_eq!(run.reference(), "refs/greenshift/pending-pr/4001-3");
@@ -173,18 +244,100 @@ mod tests {
     #[test]
     fn other_triggers_workflows_and_forks_are_refused() {
         assert!(matches!(
-            pull_request_run(&payload("pull_request_target", "t.yml", 7001), "t.yml"),
+            pull_request_run(
+                &payload("pull_request_target", "t.yml", 7001),
+                "t.yml",
+                None
+            ),
             Err(Refusal::NotPullRequest(_))
         ));
         assert!(matches!(
-            pull_request_run(&payload("pull_request", "fast.yml", 7001), "t.yml"),
+            pull_request_run(&payload("pull_request", "fast.yml", 7001), "t.yml", None),
             Err(Refusal::OtherWorkflow { .. })
         ));
-        let fork = pull_request_run(&payload("pull_request", "t.yml", 7002), "t.yml");
+        let fork = pull_request_run(&payload("pull_request", "t.yml", 7002), "t.yml", None);
         assert_eq!(
             fork.unwrap_err().to_string(),
             "the pull request head is in example-fork/example-repo, a fork of example-org/example-repo; pull request runs from forks are refused"
         );
+    }
+
+    #[test]
+    fn only_the_vouched_fork_is_saved_whatever_its_case() {
+        let fork = payload("pull_request", "t.yml", 7002);
+        for name in ["example-fork/example-repo", "Example-Fork/EXAMPLE-REPO"] {
+            let vouched = name.parse::<VouchedFork>().unwrap();
+            let run = pull_request_run(&fork, "t.yml", Some(&vouched)).unwrap();
+            assert_eq!(run.reference(), "refs/greenshift/pending-pr/4001-3");
+        }
+        let other = "ada-example/example-repo".parse::<VouchedFork>().unwrap();
+        assert_eq!(
+            pull_request_run(&fork, "t.yml", Some(&other))
+                .unwrap_err()
+                .to_string(),
+            "the pull request head is in example-fork/example-repo, a fork of example-org/example-repo, not the vouched fork ada-example/example-repo; it is refused"
+        );
+        let vouched = "example-fork/example-repo".parse::<VouchedFork>().unwrap();
+        assert!(matches!(
+            pull_request_run(&payload("push", "t.yml", 7002), "t.yml", Some(&vouched)),
+            Err(Refusal::NotPullRequest(_))
+        ));
+        assert!(matches!(
+            pull_request_run(
+                &payload("pull_request", "fast.yml", 7002),
+                "t.yml",
+                Some(&vouched)
+            ),
+            Err(Refusal::OtherWorkflow { .. })
+        ));
+        assert_eq!(
+            pull_request_run(
+                &payload("pull_request", "t.yml", 7001),
+                "t.yml",
+                Some(&vouched)
+            )
+            .unwrap(),
+            pull_request_run(&payload("pull_request", "t.yml", 7001), "t.yml", None).unwrap()
+        );
+    }
+
+    /// A fork whose head repository has no name never matches a vouch.
+    #[test]
+    fn an_unnamed_fork_is_not_the_vouched_one() {
+        let mut event: serde_json::Value =
+            serde_json::from_slice(&payload("pull_request", "t.yml", 7002)).unwrap();
+        event["workflow_run"]["head_repository"]
+            .as_object_mut()
+            .unwrap()
+            .remove("full_name");
+        let vouched = "example-fork/example-repo".parse::<VouchedFork>().unwrap();
+        assert!(matches!(
+            pull_request_run(event.to_string().as_bytes(), "t.yml", Some(&vouched)),
+            Err(Refusal::UnvouchedFork { .. })
+        ));
+    }
+
+    #[test]
+    fn a_vouched_fork_is_owner_slash_repo() {
+        for good in ["ada-example/example-repo", "a1/b_c.d-e", "A/.github"] {
+            assert!(good.parse::<VouchedFork>().is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "noslash",
+            "a/b/c",
+            "/repo",
+            "owner/",
+            "/",
+            "own_er/repo",
+            "owner/re po",
+            "owner/.",
+            "owner/..",
+            "ownér/repo",
+            "owner/repo\n",
+        ] {
+            assert!(bad.parse::<VouchedFork>().is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -193,11 +346,11 @@ mod tests {
             .unwrap()
             .replace(SHA, "0123456");
         assert!(matches!(
-            pull_request_run(short.as_bytes(), "t.yml"),
+            pull_request_run(short.as_bytes(), "t.yml", None),
             Err(Refusal::Missing(_))
         ));
         assert!(matches!(
-            pull_request_run(b"{}", "t.yml"),
+            pull_request_run(b"{}", "t.yml", None),
             Err(Refusal::Missing(field)) if field == "workflow_run"
         ));
     }
@@ -209,13 +362,13 @@ mod tests {
         let mut event: serde_json::Value =
             serde_json::from_slice(&payload("pull_request", "t.yml", 7001)).unwrap();
         event["workflow_run"].as_object_mut().unwrap().remove("id");
-        let refusal = pull_request_run(event.to_string().as_bytes(), "t.yml").unwrap_err();
+        let refusal = pull_request_run(event.to_string().as_bytes(), "t.yml", None).unwrap_err();
         assert_eq!(
             refusal.to_string(),
             "the workflow_run event payload lacks workflow_run.id"
         );
         event["repository"].as_object_mut().unwrap().remove("id");
-        let refusal = pull_request_run(event.to_string().as_bytes(), "t.yml").unwrap_err();
+        let refusal = pull_request_run(event.to_string().as_bytes(), "t.yml", None).unwrap_err();
         assert_eq!(
             refusal.to_string(),
             "the workflow_run event payload lacks repository.id"
