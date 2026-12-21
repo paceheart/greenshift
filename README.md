@@ -1186,15 +1186,15 @@ runs the default branch's workflow and none of the pull request's code, saves
 the run's delta artifact with `history publish --pending --test-workflow PATH`.
 greenshift reads the event payload at `GITHUB_EVENT_PATH` and saves only a run
 that was triggered by `pull_request`, whose `workflow_run.path` is exactly
-`PATH`, and whose head repository is the base repository itself; other forks
-and every other workflow, such as a draft-only fast job, are refused with exit
-status 2 and nothing is written. The run is saved create-only
-at `refs/greenshift/pending-pr/<run id>-<attempt>`, keyed by the triggering
-run's id and attempt from the payload, and must have been recorded inside that
-run attempt at the payload's `head_sha` (record with `--commit` at the pull
-request head: the merge commit the suite ran on is ephemeral). The default
-branch's publish folds these refs in as it folds branch pushes', under the same
-rules and time to live.
+`PATH`, and whose head repository is the base repository itself or the
+`--vouched-fork` described below; other forks and every other workflow, such as
+a draft-only fast job, are refused with exit status 2 and nothing is written.
+The run is saved create-only at `refs/greenshift/pending-pr/<run id>-<attempt>`,
+keyed by the triggering run's id and attempt from the payload, and must have
+been recorded inside that run attempt at the payload's `head_sha` (record with
+`--commit` at the pull request head: the merge commit the suite ran on is
+ephemeral). The default branch's publish folds these refs in as it folds
+branch pushes', under the same rules and time to live.
 
 ```yaml
 # .github/workflows/history-pr.yml

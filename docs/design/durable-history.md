@@ -72,10 +72,11 @@ runs `publish --pending --test-workflow PATH`. greenshift reads the event payloa
 at `GITHUB_EVENT_PATH` and refuses, with exit status 2 and before touching the
 remote, unless `workflow_run.event` is `pull_request`, `workflow_run.path` is
 exactly `PATH`, and `workflow_run.head_repository.id` is the event's
-`repository.id`, the base repository: a fork can edit the workflow it runs and
-upload any verdict bytes it likes, so fork heads are refused, and checking the
-path keeps every other workflow, such as a draft-only
-fast job running part of the suite, from recording. `--test-workflow` is
+`repository.id`, the base repository, or the head is the vouched fork described
+below: a fork can edit the workflow it runs and upload any verdict bytes it
+likes, so other fork heads are refused, and checking the path keeps every other
+workflow, such as a draft-only fast job running part of the suite, from
+recording. `--test-workflow` is
 required there, and ignored with a warning elsewhere. The artifact's one run must
 have been recorded inside the triggering run attempt (its `ci_run` digest is
 that of `workflow_run.id` and `workflow_run.run_attempt` on the GitHub at
