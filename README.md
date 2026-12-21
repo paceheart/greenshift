@@ -1240,7 +1240,10 @@ about the fork's trust. The caller must run its own trust checks, from
 base-branch code in the `workflow_run` job, and pass the flag only when they
 pass for this run. The flag is exactly as strong as those checks: a result the
 fork's own workflow produced, such as its run of an authorship check, proves
-nothing.
+nothing. The sample job's `if:` above still excludes every fork's run before
+greenshift ever sees it; admitting a vouched fork there too (or in an
+equivalent check of your own) is what lets its `workflow_run` job start at
+all.
 
 **Publication audience:** snapshots include the exact JUnit file paths stored in
 `run_files`, which may contain workstation usernames in absolute paths. Everyone
