@@ -16,7 +16,7 @@ greenshift history restore --remote URL [--db PATH] [--cache-dir DIRECTORY]
 greenshift history publish --remote URL [--db PATH] [--cache-dir DIRECTORY]
                            [--default-branch NAME] [--pending-ttl-days DAYS]
 greenshift history publish --pending --remote URL [--db PATH]
-                           [--test-workflow PATH]
+                           [--test-workflow PATH] [--vouched-fork OWNER/REPO]
 greenshift run nextest --history-remote URL --history-artifact PATH
                       [--history-artifact-mode full|delta]
                       [--history-cache-dir DIRECTORY] [other run options]
