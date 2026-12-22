@@ -16,7 +16,7 @@ greenshift history restore --remote URL [--db PATH] [--cache-dir DIRECTORY]
 greenshift history publish --remote URL [--db PATH] [--cache-dir DIRECTORY]
                            [--default-branch NAME] [--pending-ttl-days DAYS]
 greenshift history publish --pending --remote URL [--db PATH]
-                           [--test-workflow PATH]
+                           [--test-workflow PATH] [--vouched-fork OWNER/REPO]
 greenshift run nextest --history-remote URL --history-artifact PATH
                       [--history-artifact-mode full|delta]
                       [--history-cache-dir DIRECTORY] [other run options]
@@ -72,10 +72,11 @@ runs `publish --pending --test-workflow PATH`. greenshift reads the event payloa
 at `GITHUB_EVENT_PATH` and refuses, with exit status 2 and before touching the
 remote, unless `workflow_run.event` is `pull_request`, `workflow_run.path` is
 exactly `PATH`, and `workflow_run.head_repository.id` is the event's
-`repository.id`, the base repository: a fork can edit the workflow it runs and
-upload any verdict bytes it likes, so fork heads are refused until an allowlist
-exists, and checking the path keeps every other workflow, such as a draft-only
-fast job running part of the suite, from recording. `--test-workflow` is
+`repository.id`, the base repository, or the head is the vouched fork described
+below: a fork can edit the workflow it runs and upload any verdict bytes it
+likes, so other fork heads are refused, and checking the path keeps every other
+workflow, such as a draft-only fast job running part of the suite, from
+recording. `--test-workflow` is
 required there, and ignored with a warning elsewhere. The artifact's one run must
 have been recorded inside the triggering run attempt (its `ci_run` digest is
 that of `workflow_run.id` and `workflow_run.run_attempt` on the GitHub at
@@ -83,6 +84,15 @@ that of `workflow_run.id` and `workflow_run.run_attempt` on the GitHub at
 the suite ran on; otherwise it is a usage error. It is saved as a branch push's
 is, create-only, at `refs/greenshift/pending-pr/<run id>-<attempt>`. Plain
 `pull_request` and `pull_request_target` events stay refused.
+
+A fork's run is saved only when the job passes `--vouched-fork OWNER/REPO` and
+`workflow_run.head_repository.full_name` is that fork, compared
+case-insensitively; another fork is refused naming both, and a malformed value
+is a usage error before anything is read. Every other check above still
+applies, and the flag has no effect on a run from the base repository.
+greenshift checks nothing about the fork's trust: the caller runs its trust
+checks with base-branch code and passes the flag only when they pass, so the
+flag is exactly as strong as those checks.
 
 A plain publish that names its default branch (`--default-branch`, required
 in CI) folds pending runs in. After merging its artifact it lists the
@@ -252,8 +262,10 @@ branch, so a job that runs it holds write access to the history remote on
 every branch push, not only the default branch's, as the generated and
 reference workflows' publish jobs do; pull requests stay refused, except
 that a `workflow_run` job may save a same-repository pull request's run of
-the test workflow. Whoever can open such a pull request can already push
-its branch, so this trusts no one a branch push does not. That event
+the test workflow, or the `--vouched-fork`'s run. Whoever can open a
+same-repository pull request can already push its branch, so its run
+trusts no one a branch push does not. A vouched fork's run trusts its
+fork's author, as far as the caller's checks do. That event
 check guards against
 misconfiguration, not against the pusher: whoever can push a branch controls
 the workflow it runs, so a pending run's branch, commit and results are that

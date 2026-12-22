@@ -441,11 +441,21 @@ pub struct HistoryPublishOptions {
     /// With --pending in a GitHub `workflow_run` job: the test workflow's
     /// file, as the event's `workflow_run.path` names it (for example
     /// .github/workflows/test.yml). Only a run of it triggered by
-    /// `pull_request` for a head in the repository itself is saved, from
-    /// the event payload at GITHUB_EVENT_PATH; runs of forks or of any
-    /// other workflow are refused. Ignored, with a warning, elsewhere.
+    /// `pull_request` for a head in the repository itself (or in the
+    /// --vouched-fork) is saved, from the event payload at
+    /// GITHUB_EVENT_PATH; runs of other forks or of any other workflow are
+    /// refused. Ignored, with a warning, elsewhere.
     #[arg(long, value_name = "PATH", value_parser = NonEmptyStringValueParser::new())]
     pub test_workflow: Option<String>,
+    /// With --test-workflow: also save a run whose head is in this one fork,
+    /// matched case-insensitively against the event's
+    /// `workflow_run.head_repository.full_name`. greenshift checks nothing
+    /// about the fork's trust; pass it only after the caller's own trust
+    /// checks, run from base-branch code, passed for this run. No effect on
+    /// a run from the repository itself. Ignored, with a warning, elsewhere,
+    /// as --test-workflow is.
+    #[arg(long, value_name = "OWNER/REPO")]
+    pub vouched_fork: Option<crate::history::workflow_run::VouchedFork>,
 }
 
 #[derive(Debug, Args)]
@@ -1192,8 +1202,12 @@ fn workflow_run_save(
             Tainted::from(std::path::Path::new(&path))
         )
     })?;
-    crate::history::workflow_run::pull_request_run(&payload, test_workflow)
-        .map_err(|refusal| refusal.to_string())
+    crate::history::workflow_run::pull_request_run(
+        &payload,
+        test_workflow,
+        options.vouched_fork.as_ref(),
+    )
+    .map_err(|refusal| refusal.to_string())
 }
 
 /// The host of the GitHub a job runs on, from `GITHUB_SERVER_URL`.
@@ -1243,10 +1257,17 @@ fn history(args: &HistoryArgs, control: &TransportControl) -> anyhow::Result<Exi
                     return Ok(ExitCode::from(2));
                 }
             }
-        } else if options.test_workflow.is_some() {
-            eprintln!(
-                "greenshift: ⚠ --test-workflow governs workflow_run pending saves only; ignored"
-            );
+        } else {
+            if options.test_workflow.is_some() {
+                eprintln!(
+                    "greenshift: ⚠ --test-workflow governs workflow_run pending saves only; ignored"
+                );
+            }
+            if options.vouched_fork.is_some() {
+                eprintln!(
+                    "greenshift: ⚠ --vouched-fork governs workflow_run pending saves only; ignored"
+                );
+            }
         }
         if options.pending {
             if pull_request_run.is_none()
