@@ -1196,6 +1196,12 @@ been recorded inside that run attempt at the payload's `head_sha` (record with
 ephemeral). The default branch's publish folds these refs in as it folds
 branch pushes', under the same rules and time to live.
 
+The `pull_request` refusal reads `GITHUB_EVENT_NAME`, which any step in the job
+can change, so it stops an accidental publish from a pull request job, not a
+deliberate one. What keeps pull request code off the history ref is the job's
+token: a run from a fork always gets a read-only `GITHUB_TOKEN`, and a workflow
+that runs pull request code should grant only `contents: read`.
+
 ```yaml
 # .github/workflows/history-pr.yml
 on:
