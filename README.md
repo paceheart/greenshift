@@ -1181,7 +1181,11 @@ fetch, or that holds no commit, has no age and stays.
 
 A pull request's test run cannot save its own verdicts: fork code must never
 hold the history token, so `history publish` refuses `pull_request` and
-`pull_request_target`. Instead a `workflow_run` job on the base repository, which
+`pull_request_target`. That refusal reads `GITHUB_EVENT_NAME`, which the job's
+own code can change, so it stops a workflow that publishes by mistake, not code
+that means to. The boundary that holds against such code is the token: a
+`pull_request` run from a fork gets, by default, a read-only `GITHUB_TOKEN` and no
+secrets. Instead a `workflow_run` job on the base repository, which
 runs the default branch's workflow and none of the pull request's code, saves
 the run's delta artifact with `history publish --pending --test-workflow PATH`.
 greenshift reads the event payload at `GITHUB_EVENT_PATH` and saves only a run
