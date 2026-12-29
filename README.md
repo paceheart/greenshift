@@ -1185,7 +1185,9 @@ hold the history token, so `history publish` refuses `pull_request` and
 own code can change, so it stops a workflow that publishes by mistake, not code
 that means to. The boundary that holds against such code is the token: a
 `pull_request` run from a fork gets, by default, a read-only `GITHUB_TOKEN` and no
-secrets. Instead a `workflow_run` job on the base repository, which
+secrets. A run from a branch of the same repository gets whatever the workflow's
+`permissions` grant, so a workflow that runs pull request code should grant only
+`contents: read`. Instead a `workflow_run` job on the base repository, which
 runs the default branch's workflow and none of the pull request's code, saves
 the run's delta artifact with `history publish --pending --test-workflow PATH`.
 greenshift reads the event payload at `GITHUB_EVENT_PATH` and saves only a run
