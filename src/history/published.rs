@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::Path;
 
 use super::manifest::{Chunk, Packed, MANIFEST};
-use super::snapshot::{self, packed};
+use super::snapshot::{self, packed, Data};
 use super::{bounded_read, cached_file, decompress, error, valid_oid, HistoryError, Remote, BLOB};
 
 /// The cache copy's file for the tip's tree, as `git ls-tree` prints it.
@@ -42,16 +42,40 @@ pub(super) struct Candidate {
 impl Remote {
     /// Write the canonical history at the commit `oid` to a snapshot at
     /// `path`, whichever form it is published in.
-    pub(super) fn read_published(&self, oid: &str, path: &Path) -> Result<Published, HistoryError> {
+    pub(super) fn read_published(&self, oid: &str, path: &Path) -> Result<(), HistoryError> {
         self.fetch(oid)?;
-        self.read_fetched_published(oid, path)
+        match self.read_packed(oid)? {
+            Some(published) => packed::unpack(&published.stream, path).map_err(error),
+            None => self.read_fetched(oid, path).map(|_| ()),
+        }
+    }
+
+    /// The canonical history at the commit `oid`, for a publish on top of it:
+    /// its published form, empty if that is not packed, and what it holds. A
+    /// database it is published as is written to `path`.
+    pub(super) fn read_to_extend(
+        &self,
+        oid: &str,
+        path: &Path,
+    ) -> Result<(Published, Data), HistoryError> {
+        self.fetch_with_parents(oid)?;
+        match self.read_packed(oid)? {
+            Some(published) => {
+                let data = packed::read(&published.stream).map_err(error)?;
+                Ok((published, data))
+            }
+            // One gzipped SQLite database, which this publish converts. Its
+            // commit is no parent of the next one, which would keep the whole
+            // database reachable for good.
+            None => Ok((Published::default(), self.read_fetched(oid, path)?)),
+        }
     }
 
     /// Fetch the canonical commit `oid` and its parents, for a publish on top
     /// of it. A push leaves out only what git can see the remote has, and
     /// git does not look past a commit fetched without its parents: it would
     /// send the archive whole with every publish.
-    pub(super) fn fetch_with_parents(&self, oid: &str) -> Result<(), HistoryError> {
+    fn fetch_with_parents(&self, oid: &str) -> Result<(), HistoryError> {
         match self.git(["fetch", "--no-tags", "--depth=2", &self.url, oid], None) {
             Ok(_) => Ok(()),
             // The tip alone may still be there, and says what is missing.
@@ -60,20 +84,12 @@ impl Remote {
         }
     }
 
-    /// [`Self::read_published`] of a commit already fetched. Its archive is
-    /// fetched if it did not come with it.
-    pub(super) fn read_fetched_published(
-        &self,
-        oid: &str,
-        path: &Path,
-    ) -> Result<Published, HistoryError> {
+    /// The packed history at a commit already fetched, if that is the form
+    /// it holds. Its archive is fetched if it did not come with it.
+    fn read_packed(&self, oid: &str) -> Result<Option<Published>, HistoryError> {
         let mut entries = self.entries(oid)?;
         let Some(manifest) = entries.get(MANIFEST) else {
-            // One gzipped SQLite database, which the next publish converts.
-            // Its commit is no parent of that one, which would keep the
-            // whole database reachable for good.
-            self.read_fetched(oid, path)?;
-            return Ok(Published::default());
+            return Ok(None);
         };
         let manifest = self.blobs(std::slice::from_ref(manifest))?;
         let mut packed = Packed::parse(&manifest[0])?;
@@ -102,21 +118,22 @@ impl Remote {
         let oids: Vec<_> = entries.values().cloned().collect();
         packed.files = entries.keys().cloned().zip(self.blobs(&oids)?).collect();
         let stream = packed.stream()?;
-        packed::unpack(&stream, path).map_err(error)?;
-        Ok(Published {
+        Ok(Some(Published {
             packed,
             stream,
             blobs: entries,
             manifest_commit: Some(oid.to_owned()),
-        })
+        }))
     }
 
-    /// Commit, on top of `published`, the history in the snapshot at
-    /// `candidate`, which must hold all of `published`.
+    /// Commit the history `candidate` on top of `published`, which holds
+    /// `current` unless it is empty, as before the first packed publish.
+    /// `candidate` must hold all of `current`.
     pub(super) fn commit_published(
         &self,
         published: Published,
-        candidate: &Path,
+        current: &Data,
+        candidate: &Data,
     ) -> Result<Candidate, HistoryError> {
         let Published {
             mut packed,
@@ -124,7 +141,13 @@ impl Remote {
             mut blobs,
             manifest_commit,
         } = published;
-        let records = packed::additions(&stream, candidate).map_err(error)?;
+        let nothing = Data::default();
+        let held = if manifest_commit.is_some() {
+            current
+        } else {
+            &nothing
+        };
+        let records = packed::additions(held, candidate).map_err(error)?;
         packed.append(&stream, &records, self.chunk_bytes)?;
         self.write_blobs(&packed.files, &mut blobs)?;
         let entries = |chunks: &[Chunk]| -> Entries {

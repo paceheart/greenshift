@@ -1,6 +1,7 @@
 //! Data-only SQLite snapshots. Input SQL is never executed as SQL.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::borrow::Borrow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{config::DbConfig, params, Connection, OpenFlags};
@@ -73,6 +74,53 @@ impl RunMetadataBuilder {
         }
     }
 
+    /// Refuse what no store holds, but for the history id: a run from before
+    /// schema 4 has none until it is given one.
+    fn check(&self) -> Result<(), SnapshotError> {
+        if ![0, 1].contains(&self.partial) || (self.branch.is_some() && self.tag.is_some()) {
+            return Err(invalid("invalid run id, partial flag, or branch/tag"));
+        }
+        if self
+            .ci_run
+            .as_ref()
+            .is_some_and(|ci_run| !lower_hex(ci_run, 64))
+        {
+            return Err(invalid("run CI run must be 64 lowercase hex digits"));
+        }
+        Ok(())
+    }
+
+    fn check_history_id(&self) -> Result<(), SnapshotError> {
+        if lower_hex(&self.history_id, 32) {
+            Ok(())
+        } else {
+            Err(invalid("run history id must be 32 lowercase hex digits"))
+        }
+    }
+
+    /// Refuse `report` as this run's unless it is of this run's commit and
+    /// not among those `seen`, to which it is added.
+    fn check_report(
+        &self,
+        report: &ReportKey,
+        seen: &mut BTreeSet<ReportKey>,
+    ) -> Result<(), SnapshotError> {
+        let namespace = report.namespace();
+        let matches = match self.commit.as_ref() {
+            None => namespace.is_empty(),
+            Some(commit) => !namespace.is_empty() && commit.as_str() == namespace,
+        };
+        if !matches {
+            return Err(invalid(
+                "report membership namespace disagrees with run commit",
+            ));
+        }
+        if !seen.insert(report.clone()) {
+            return Err(invalid("duplicate report membership"));
+        }
+        Ok(())
+    }
+
     fn freeze(self) -> RunMetadata {
         RunMetadata::new(
             self.history_id,
@@ -115,9 +163,107 @@ fn freeze_runs(builders: impl ExactSizeIterator<Item = RunBuilder>) -> FrozenRun
     FrozenRuns::from_vec(runs)
 }
 
-struct Data {
+/// The tests and runs of a history. Each run's results are in the order of
+/// their tests' keys, whatever the dictionary's own order.
+pub(super) struct Data {
     tests: TestDictionary,
     runs: FrozenRuns,
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Self {
+            tests: DictionaryBuilder::default().freeze(),
+            runs: freeze_runs(std::iter::empty()),
+        }
+    }
+}
+
+impl Data {
+    /// These tests and runs as they would load from the snapshot [`write()`]
+    /// makes of them, without making one: refused if that would be, and in
+    /// the same order.
+    fn settle(tests: TestDictionary, mut runs: Vec<RunBuilder>) -> Result<Self, SnapshotError> {
+        let ranks = tests.ranks();
+        let mut identities = HashSet::new();
+        let mut reports = BTreeSet::new();
+        for run in &mut runs {
+            run.metadata.check()?;
+            run.metadata.check_history_id()?;
+            if !identities.insert(run.metadata.history_id.clone()) {
+                return Err(invalid("two runs have one history id"));
+            }
+            for report in &run.reports {
+                run.metadata.check_report(report, &mut reports)?;
+            }
+            run.files.sort_by_key(|(position, _)| *position);
+            if run.files.first().is_some_and(|(position, _)| *position < 0)
+                || run.files.windows(2).any(|pair| pair[0].0 == pair[1].0)
+            {
+                return Err(invalid("invalid run file position"));
+            }
+            for result in &run.results {
+                if result.test().index() >= ranks.len() {
+                    return Err(invalid("unknown test"));
+                }
+                if result.duration().is_some_and(|duration| duration < 0) {
+                    return Err(invalid("invalid outcome or duration"));
+                }
+            }
+            sort_results(&mut run.results, &ranks);
+            if run
+                .results
+                .windows(2)
+                .any(|pair| pair[0].test() == pair[1].test())
+            {
+                return Err(invalid("a run has two results for one test"));
+            }
+        }
+        runs.sort_unstable_by(|a, b| {
+            (&a.metadata.at, &a.metadata.history_id).cmp(&(&b.metadata.at, &b.metadata.history_id))
+        });
+        Ok(Self {
+            tests,
+            runs: freeze_runs(runs.into_iter()),
+        })
+    }
+
+    /// The history id of each run, in order.
+    pub(super) fn history_ids(&self) -> impl Iterator<Item = &str> {
+        self.runs
+            .iter()
+            .map(|run| run.metadata().history_id().as_str())
+    }
+
+    /// The [`RunHead`] of each run, in order.
+    pub(super) fn run_heads(&self) -> Vec<RunHead> {
+        let text = |text: Option<&FrozenText>| text.map(|text| text.as_str().to_owned());
+        self.runs
+            .iter()
+            .map(|run| {
+                let metadata = run.metadata();
+                RunHead {
+                    history_id: metadata.history_id().as_str().to_owned(),
+                    branch: text(metadata.branch()),
+                    commit: text(metadata.commit()),
+                    ci_run: text(metadata.ci_run()),
+                }
+            })
+            .collect()
+    }
+}
+
+/// Sort one run's results by their tests' `ranks`.
+fn sort_results(results: &mut [ResultRow], ranks: &[usize]) {
+    results.sort_unstable_by_key(|result| ranks[result.test().index()]);
+}
+
+fn lower_hex(text: &FrozenText, length: usize) -> bool {
+    text.len() == length
+        && text
+            .as_str()
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn invalid(why: &'static str) -> SnapshotError {
@@ -245,7 +391,9 @@ fn optional_text(
     }
 }
 
-fn load(path: &Path) -> Result<Data, SnapshotError> {
+/// The history in the snapshot or store at `path`, validated as by
+/// [`validate`].
+pub(super) fn load(path: &Path) -> Result<Data, SnapshotError> {
     let (conn, version) = open_checked(path)?;
     load_connection(&conn, version)
 }
@@ -323,30 +471,12 @@ fn load_runs(
             ci_run: optional_text(row, 8)?,
             started_at: frozen_text(row, 9)?,
         };
-        if id <= 0
-            || ![0, 1].contains(&metadata.partial)
-            || (metadata.branch.is_some() && metadata.tag.is_some())
-        {
+        if id <= 0 {
             return Err(invalid("invalid run id, partial flag, or branch/tag"));
         }
-        if metadata.ci_run.as_ref().is_some_and(|ci_run| {
-            ci_run.len() != 64
-                || !ci_run
-                    .as_str()
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        }) {
-            return Err(invalid("run CI run must be 64 lowercase hex digits"));
-        }
-        if version >= 4
-            && (metadata.history_id.len() != 32
-                || !metadata
-                    .history_id
-                    .as_str()
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        {
-            return Err(invalid("run history id must be 32 lowercase hex digits"));
+        metadata.check()?;
+        if version >= 4 {
+            metadata.check_history_id()?;
         }
         runs.insert(
             id,
@@ -417,18 +547,7 @@ fn load_runs(
             let run = runs
                 .get_mut(&id)
                 .ok_or_else(|| invalid("unknown run for report membership"))?;
-            let namespace_matches = match run.metadata.commit.as_ref() {
-                None => namespace.is_empty(),
-                Some(commit) => !namespace.is_empty() && commit.as_str() == namespace,
-            };
-            if !namespace_matches {
-                return Err(invalid(
-                    "report membership namespace disagrees with run commit",
-                ));
-            }
-            if !seen.insert(report.clone()) {
-                return Err(invalid("duplicate report membership"));
-            }
+            run.metadata.check_report(&report, &mut seen)?;
             run.reports.push(report);
         }
     }
@@ -440,9 +559,9 @@ fn load_runs(
                 .history_id = FrozenText::new(identity);
         }
     }
+    let ranks = tests.ranks();
     for run in runs.values_mut() {
-        run.results
-            .sort_by(|a, b| tests.get(a.test()).cmp(&tests.get(b.test())));
+        sort_results(&mut run.results, &ranks);
     }
     Ok((tests, runs))
 }
@@ -457,8 +576,14 @@ pub fn validate(path: &Path) -> Result<(), SnapshotError> {
 /// `backfill` skipped, which no snapshot carries. A restore into no store
 /// keeps the snapshot as the store, so such rows would be taken as its own.
 pub fn validate_published(path: &Path) -> Result<(), SnapshotError> {
+    load_published(path).map(|_| ())
+}
+
+/// The history in the snapshot at `path`, validated as by
+/// [`validate_published`].
+pub(super) fn load_published(path: &Path) -> Result<Data, SnapshotError> {
     let (conn, version) = open_checked(path)?;
-    load_connection(&conn, version)?;
+    let data = load_connection(&conn, version)?;
     if version >= 8
         && conn.query_row("SELECT EXISTS (SELECT 1 FROM backfill_skips)", [], |r| {
             r.get::<_, bool>(0)
@@ -466,19 +591,14 @@ pub fn validate_published(path: &Path) -> Result<(), SnapshotError> {
     {
         return Err(invalid("snapshot carries runs backfill skipped"));
     }
-    Ok(())
+    Ok(data)
 }
 
 /// The history ids of the runs a valid snapshot holds, in row order. Like
 /// [`validate`], it rejects any snapshot that is not canonical greenshift data,
 /// so each id is 32 lowercase hex digits: safe as one Git ref name component.
 pub fn history_ids(path: &Path) -> Result<Vec<String>, SnapshotError> {
-    let data = load(path)?;
-    Ok(data
-        .runs
-        .iter()
-        .map(|run| run.metadata().history_id().as_str().to_owned())
-        .collect())
+    Ok(load(path)?.history_ids().map(str::to_owned).collect())
 }
 
 /// What names a run a snapshot holds, and where it ran: its history id,
@@ -494,21 +614,7 @@ pub struct RunHead {
 /// The [`RunHead`] of each run a valid snapshot holds, in row order,
 /// validated as by [`history_ids`].
 pub fn run_heads(path: &Path) -> Result<Vec<RunHead>, SnapshotError> {
-    let data = load(path)?;
-    let text = |text: Option<&FrozenText>| text.map(|text| text.as_str().to_owned());
-    Ok(data
-        .runs
-        .iter()
-        .map(|run| {
-            let metadata = run.metadata();
-            RunHead {
-                history_id: metadata.history_id().as_str().to_owned(),
-                branch: text(metadata.branch()),
-                commit: text(metadata.commit()),
-                ci_run: text(metadata.ci_run()),
-            }
-        })
-        .collect())
+    Ok(load(path)?.run_heads())
 }
 
 /// Whether [`write()`] may replace a file already at its output.
@@ -673,11 +779,9 @@ pub fn snapshot_run(db: &Path, history_id: &str, output: &Path) -> Result<(), Sn
     write(&data, output, Destination::Free)
 }
 
-fn remap_runs(
-    runs: &FrozenRuns,
-    mapping: &[TestId],
-    dictionary: &TestDictionary,
-) -> Result<Vec<RunBuilder>, SnapshotError> {
+/// `runs` with each result's test replaced by the one `mapping` has for it,
+/// which must have the same key: the results stay in key order.
+fn remap_runs(runs: &FrozenRuns, mapping: &[TestId]) -> Result<Vec<RunBuilder>, SnapshotError> {
     let mut remapped = Vec::with_capacity(runs.len());
     for run in runs.iter() {
         let mut results = Vec::with_capacity(run.results().len());
@@ -687,7 +791,6 @@ fn remap_runs(
                 .ok_or_else(|| invalid("result test missing from snapshot"))?;
             results.push(ResultRow::new(test, result.outcome(), result.duration()));
         }
-        results.sort_by(|a, b| dictionary.get(a.test()).cmp(&dictionary.get(b.test())));
         let mut files = Vec::with_capacity(run.files().len());
         files.extend(run.files().iter().cloned());
         remapped.push(RunBuilder {
@@ -712,7 +815,13 @@ pub fn merge(current: &Path, incoming: &Path, output: &Path) -> Result<MergeRepo
     Ok(report)
 }
 
-fn union(data: Data, other: Data) -> Result<(Data, MergeReport), SnapshotError> {
+/// The merge behind [`merge`], in memory. Its result is as if loaded from
+/// the snapshot `merge` writes. An input given by value is freed once read.
+pub(super) fn union(
+    first: impl Borrow<Data>,
+    second: impl Borrow<Data>,
+) -> Result<(Data, MergeReport), SnapshotError> {
+    let (data, other): (&Data, &Data) = (first.borrow(), second.borrow());
     let mut keys = BTreeSet::new();
     for key in data.tests.iter().chain(other.tests.iter()) {
         if !keys.contains(key) {
@@ -733,14 +842,14 @@ fn union(data: Data, other: Data) -> Result<(Data, MergeReport), SnapshotError> 
             })
             .collect::<Result<Vec<_>, SnapshotError>>()
     };
-    let first = remap(&data.tests)?;
-    let second = remap(&other.tests)?;
+    let kept = remap(&data.tests)?;
+    let added = remap(&other.tests)?;
     let mut merged = builder.freeze();
-    let mut runs = remap_runs(&data.runs, &first, &merged)?;
-    let incoming = remap_runs(&other.runs, &second, &merged)?;
-    drop(data);
-    drop(other);
+    let mut runs = remap_runs(&data.runs, &kept)?;
+    let incoming = remap_runs(&other.runs, &added)?;
+    drop(first);
     drop(second);
+    drop(added);
     let mut replay_only_tests = BTreeSet::new();
     {
         let known: HashMap<_, _> = runs
@@ -851,10 +960,10 @@ fn union(data: Data, other: Data) -> Result<(Data, MergeReport), SnapshotError> 
     // Preserve every destination key, including historical unused entries. Also
     // preserve keys needed by admitted observations and unrelated input metadata.
     // Only names contributed exclusively by ignored replay results are omitted.
-    for test in &first {
+    for test in &kept {
         replay_only_tests.remove(&test.index());
     }
-    drop(first);
+    drop(kept);
     for run in &runs {
         for result in &run.results {
             replay_only_tests.remove(&result.test().index());
@@ -886,10 +995,7 @@ fn union(data: Data, other: Data) -> Result<(Data, MergeReport), SnapshotError> 
         merged = builder.freeze();
     }
     Ok((
-        Data {
-            tests: merged,
-            runs: freeze_runs(runs.into_iter()),
-        },
+        Data::settle(merged, runs)?,
         MergeReport::new(
             excluded_groups,
             retained_groups,
@@ -1673,10 +1779,7 @@ fn restore_existing_transaction(
         return Err(SnapshotError::Cancelled);
     }
     let local = if schema(&tx)?.is_empty() {
-        Data {
-            tests: DictionaryBuilder::default().freeze(),
-            runs: freeze_runs(std::iter::empty()),
-        }
+        Data::default()
     } else {
         let version = checked_connection_version(&tx)?;
         load_connection(&tx, version)?
@@ -2271,6 +2374,128 @@ mod tests {
                 "{expected}: {result:?}"
             );
             assert!(!output.exists());
+        }
+    }
+
+    /// What a publish keeps in memory is refused as a snapshot of it would
+    /// be, whether by a check on loading or by SQLite's uniqueness.
+    #[test]
+    fn test_settle_refuses_what_no_snapshot_holds() {
+        type Change = fn(&mut Vec<RunBuilder>);
+        let changes: [(Change, &str); 13] = [
+            (|runs| runs[0].files[0].0 = -1, "run file position"),
+            (
+                |runs| {
+                    let file = runs[0].files[0].clone();
+                    runs[0].files.push(file);
+                },
+                "run file position",
+            ),
+            (
+                |runs| {
+                    let result = runs[0].results[0];
+                    runs[0].results[0] = ResultRow::new(result.test(), result.outcome(), Some(-1));
+                },
+                "outcome or duration",
+            ),
+            (
+                |runs| {
+                    let result = runs[0].results[0];
+                    runs[0].results.push(result);
+                },
+                "two results for one test",
+            ),
+            (|runs| runs[0].metadata.partial = 2, "partial flag"),
+            (
+                |runs| {
+                    runs[0].metadata.branch = Some(FrozenText::copy_from("b"));
+                    runs[0].metadata.tag = Some(FrozenText::copy_from("t"));
+                },
+                "branch/tag",
+            ),
+            (
+                |runs| runs[0].metadata.ci_run = Some(FrozenText::copy_from("0f")),
+                "CI run",
+            ),
+            (
+                |runs| runs[0].metadata.history_id = FrozenText::copy_from("0F"),
+                "history id must be",
+            ),
+            (
+                |runs| runs[0].metadata.history_id = runs[1].metadata.history_id.clone(),
+                "two runs have one history id",
+            ),
+            (
+                |runs| {
+                    let digest = "ab".repeat(32);
+                    runs[0].reports = vec![ReportKey::new("abcdef0", 1, &digest).unwrap()];
+                },
+                "namespace disagrees",
+            ),
+            (
+                |runs| {
+                    runs[0].metadata.commit = Some(FrozenText::copy_from("abcdef0"));
+                    let digest = "ab".repeat(32);
+                    runs[0].reports = vec![ReportKey::new("", 1, &digest).unwrap()];
+                },
+                "namespace disagrees",
+            ),
+            (
+                |runs| {
+                    let digest = "ab".repeat(32);
+                    for run in runs {
+                        run.reports = vec![ReportKey::new("", 1, &digest).unwrap()];
+                    }
+                },
+                "duplicate report membership",
+            ),
+            (
+                |runs| {
+                    let mut other = DictionaryBuilder::default();
+                    let name = FrozenText::copy_from("");
+                    other.insert(TestKey::new(name.clone(), name.clone()));
+                    let id = other.insert(TestKey::new(name, FrozenText::copy_from("x")));
+                    let result = runs[0].results[0];
+                    runs[0].results[0] = ResultRow::new(id, result.outcome(), result.duration());
+                },
+                "unknown test",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        fixture(&path, "test");
+        fixture(&dir.path().join("other"), "test");
+        let runs = || {
+            let mut runs = Vec::new();
+            let mut tests = TestDictionary::default();
+            for name in ["db", "other"] {
+                let (conn, version) = open_checked(&dir.path().join(name)).unwrap();
+                let (read, run) = load_runs(&conn, version).unwrap();
+                runs.extend(run.into_values());
+                tests = read;
+            }
+            (tests, runs)
+        };
+        let (tests, whole) = runs();
+        assert_eq!(Data::settle(tests, whole).unwrap().runs.len(), 2);
+        for (change, expected) in changes {
+            let (tests, mut bad) = runs();
+            change(&mut bad);
+            // Control: a snapshot of the same rows is refused too.
+            let data = Data {
+                tests,
+                runs: freeze_runs(bad.into_iter()),
+            };
+            assert!(
+                write(&data, &dir.path().join("out"), Destination::Replace).is_err(),
+                "{expected}"
+            );
+            let (tests, mut runs) = runs();
+            change(&mut runs);
+            match Data::settle(tests, runs) {
+                Err(SnapshotError::Invalid(why)) => assert!(why.contains(expected), "{why}"),
+                _ => panic!("settled: {expected}"),
+            }
         }
     }
 

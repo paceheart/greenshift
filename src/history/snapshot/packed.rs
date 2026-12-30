@@ -14,14 +14,15 @@
 //! A record names no version: whatever lists the stream does, and a tag this
 //! module does not know is refused.
 
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::dictionary::{DictionaryBuilder, TestDictionary, TestId, TestKey};
-use super::frozen::{FrozenBytes, FrozenRuns, ResultRow, Run};
+use super::dictionary::{DictionaryBuilder, TestDictionary, TestKey};
+use super::frozen::{FrozenBytes, ResultRow, Run};
 use super::text::FrozenText;
 use super::{
-    freeze_runs, invalid, load, remap_runs, write, Data, Destination, RunBuilder,
-    RunMetadataBuilder, SnapshotError,
+    freeze_runs, invalid, remap_runs, write, Data, Destination, RunBuilder, RunMetadataBuilder,
+    SnapshotError,
 };
 use crate::junit::Outcome;
 use crate::report_key::ReportKey;
@@ -41,28 +42,34 @@ const OUTCOMES: [Outcome; 4] = [
 /// snapshot depends on what the stream holds, not on the order or the
 /// batches it was appended in.
 pub(in crate::history) fn unpack(stream: &[u8], output: &Path) -> Result<(), SnapshotError> {
-    write(
-        &canonical(decode(stream)?.data)?,
-        output,
-        Destination::Replace,
-    )
+    write(&canonical(read(stream)?)?, output, Destination::Replace)
 }
 
-/// The records that, appended to `stream`, make it hold exactly what the
-/// snapshot at `candidate` does; empty when it already does. An error if no
-/// append can: a run or a test of `stream` is missing from `candidate`, or
-/// is there with other contents.
-pub(in crate::history) fn additions(
-    stream: &[u8],
-    candidate: &Path,
-) -> Result<Vec<u8>, SnapshotError> {
-    let wanted = load(candidate)?;
-    let mut held = decode(stream)?;
+/// The history in `stream`, as loaded from the snapshot [`unpack`] writes,
+/// but with its tests numbered as the stream numbers them.
+pub(in crate::history) fn read(stream: &[u8]) -> Result<Data, SnapshotError> {
+    read_after(&TestDictionary::default(), stream)
+}
+
+/// The runs in `records`, records that follow a stream naming `tests`, and
+/// the tests both name.
+fn read_after(tests: &TestDictionary, records: &[u8]) -> Result<Data, SnapshotError> {
+    let mut ids = tests.extend();
+    let runs = decode(records, &mut ids)?;
+    Data::settle(ids.freeze(), runs)
+}
+
+/// The records that, appended to the stream `held` was [`read`] from, make
+/// it hold exactly `wanted`; empty when it already does. An error if no
+/// append can: a run or a test of `held` is missing from `wanted`, or is
+/// there with other contents.
+pub(in crate::history) fn additions(held: &Data, wanted: &Data) -> Result<Vec<u8>, SnapshotError> {
+    let mut ids = held.tests.extend();
     let mut added = Vec::new();
     let mut missing: Vec<_> = wanted
         .tests
         .iter()
-        .filter(|key| held.ids.id_for(key).is_none())
+        .filter(|key| ids.id_for(key).is_none())
         .collect();
     missing.sort();
     if !missing.is_empty() {
@@ -71,24 +78,21 @@ pub(in crate::history) fn additions(
         for key in missing {
             put_bytes(&mut added, key.suite().as_str().as_bytes());
             put_bytes(&mut added, key.name().as_str().as_bytes());
-            held.ids.insert(key.clone());
+            ids.insert(key.clone());
         }
     }
-    let known: std::collections::HashSet<_> = held
-        .data
-        .runs
-        .iter()
-        .map(|run| run.metadata().history_id().as_str())
-        .collect();
+    let known: HashSet<_> = held.history_ids().collect();
     for run in wanted.runs.iter() {
         if !known.contains(run.metadata().history_id().as_str()) {
-            put_run(&mut added, run, &wanted.tests, &held.ids)?;
+            put_run(&mut added, run, &wanted.tests, &ids)?;
         }
     }
     // Read back before anything is published: what a reader will decode is
-    // the candidate, or nothing is pushed.
-    let whole = decode(&[stream, &added].concat())?;
-    if !same(canonical(whole.data)?, canonical(wanted)?) {
+    // the history wanted, or nothing is pushed. A record's meaning depends on
+    // what is before it only through the tests that names, so the new
+    // records are read after those alone.
+    let read = read_after(&held.tests, &added)?;
+    if !are_together(held, &read, wanted) {
         return Err(invalid(
             "the packed form does not hold exactly the history to publish",
         ));
@@ -113,61 +117,71 @@ fn canonical(data: Data) -> Result<Data, SnapshotError> {
                 .ok_or_else(|| invalid("test missing from sorted dictionary"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let tests = builder.freeze();
-    let runs = remap_runs(&data.runs, &mapping, &tests)?;
+    let runs = remap_runs(&data.runs, &mapping)?;
     Ok(Data {
-        tests,
+        tests: builder.freeze(),
         runs: freeze_runs(runs.into_iter()),
     })
 }
 
-/// Whether two canonical histories hold the same tests and runs, whatever
-/// order their runs are in.
-fn same(a: Data, b: Data) -> bool {
-    fn by_id(runs: &FrozenRuns) -> Vec<&Run> {
-        let mut runs: Vec<_> = runs.iter().collect();
-        runs.sort_by(|a, b| a.metadata().history_id().cmp(b.metadata().history_id()));
-        runs
-    }
-    a.tests.iter().eq(b.tests.iter()) && by_id(&a.runs) == by_id(&b.runs)
+/// Whether the runs of `held` and those of `read`, whose dictionary extends
+/// that of `held`, are together the runs of `wanted`, each once, and the
+/// tests of `read` are its tests.
+fn are_together(held: &Data, read: &Data, wanted: &Data) -> bool {
+    let wanted_ids = wanted.tests.extend();
+    // Where `wanted` has each test of `read`, and so of `held`.
+    let Some(places) = read
+        .tests
+        .iter()
+        .map(|key| wanted_ids.id_for(key))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
+    let mut left: HashMap<_, _> = wanted
+        .runs
+        .iter()
+        .map(|run| (run.metadata().history_id().as_str(), run))
+        .collect();
+    places.len() == wanted.tests.len()
+        && held.runs.iter().chain(read.runs.iter()).all(|run| {
+            left.remove(run.metadata().history_id().as_str())
+                .is_some_and(|wanted| {
+                    run.metadata() == wanted.metadata()
+                        && run.files() == wanted.files()
+                        && run.reports() == wanted.reports()
+                        // Both are in the order of their tests' keys.
+                        && run.results().iter().map(|result| {
+                            let place = places[result.test().index()];
+                            ResultRow::new(place, result.outcome(), result.duration())
+                        }).eq(wanted.results().iter().copied())
+                })
+        })
+        && left.is_empty()
 }
 
-/// A decoded stream, its tests numbered as the stream numbers them.
-struct Decoded {
-    data: Data,
-    ids: DictionaryBuilder,
-}
-
-fn decode(stream: &[u8]) -> Result<Decoded, SnapshotError> {
+/// The runs in `stream`, whose tests continue those of `ids`.
+fn decode(stream: &[u8], ids: &mut DictionaryBuilder) -> Result<Vec<RunBuilder>, SnapshotError> {
     let mut input = Input(stream);
-    let mut ids = DictionaryBuilder::default();
-    let mut tests: Vec<TestId> = Vec::new();
     let mut runs = Vec::new();
     while !input.0.is_empty() {
         match input.byte()? {
             TESTS => {
                 for _ in 0..input.number()? {
                     let key = TestKey::new(input.text()?, input.text()?);
-                    let id = ids.insert(key);
-                    if id.index() != tests.len() {
+                    let next = ids.len();
+                    if ids.insert(key).index() != next {
                         return Err(invalid("packed history names a test twice"));
                     }
-                    tests.push(id);
                 }
             }
-            RUN => runs.push(take_run(&mut input, &tests)?),
+            RUN => runs.push(take_run(&mut input, ids)?),
             _ => return Err(invalid(
                 "packed history holds a record this greenshift does not know; upgrade greenshift",
             )),
         }
     }
-    Ok(Decoded {
-        data: Data {
-            tests: ids.snapshot(),
-            runs: freeze_runs(runs.into_iter()),
-        },
-        ids,
-    })
+    Ok(runs)
 }
 
 fn put_run(
@@ -237,7 +251,7 @@ fn put_run(
     Ok(())
 }
 
-fn take_run(input: &mut Input<'_>, tests: &[TestId]) -> Result<RunBuilder, SnapshotError> {
+fn take_run(input: &mut Input<'_>, ids: &DictionaryBuilder) -> Result<RunBuilder, SnapshotError> {
     let metadata = RunMetadataBuilder {
         history_id: input.hex(16)?,
         commit: input.optional()?,
@@ -268,7 +282,8 @@ fn take_run(input: &mut Input<'_>, tests: &[TestId]) -> Result<RunBuilder, Snaps
         );
     }
     let outcomes = input.bytes()?;
-    let mut results = Vec::new();
+    let count = outcomes.iter().filter(|code| **code != 0).count();
+    let mut results = Vec::with_capacity(count);
     for (id, code) in outcomes.iter().enumerate() {
         let Some(code) = code.checked_sub(1) else {
             continue;
@@ -276,8 +291,8 @@ fn take_run(input: &mut Input<'_>, tests: &[TestId]) -> Result<RunBuilder, Snaps
         let outcome = *OUTCOMES
             .get(usize::from(code))
             .ok_or_else(|| invalid("packed history holds an unknown outcome"))?;
-        let test = *tests
-            .get(id)
+        let test = ids
+            .id_at(id)
             .ok_or_else(|| invalid("packed history has a result for an unnamed test"))?;
         let duration = match input.number()? {
             0 => None,
@@ -417,6 +432,7 @@ fn frozen(bytes: &[u8]) -> Result<FrozenText, SnapshotError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{load, merge, union};
     use super::*;
     use crate::junit::TestCase;
     use crate::store::{NewRun, Store};
@@ -509,7 +525,10 @@ mod tests {
         // no CI run, one file, no reports.
         expected.extend(b"\x02c\x01s\x01t\x01u\x00\x00\x02v\x00\x01\x00\x01\xff\x00");
         expected.extend([5, 1, 0, 2, 3, 4, 0, 1, 0x80, 1, 0xac, 2]);
-        assert_eq!(additions(&[], &db).unwrap(), expected);
+        assert_eq!(
+            additions(&Data::default(), &load(&db).unwrap()).unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -517,19 +536,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db");
         record(&db, "first", &[("turns", Outcome::Passed, Some(3))]);
-        let first = additions(&[], &db).unwrap();
+        let first = additions(&Data::default(), &load(&db).unwrap()).unwrap();
         record(&db, "second", &[("holds", Outcome::Failed, Some(400))]);
-        let second = additions(&first, &db).unwrap();
+        let second = additions(&read(&first).unwrap(), &load(&db).unwrap()).unwrap();
         let stream = [first.clone(), second].concat();
-        assert_eq!(decode(&stream).unwrap().data.runs.len(), 2);
+        assert_eq!(read(&stream).unwrap().runs.len(), 2);
         let mut whole = 0;
         for length in 0..stream.len() {
-            match decode(&stream[..length]) {
+            match read(&stream[..length]) {
                 Ok(decoded) => {
                     // A cut between records leaves whole runs.
                     whole += 1;
-                    assert!(decoded.data.runs.len() < 2);
-                    assert_eq!(decoded.data.runs.len(), usize::from(length >= first.len()));
+                    assert!(decoded.runs.len() < 2);
+                    assert_eq!(decoded.runs.len(), usize::from(length >= first.len()));
                 }
                 Err(error) => assert!(error.to_string().contains("ends inside a record")),
             }
@@ -546,7 +565,7 @@ mod tests {
             (&[TESTS, 2, 0, 1, b'a', 0, 1, b'a'], "names a test twice"),
             (&[TESTS, 1, 1, 0xff, 0], "UTF-8"),
         ] {
-            assert!(message(decode(stream)).contains(expected), "{stream:?}");
+            assert!(message(read(stream)).contains(expected), "{stream:?}");
         }
         // A run with the outcome bytes given, of a stream naming one test.
         let run = |outcomes: &[u8]| {
@@ -558,9 +577,9 @@ mod tests {
             stream.truncate(stream.len() - 4 + outcomes.iter().filter(|code| **code != 0).count());
             stream
         };
-        assert_eq!(decode(&run(&[1])).unwrap().data.runs.len(), 1);
-        assert!(message(decode(&run(&[5]))).contains("unknown outcome"));
-        assert!(message(decode(&run(&[0, 1]))).contains("unnamed test"));
+        assert_eq!(read(&run(&[1])).unwrap().runs.len(), 1);
+        assert!(message(read(&run(&[5]))).contains("unknown outcome"));
+        assert!(message(read(&run(&[0, 1]))).contains("unnamed test"));
     }
 
     #[test]
@@ -569,8 +588,11 @@ mod tests {
         let db = dir.path().join("db");
         record(&db, "first", &[("turns", Outcome::Passed, Some(3))]);
         record(&db, "second", &[("turns", Outcome::Passed, Some(4))]);
-        let stream = additions(&[], &db).unwrap();
-        assert_eq!(additions(&stream, &db).unwrap(), Vec::<u8>::new());
+        let stream = additions(&Data::default(), &load(&db).unwrap()).unwrap();
+        assert_eq!(
+            additions(&read(&stream).unwrap(), &load(&db).unwrap()).unwrap(),
+            Vec::<u8>::new()
+        );
         for change in [
             "UPDATE results SET duration_ms=5 WHERE run_id=1",
             "DELETE FROM results WHERE run_id=1; DELETE FROM runs WHERE id=1",
@@ -581,7 +603,162 @@ mod tests {
                 .unwrap()
                 .execute_batch(change)
                 .unwrap();
-            assert!(message(additions(&stream, &changed)).contains("exactly the history"));
+            assert!(
+                message(additions(&read(&stream).unwrap(), &load(&changed).unwrap()))
+                    .contains("exactly the history")
+            );
         }
+    }
+
+    /// The next number of a fixed sequence, below `limit`.
+    fn draw(state: &mut u64, limit: u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (*state >> 33) % limit
+    }
+
+    /// A random history from a small world of runs, tests and reports, so
+    /// that two of them share some, disagree on others and overlap in part.
+    fn random_history(state: &mut u64) -> Data {
+        let text = |text: String| FrozenText::new(text);
+        let mut ids = DictionaryBuilder::default();
+        // Names no result uses, and numbers that are in no order of names.
+        for _ in 0..draw(state, 5) {
+            let name = text(format!("t{}", draw(state, 9)));
+            ids.insert(TestKey::new(text("gears".to_owned()), name));
+        }
+        let mut free: Vec<u64> = (0..6).collect();
+        let mut runs = Vec::new();
+        for run in 0..10 {
+            if draw(state, 2) == 0 {
+                continue;
+            }
+            // What a run holds follows from its id, except now and then.
+            let mut own = if draw(state, 60) == 0 {
+                *state
+            } else {
+                run + 1
+            };
+            let mut reports = Vec::new();
+            if draw(state, 3) != 0 {
+                for _ in 0..=draw(state, 2) {
+                    if !free.is_empty() {
+                        let report = free.remove(draw(state, free.len() as u64) as usize);
+                        reports.push(ReportKey::new("", 1, &format!("{report:064x}")).unwrap());
+                    }
+                }
+                // Runs of one report group have one result, as a retry has.
+                if draw(state, 12) != 0 {
+                    own = 77;
+                }
+            }
+            // A keyed run has an id of its own in each history.
+            let identity = if reports.is_empty() {
+                run
+            } else {
+                draw(state, 1 << 30) << 8
+            };
+            let mut results = Vec::new();
+            for test in 0..9 {
+                if draw(&mut own, 3) == 0 {
+                    let name = text(format!("t{test}"));
+                    let id = ids.insert(TestKey::new(text("gears".to_owned()), name));
+                    let duration = draw(&mut own, 400) as i64 - 1;
+                    results.push(ResultRow::new(
+                        id,
+                        OUTCOMES[draw(&mut own, 4) as usize],
+                        (duration >= 0).then_some(duration),
+                    ));
+                }
+            }
+            let at = text(format!("2024-01-0{}", 1 + draw(&mut own, 4)));
+            let has = |chosen: u64, value: &str| (chosen == 0).then(|| text(value.to_owned()));
+            runs.push(RunBuilder {
+                metadata: RunMetadataBuilder {
+                    history_id: text(format!("{identity:032x}")),
+                    commit: None,
+                    source: text(["memory", "disk"][draw(&mut own, 2) as usize].to_owned()),
+                    started_at: at.clone(),
+                    at,
+                    partial: draw(&mut own, 2) as i64,
+                    branch: has(draw(&mut own, 2), "main"),
+                    tag: None,
+                    ci_run: has(draw(&mut own, 2), &"0f".repeat(32)),
+                },
+                files: (0..draw(&mut own, 3))
+                    .map(|file| (file as i64, FrozenBytes::copy_from(&[file as u8, 0xff])))
+                    .collect(),
+                results,
+                reports,
+            });
+        }
+        Data::settle(ids.freeze(), runs).unwrap()
+    }
+
+    fn assert_same(a: &Data, b: &Data, seed: u64) {
+        assert!(a.tests.iter().eq(b.tests.iter()), "tests, seed {seed}");
+        assert!(a.runs.iter().eq(b.runs.iter()), "runs, seed {seed}");
+    }
+
+    /// A publish merges in memory. On random pairs of overlapping histories
+    /// that gives what writing both as snapshots, merging those and loading
+    /// the result does: tests, runs, their order, the report, the refusals.
+    #[test]
+    fn test_union_and_the_packed_form_agree_with_merging_through_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let (mut conflicts, mut excluded, mut retained) = (0, 0, 0);
+        let (mut nonexact, mut metadata, mut shared) = (0, 0, 0);
+        for seed in 0..60 {
+            let mut state = seed;
+            draw(&mut state, 1);
+            let first = random_history(&mut state);
+            let second = random_history(&mut state);
+            write(&first, &path("first"), Destination::Replace).unwrap();
+            write(&second, &path("second"), Destination::Replace).unwrap();
+            // The published side is read from a stream, which numbers its
+            // tests in its own order.
+            let stream = additions(&Data::default(), &first).unwrap();
+            let current = read(&stream).unwrap();
+            let expected = merge(&path("first"), &path("second"), &path("merged"));
+            let (merged, report) = match (union(&current, load(&path("second")).unwrap()), expected)
+            {
+                (Ok((merged, report)), Ok(expected)) => {
+                    assert_eq!(report, expected, "seed {seed}");
+                    (merged, report)
+                }
+                (Err(found), Err(expected)) => {
+                    assert_eq!(found.to_string(), expected.to_string(), "seed {seed}");
+                    conflicts += 1;
+                    continue;
+                }
+                (found, expected) => {
+                    panic!(
+                        "seed {seed}: {:?} but {expected:?}",
+                        found.map(|(_, report)| report)
+                    )
+                }
+            };
+            assert_same(&merged, &load(&path("merged")).unwrap(), seed);
+            excluded += usize::from(!report.excluded_groups().is_empty());
+            retained += usize::from(!report.retained_groups().is_empty());
+            nonexact += usize::from(report.nonexact_replays() != 0);
+            metadata += usize::from(report.metadata_replays() != 0);
+            let grown = first.runs.len() + second.runs.len();
+            shared +=
+                usize::from(merged.runs.len() < grown && merged.runs.len() > first.runs.len());
+
+            let added = additions(&current, &merged).unwrap();
+            let whole = [stream, added].concat();
+            unpack(&whole, &path("unpacked")).unwrap();
+            assert_same(&merged, &load(&path("unpacked")).unwrap(), seed);
+            assert!(additions(&read(&whole).unwrap(), &merged)
+                .unwrap()
+                .is_empty());
+        }
+        // Control: every rule of a merge was met, and often enough.
+        let met = [conflicts, excluded, retained, nonexact, metadata, shared];
+        assert!(met.iter().all(|&times| times >= 5), "{met:?}");
     }
 }

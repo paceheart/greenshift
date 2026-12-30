@@ -1,6 +1,6 @@
 //! Durable history snapshots. Git is canonical; a CI cache is an optional copy.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use secrecy::ExposeSecret;
 use secrecy::SecretString;
+use snapshot::Data;
 use tempfile::TempDir;
 
 mod manifest;
@@ -695,8 +696,9 @@ impl Remote {
         Ok(())
     }
 
-    /// Write the one gzipped snapshot a commit already fetched holds to `path`.
-    fn read_fetched(&self, oid: &str, path: &Path) -> Result<(), HistoryError> {
+    /// Write the one gzipped snapshot a commit already fetched holds to
+    /// `path`, and return the history in it.
+    fn read_fetched(&self, oid: &str, path: &Path) -> Result<Data, HistoryError> {
         let tree = self.git(["ls-tree", oid], None)?;
         let tree = std::str::from_utf8(&tree).map_err(error)?;
         let parts: Vec<_> = tree.split_whitespace().collect();
@@ -712,7 +714,7 @@ impl Remote {
         }
         let bytes = self.git(["cat-file", "blob", parts[2]], None)?;
         decompress(&bytes, path)?;
-        snapshot::validate_published(path).map_err(error)
+        snapshot::load_published(path).map_err(error)
     }
 
     /// Restore canonical history, optionally using the exact immutable cache
@@ -838,30 +840,27 @@ impl Remote {
         pending_ttl: Duration,
         backoff: &PublishBackoff,
     ) -> Result<PublishOutcome, HistoryError> {
-        snapshot::validate(artifact).map_err(error)?;
-        let current = self.scratch.path().join("current.sqlite");
-        let candidate = self.scratch.path().join("candidate.sqlite");
+        let artifact = snapshot::load(artifact).map_err(error)?;
+        let database = self.scratch.path().join("current.sqlite");
         let mut old = self.head()?;
         let mut attempt = 1;
         loop {
-            let (published, report) = if let Some(oid) = &old {
-                self.fetch_with_parents(oid)?;
-                let published = self.read_fetched_published(oid, &current)?;
-                let report = snapshot::merge(&current, artifact, &candidate).map_err(error)?;
-                (published, report)
-            } else {
-                snapshot::snapshot(artifact, &candidate).map_err(error)?;
-                (published::Published::default(), MergeReport::default())
+            let (published, current) = match &old {
+                Some(oid) => self.read_to_extend(oid, &database)?,
+                None => Default::default(),
             };
+            let (mut candidate, report) = snapshot::union(&current, &artifact).map_err(error)?;
             let Pending { folded, expired } = match default_branch {
-                Some(branch) => self.fold_pending(&candidate, branch, forge_host, pending_ttl)?,
+                Some(branch) => {
+                    self.fold_pending(&mut candidate, branch, forge_host, pending_ttl)?
+                }
                 None => Pending::default(),
             };
             let deleted: Vec<_> = folded
                 .iter()
                 .chain(expired.iter().map(|(deletion, _)| deletion))
                 .collect();
-            let committed = self.commit_published(published, &candidate)?;
+            let committed = self.commit_published(published, &current, &candidate)?;
             let oid = &committed.commit;
             let mut push = vec!["push".to_owned(), "--porcelain".to_owned()];
             if !deleted.is_empty() {
@@ -901,21 +900,9 @@ impl Remote {
                         return Err(err);
                     }
                     let Some(delay) = backoff.delay(attempt, jitter_fraction()) else {
-                        // Naming the runs is best-effort: failing to read
-                        // them must not turn this failed publish into a
-                        // storage warning that exits 0.
-                        let unpublished = runs_left_unpublished(
-                            artifact,
-                            &candidate,
-                            old.is_some().then_some(current.as_path()),
-                        )
-                        .unwrap_or_else(|err| {
-                            eprintln!("greenshift: ⚠ could not name the unpublished runs: {err}");
-                            Box::default()
-                        });
                         return Err(HistoryError::Contended {
                             attempts: attempt,
-                            unpublished,
+                            unpublished: runs_left_unpublished(&artifact, &candidate, &current),
                         });
                     };
                     self.pause(delay)?;
@@ -961,7 +948,7 @@ impl Remote {
     /// deleted, and any other is warned of and left in place.
     fn fold_pending(
         &self,
-        candidate: &Path,
+        candidate: &mut Data,
         default_branch: &str,
         forge_host: &str,
         ttl: Duration,
@@ -976,7 +963,6 @@ impl Remote {
             ],
             None,
         )?;
-        let merged = self.scratch.path().join("folded.sqlite");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -1002,7 +988,7 @@ impl Remote {
             // commit time read from what the ref holds now, never from a
             // copy an earlier pass left in the scratch repository.
             let fetched = std::cell::Cell::new(false);
-            let fold = || -> Result<(), HistoryError> {
+            let mut fold = || -> Result<(), HistoryError> {
                 if !valid_oid(oid) {
                     return Err(error("invalid pending history identity"));
                 }
@@ -1012,8 +998,8 @@ impl Remote {
                 let pending = folding.path().join("pending.sqlite");
                 self.fetch(oid)?;
                 fetched.set(true);
-                self.read_fetched(oid, &pending)?;
-                match snapshot::run_heads(&pending).map_err(error)?.as_slice() {
+                let pending = self.read_fetched(oid, &pending)?;
+                match pending.run_heads().as_slice() {
                     [run] if !names(run) => {
                         Err(error("pending ref holds a run other than the one it names"))
                     }
@@ -1021,7 +1007,8 @@ impl Remote {
                         "pending run claims the default branch, whose runs only its own publish adds",
                     )),
                     [_] => {
-                        let report = snapshot::merge(candidate, &pending, &merged).map_err(error)?;
+                        let (merged, report) =
+                            snapshot::union(&*candidate, &pending).map_err(error)?;
                         if !report.excluded_groups().is_empty() {
                             return Err(error("pending run partly overlaps a published report group"));
                         }
@@ -1030,7 +1017,8 @@ impl Remote {
                                 "greenshift: ⚠ pending history {reference} replays reports history already holds; history keeps its own run and grouping for them"
                             );
                         }
-                        fs::rename(&merged, candidate).map_err(error)
+                        *candidate = merged;
+                        Ok(())
                     }
                     _ => Err(error("pending snapshot does not hold exactly one run")),
                 }
@@ -1233,30 +1221,18 @@ fn pull_request_ci_run(forge_host: &str, id: u64, attempt: u64) -> String {
     ))
 }
 
-/// The history ids of the runs in `artifact` that the merged snapshot at
-/// `candidate` would have added to the one at `current` (to nothing, when
-/// there is no `current`). A run the merge left out, excluded for a report
-/// group overlap or taken as a replay of reports history holds, is not
-/// among them: a re-run would not publish it either.
-fn runs_left_unpublished(
-    artifact: &Path,
-    candidate: &Path,
-    current: Option<&Path>,
-) -> Result<Box<[String]>, HistoryError> {
-    let mut runs = snapshot::history_ids(artifact).map_err(error)?;
-    let added: std::collections::HashSet<_> = snapshot::history_ids(candidate)
-        .map_err(error)?
-        .into_iter()
-        .collect();
-    runs.retain(|run| added.contains(run));
-    if let Some(current) = current {
-        let held: std::collections::HashSet<_> = snapshot::history_ids(current)
-            .map_err(error)?
-            .into_iter()
-            .collect();
-        runs.retain(|run| !held.contains(run));
-    }
-    Ok(runs.into())
+/// The history ids of the runs in `artifact` that the merged `candidate`
+/// would have added to `current`. A run the merge left out, excluded for a
+/// report group overlap or taken as a replay of reports history holds, is
+/// not among them: a re-run would not publish it either.
+fn runs_left_unpublished(artifact: &Data, candidate: &Data, current: &Data) -> Box<[String]> {
+    let added: HashSet<_> = candidate.history_ids().collect();
+    let held: HashSet<_> = current.history_ids().collect();
+    artifact
+        .history_ids()
+        .filter(|run| added.contains(run) && !held.contains(run))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The pending refs a default-branch publish deletes, each with the object
