@@ -61,6 +61,7 @@ impl Remote {
         self.fetch_with_parents(oid)?;
         match self.read_packed(oid)? {
             Some(published) => {
+                self.check_nothing_dropped(oid, &published.packed)?;
                 let data = packed::read(&published.stream).map_err(error)?;
                 Ok((published, data))
             }
@@ -81,6 +82,33 @@ impl Remote {
             // The tip alone may still be there, and says what is missing.
             Err(HistoryError::Git { .. }) => self.fetch(oid),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Refuse to publish on top of the commit `oid` if its manifest, `packed`,
+    /// lists less than the manifest before it. A publish only ever adds, so
+    /// that is history dropped, and another publish on top would hide it. The
+    /// manifest before came with [`Self::fetch_with_parents`]; if it did not,
+    /// or cannot be read, there is nothing to compare with.
+    fn check_nothing_dropped(&self, oid: &str, packed: &Packed) -> Result<(), HistoryError> {
+        let commit = self.git(["cat-file", "commit", oid], None)?;
+        let Some(previous) = parents(&commit)
+            .next()
+            .filter(|parent| Some(*parent) != packed.archive.as_deref())
+        else {
+            return Ok(());
+        };
+        let manifest = format!("{previous}:{MANIFEST}");
+        let manifest = match self.git(["cat-file", "blob", &manifest], None) {
+            Ok(manifest) => manifest,
+            Err(HistoryError::Git { .. }) => return Ok(()),
+            Err(err) => return Err(err),
+        };
+        match Packed::parse(&manifest) {
+            Ok(before) if !packed.continues(&before) => Err(HistoryError::Incomplete(format!(
+                "its manifest lists less than the one before it, at commit {previous}"
+            ))),
+            _ => Ok(()),
         }
     }
 

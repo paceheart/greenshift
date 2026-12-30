@@ -141,6 +141,16 @@ impl Packed {
         self.archived.iter().chain(&self.recent)
     }
 
+    /// Whether this may be `before` with records added, as far as the two
+    /// manifests tell: every chunk sealed then still is, in its place, and
+    /// the chunks hold no fewer bytes in all. How many chunks there are does
+    /// not tell, since recent ones merge.
+    pub(super) fn continues(&self, before: &Self) -> bool {
+        let bytes =
+            |packed: &Self| -> u128 { packed.chunks().map(|chunk| chunk.bytes as u128).sum() };
+        self.archived.starts_with(&before.archived) && bytes(self) >= bytes(before)
+    }
+
     /// The packed stream, all of it: a chunk that is not there, or is not
     /// what the manifest lists, is an error.
     pub(super) fn stream(&self) -> Result<Vec<u8>, HistoryError> {
@@ -322,6 +332,31 @@ mod tests {
         assert_eq!(sizes(&steps[63].0.recent), [64]);
         for (packed, stream) in &steps {
             assert_eq!(&packed.stream().unwrap(), stream);
+        }
+    }
+
+    #[test]
+    fn test_continues_holds_for_every_append_and_no_loss() {
+        let steps = grown(&[40, 60, 1, 250, 100, 0, 1, 1, 1, 1, 1, 1, 1, 1], 100);
+        for (index, (later, _)) in steps.iter().enumerate() {
+            for (before, _) in &steps[..=index] {
+                assert!(later.continues(before));
+            }
+        }
+        let whole = &steps.last().unwrap().0;
+        let lossy = |lose: fn(&mut Packed)| {
+            let mut packed = whole.clone();
+            lose(&mut packed);
+            packed
+        };
+        for packed in [
+            lossy(|packed| drop(packed.recent.pop())),
+            lossy(|packed| packed.recent.clear()),
+            lossy(|packed| drop(packed.archived.pop())),
+            // As many bytes, but not what was sealed.
+            lossy(|packed| packed.archived.swap(0, 1)),
+        ] {
+            assert!(!packed.continues(whole));
         }
     }
 

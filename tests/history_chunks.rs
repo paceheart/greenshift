@@ -520,6 +520,65 @@ fn a_manifest_naming_a_chunk_that_is_not_there_is_refused_as_incomplete() {
     assert!(!output.exists());
 }
 
+/// A manifest made by hand can leave chunks out and still be whole by its own
+/// account. A publish on top of one is refused while the manifest before it
+/// says more was there.
+#[test]
+fn a_publish_on_a_manifest_that_lists_less_than_the_one_before_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let transport = remote(&repo, ROOMY);
+    for index in 0..3 {
+        transport
+            .publish(&one_run(dir.path(), index, 10), None)
+            .unwrap();
+    }
+    let tip = git_text(&repo, &["rev-parse", HISTORY_REF]);
+    let whole = manifest(&repo);
+    let files: Vec<_> = listed(&whole, "recent")
+        .iter()
+        .map(|chunk| {
+            let name = chunk_file(chunk);
+            let bytes = git(
+                &repo,
+                &["cat-file", "blob", &format!("{HISTORY_REF}:{name}")],
+            );
+            (name, bytes)
+        })
+        .collect();
+    let plant_first = |kept: usize, parents: &[&str]| {
+        let mut manifest = whole.clone();
+        manifest["recent"].as_array_mut().unwrap().truncate(kept);
+        let text = manifest.to_string();
+        let mut planted = vec![("manifest.json", text.as_bytes())];
+        for (name, bytes) in &files[..kept] {
+            planted.push((name, bytes));
+        }
+        plant(&repo, &planted, parents)
+    };
+    let next = one_run(dir.path(), 3, 10);
+    for kept in [0, 2] {
+        let planted = plant_first(kept, &[&tip]);
+        let error = transport.publish(&next, None).unwrap_err().to_string();
+        assert!(error.contains("incomplete"), "{error}");
+        assert!(
+            error.contains(&format!("before it, at commit {tip}")),
+            "{error}"
+        );
+        assert_eq!(git_text(&repo, &["rev-parse", HISTORY_REF]), planted);
+    }
+    // Nothing is missing from the same chunks under a new commit, and
+    // history begun anew has no manifest before it.
+    for (kept, parents, runs) in [(3, &[tip.as_str()][..], 4), (2, &[], 3)] {
+        plant_first(kept, parents);
+        transport.publish(&next, None).unwrap();
+        let restored = dir.path().join(format!("restored-{kept}.sqlite"));
+        transport.restore(&restored, None).unwrap();
+        assert_eq!(count(&restored), runs);
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn of_two_publishers_from_one_tip_the_loser_retries_and_both_runs_are_kept_once() {

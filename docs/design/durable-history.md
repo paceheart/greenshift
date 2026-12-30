@@ -71,6 +71,13 @@ leaves the local store as it was. A publish that cannot read all of history
 publishes nothing. A publish also reads its own packed form back, and pushes
 only if that holds exactly the merged history.
 
+A publish only adds, so it also compares the tip's manifest with the one before
+it, which came with the tip's parents. It publishes nothing if a chunk sealed
+then is no longer listed in its place, or if the chunks hold fewer bytes in all.
+The comparison needs only the two manifests. It does not see a chunk replaced
+by another as large, and a restore, which fetches the tip alone, does not make
+it.
+
 **One gzipped database.** Releases up to 0.13.0 publish a commit with one file,
 `history.sqlite.gz`. A restore reads that form. A publish converts it: the new
 tip holds every run in the packed form. The database's commit is not a parent of
