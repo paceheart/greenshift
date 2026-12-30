@@ -156,12 +156,14 @@ impl Remote {
 
     /// Commit the history `candidate` on top of `published`, which holds
     /// `current` unless it is empty, as before the first packed publish.
-    /// `candidate` must hold all of `current`.
+    /// `candidate` must hold all of `current`. If it holds nothing more and
+    /// `keep` is set, that is the commit `published` was read from.
     pub(super) fn commit_published(
         &self,
         published: Published,
         current: &Data,
         candidate: &Data,
+        keep: bool,
     ) -> Result<Candidate, HistoryError> {
         let Published {
             mut packed,
@@ -176,6 +178,10 @@ impl Remote {
             &nothing
         };
         let records = packed::additions(held, candidate).map_err(error)?;
+        if let (true, true, Some(commit)) = (keep, records.is_empty(), &manifest_commit) {
+            let commit = commit.clone();
+            return Ok(Candidate { commit, packed });
+        }
         packed.append(&stream, &records, self.chunk_bytes)?;
         self.write_blobs(&packed.files, &mut blobs)?;
         let entries = |chunks: &[Chunk]| -> Entries {

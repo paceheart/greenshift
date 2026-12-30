@@ -1274,6 +1274,8 @@ fn a_lost_publish_names_no_run_history_already_holds() {
     publish(&repo, &main).success();
     let [run] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
     let published = sorted([baseline, vec![run.clone()]].concat());
+    // It has nothing to add, so only a pending run to fold in makes it push.
+    save_pending(&repo, dir.path(), "waiting", "feature");
     let (assert, pushes) = race(
         &repo,
         &main,
@@ -1332,6 +1334,8 @@ fn a_lost_publish_does_not_name_a_run_the_merge_would_not_have_added() {
     let main = dir.path().join("main.sqlite");
     ingest(&main, "main");
     let [replay] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    // It has nothing to add, so only a pending run to fold in makes it push.
+    save_pending(&repo, dir.path(), "waiting", "feature");
     let (assert, pushes) = race(
         &repo,
         &main,

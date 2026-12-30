@@ -797,7 +797,9 @@ impl Remote {
     /// could not publish, and saves them nowhere else. Neither concurrent
     /// saves nor caching serialize this operation. The outcome identifies
     /// whole incoming groups excluded by report overlap; committing the
-    /// candidate does not promise those source groups are durable.
+    /// candidate does not promise those source groups are durable. When
+    /// history already holds all there is to add, nothing is pushed and the
+    /// outcome names the commit that is there.
     pub fn publish(
         &self,
         artifact: &Path,
@@ -860,8 +862,10 @@ impl Remote {
                 .iter()
                 .chain(expired.iter().map(|(deletion, _)| deletion))
                 .collect();
-            let committed = self.commit_published(published, &current, &candidate)?;
+            let committed =
+                self.commit_published(published, &current, &candidate, deleted.is_empty())?;
             let oid = &committed.commit;
+            let unchanged = old.as_ref() == Some(oid);
             let mut push = vec!["push".to_owned(), "--porcelain".to_owned()];
             if !deleted.is_empty() {
                 push.push("--atomic".to_owned());
@@ -876,7 +880,12 @@ impl Remote {
             push.push(self.url.clone());
             push.push(format!("{oid}:{HISTORY_REF}"));
             push.extend(deleted.iter().map(|(reference, _)| format!(":{reference}")));
-            match self.git(&push, None) {
+            let pushed = if unchanged {
+                Ok(Vec::new())
+            } else {
+                self.git(&push, None)
+            };
+            match pushed {
                 Ok(_) => {
                     for (_, warning) in &expired {
                         eprintln!("{warning}");

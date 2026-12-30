@@ -520,6 +520,54 @@ fn a_manifest_naming_a_chunk_that_is_not_there_is_refused_as_incomplete() {
     assert!(!output.exists());
 }
 
+/// A re-run of a publish job, say, whose run is already in history.
+#[test]
+fn a_publish_with_nothing_to_add_leaves_the_tip_and_names_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    let transport = remote(&repo, ROOMY);
+    let first = one_run(dir.path(), 0, 10);
+    transport.publish(&first, None).unwrap();
+    let second = one_run(dir.path(), 1, 10);
+    let tip = transport.publish(&second, None).unwrap().oid().to_owned();
+    // A push would fail: this remote refuses every one.
+    git(&repo, &["config", "receive.maxInputSize", "1"]);
+    assert!(
+        transport
+            .publish(&one_run(dir.path(), 2, 10), None)
+            .is_err(),
+        "control"
+    );
+    let cache = dir.path().join("cache");
+    for db in [&first, &second] {
+        assert_eq!(transport.publish(db, Some(&cache)).unwrap().oid(), tip);
+    }
+    assert_eq!(git_text(&repo, &["rev-parse", HISTORY_REF]), tip);
+    // The cache copy is as good as after a push.
+    let restored = dir.path().join("restored.sqlite");
+    transport.restore(&restored, Some(&cache)).unwrap();
+    assert_eq!(count(&restored), 2);
+    assert!(cache.join(&tip).join("manifest.json").exists());
+
+    // A pending run that history holds already is still cleared away.
+    git(&repo, &["config", "--unset", "receive.maxInputSize"]);
+    let pending = transport.publish_pending(&second).unwrap();
+    let published = transport
+        .publish_folding(
+            &first,
+            None,
+            Some("trunk"),
+            "github.com",
+            std::time::Duration::from_secs(86_400),
+            &greenshift::history::PublishBackoff::default(),
+        )
+        .unwrap();
+    assert_eq!(parents(&repo, published.oid()), [tip.as_str()]);
+    let left = git_text(&repo, &["for-each-ref", pending.reference()]);
+    assert_eq!(left, "");
+}
+
 /// The commands under the README's "Repairing published history", run as they
 /// are written there. Whether they succeeded.
 #[cfg(unix)]
