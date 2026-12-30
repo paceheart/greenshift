@@ -531,10 +531,11 @@ fn write(data: &Data, output: &Path, destination: Destination) -> Result<(), Sna
     let temporary = tempfile::NamedTempFile::new_in(parent)?;
     drop(Store::open(temporary.path())?);
     let mut conn = Connection::open(store::as_plain_file(temporary.path()))?;
-    conn.pragma_update(None, "foreign_keys", true)?;
+    // `validate` checks every row written here.
+    conn.pragma_update(None, "foreign_keys", false)?;
     // The file is thrown away unless all of it is written, validated and
     // synced below, so it needs no rollback journal of its own; the cache
-    // holds the index of results by test, which fills in no order.
+    // is what the index of results by test is sorted in.
     conn.pragma_update(None, "journal_mode", "OFF")?;
     conn.pragma_update(None, "synchronous", "OFF")?;
     conn.pragma_update(None, "cache_size", -65_536)?;
@@ -553,7 +554,27 @@ fn write(data: &Data, output: &Path, destination: Destination) -> Result<(), Sna
     Ok(())
 }
 
+/// Insert all of `data` into empty tables, unchecked but for types, `NOT
+/// NULL` and uniqueness. The caller must turn foreign keys off first, which a
+/// transaction cannot, and must load every row back before it keeps any:
+/// that makes each check skipped here, over all rows at once.
 fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
+    // Results come in the order of their table but in no order of the index
+    // by test, so the index is built once they are all there.
+    let index: String = conn.query_row(
+        "SELECT sql FROM sqlite_schema WHERE type='index' AND name='results_by_test'",
+        [],
+        |row| row.get(0),
+    )?;
+    conn.execute_batch("DROP INDEX results_by_test")?;
+    conn.pragma_update(None, "ignore_check_constraints", true)?;
+    insert_rows(conn, data)?;
+    conn.pragma_update(None, "ignore_check_constraints", false)?;
+    conn.execute_batch(&index)?;
+    Ok(())
+}
+
+fn insert_rows(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
     // Each statement is prepared once: a restore writes every result there is.
     let mut add_test = conn.prepare("INSERT INTO tests(suite,name) VALUES (?1,?2)")?;
     let mut add_run = conn.prepare("INSERT INTO runs(commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run,started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
@@ -1642,7 +1663,8 @@ fn restore_existing_transaction(
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)?;
-    conn.pragma_update(None, "foreign_keys", true)?;
+    // Every row is loaded back, foreign keys and all, before the commit.
+    conn.pragma_update(None, "foreign_keys", false)?;
     // Reserve the writer before the first local schema or row read. Never
     // replace this inode: already-open SQLite handles must follow the commit.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -2092,6 +2114,163 @@ mod tests {
                 matches!(&result, Err(SnapshotError::Invalid(message)) if *message == expected),
                 "wrong rejection for {change}: {result:?}"
             );
+        }
+    }
+
+    /// Snapshots are written with SQLite's CHECK and foreign key constraints
+    /// off, so loading one must refuse what each would have.
+    #[test]
+    fn test_validate_refuses_a_row_breaking_each_constraint() {
+        let hex = "ab".repeat(32);
+        let report = |namespace: &str, version: i64, digest: &str| {
+            format!("INSERT INTO report_memberships VALUES (1,'{namespace}',{version},'{digest}')")
+        };
+        let checks: Vec<(String, Vec<String>)> = [
+            (
+                "position >= 0",
+                vec!["UPDATE run_files SET position=-1".into()],
+            ),
+            (
+                "outcome IN",
+                vec!["UPDATE results SET outcome='flaky'".into()],
+            ),
+            (
+                "duration_ms IS NULL OR",
+                vec!["UPDATE results SET duration_ms=-1".into()],
+            ),
+            (
+                "partial IN",
+                vec![
+                    "UPDATE runs SET partial=2".into(),
+                    "UPDATE runs SET partial=-1".into(),
+                ],
+            ),
+            (
+                "branch IS NULL OR tag IS NULL",
+                vec!["UPDATE runs SET branch='b',tag='t'".into()],
+            ),
+            (
+                "ci_run IS NULL OR",
+                vec![
+                    format!("UPDATE runs SET ci_run='{}'", &hex[1..]),
+                    format!("UPDATE runs SET ci_run='{}'", hex.to_uppercase()),
+                ],
+            ),
+            (
+                "namespace = '' OR",
+                ["abcdef", &"a".repeat(65), "ABCDEF0"]
+                    .into_iter()
+                    .map(|commit| {
+                        format!(
+                            "UPDATE runs SET commit_sha='{commit}'; {}",
+                            report(commit, 1, &hex)
+                        )
+                    })
+                    .collect(),
+            ),
+            ("fingerprint_version = 1", vec![report("", 2, &hex)]),
+            (
+                "length(digest) = 64",
+                vec![report("", 1, &hex[1..]), report("", 1, &hex.to_uppercase())],
+            ),
+        ]
+        .into_iter()
+        .map(|(check, changes)| (check.to_owned(), changes))
+        .collect();
+        let foreign_keys = [
+            "UPDATE run_files SET run_id=9".to_owned(),
+            "UPDATE results SET run_id=9".to_owned(),
+            "UPDATE results SET test_id=9".to_owned(),
+            report("", 1, &hex).replace("(1,", "(9,"),
+        ];
+        // Every constraint there is, but the two of `backfill_skips`, which
+        // no snapshot fills.
+        let ddl: String = schema(&store::canonical_schema(SCHEMA_VERSION).unwrap())
+            .unwrap()
+            .into_iter()
+            .filter(|object| object.1 != "backfill_skips")
+            .filter_map(|object| object.3)
+            .collect();
+        assert_eq!(ddl.matches("CHECK").count(), checks.len());
+        assert_eq!(ddl.matches("REFERENCES").count(), foreign_keys.len());
+        for (check, _) in &checks {
+            assert!(ddl.contains(check.as_str()), "{check}");
+        }
+        let changes = checks.iter().flat_map(|(_, changes)| changes);
+        for change in changes.chain(&foreign_keys) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("db");
+            fixture(&path, "test");
+            validate(&path).unwrap();
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(change)
+                .expect_err("control: SQLite refuses the row while it checks");
+            conn.execute_batch(&format!(
+                "PRAGMA ignore_check_constraints=ON; PRAGMA foreign_keys=OFF; {change}"
+            ))
+            .unwrap();
+            drop(conn);
+            let result = validate(&path);
+            assert!(
+                matches!(result, Err(SnapshotError::Invalid(_))),
+                "{change}: {result:?}"
+            );
+        }
+    }
+
+    /// Loading the written rows back is what refuses a bad one, and it
+    /// leaves nothing at the output.
+    #[test]
+    fn test_write_refuses_a_bad_row_after_inserting_it_and_leaves_no_output() {
+        type Change = fn(&mut RunBuilder);
+        let changes: [(Change, &str); 6] = [
+            (|run| run.files[0].0 = -1, "run file position"),
+            (
+                |run| {
+                    let result = run.results[0];
+                    run.results[0] = ResultRow::new(result.test(), result.outcome(), Some(-1));
+                },
+                "outcome or duration",
+            ),
+            (|run| run.metadata.partial = 2, "partial flag"),
+            (
+                |run| {
+                    run.metadata.branch = Some(FrozenText::copy_from("b"));
+                    run.metadata.tag = Some(FrozenText::copy_from("t"));
+                },
+                "branch/tag",
+            ),
+            (
+                |run| run.metadata.ci_run = Some(FrozenText::copy_from("0f")),
+                "CI run",
+            ),
+            (
+                |run| {
+                    let digest = "ab".repeat(32);
+                    run.reports = vec![ReportKey::new("abcdef0", 1, &digest).unwrap()];
+                },
+                "namespace disagrees",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        fixture(&path, "test");
+        for (change, expected) in changes {
+            let (conn, version) = open_checked(&path).unwrap();
+            let (tests, runs) = load_runs(&conn, version).unwrap();
+            let mut run = runs.into_values().next().unwrap();
+            change(&mut run);
+            let data = Data {
+                tests,
+                runs: freeze_runs(std::iter::once(run)),
+            };
+            let output = dir.path().join("output");
+            let result = write(&data, &output, Destination::Replace);
+            assert!(
+                matches!(&result, Err(SnapshotError::Invalid(why)) if why.contains(expected)),
+                "{expected}: {result:?}"
+            );
+            assert!(!output.exists());
         }
     }
 
