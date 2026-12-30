@@ -532,6 +532,12 @@ fn write(data: &Data, output: &Path, destination: Destination) -> Result<(), Sna
     drop(Store::open(temporary.path())?);
     let mut conn = Connection::open(store::as_plain_file(temporary.path()))?;
     conn.pragma_update(None, "foreign_keys", true)?;
+    // The file is thrown away unless all of it is written, validated and
+    // synced below, so it needs no rollback journal of its own; the cache
+    // holds the index of results by test, which fills in no order.
+    conn.pragma_update(None, "journal_mode", "OFF")?;
+    conn.pragma_update(None, "synchronous", "OFF")?;
+    conn.pragma_update(None, "cache_size", -65_536)?;
     let tx = conn.transaction()?;
     insert_data(&tx, data)?;
     tx.commit()?;
@@ -548,11 +554,16 @@ fn write(data: &Data, output: &Path, destination: Destination) -> Result<(), Sna
 }
 
 fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
+    // Each statement is prepared once: a restore writes every result there is.
+    let mut add_test = conn.prepare("INSERT INTO tests(suite,name) VALUES (?1,?2)")?;
+    let mut add_run = conn.prepare("INSERT INTO runs(commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run,started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
+    let mut add_report = conn.prepare("INSERT INTO report_memberships(run_id,namespace,fingerprint_version,digest) VALUES (?1,?2,?3,?4)")?;
+    let mut add_file =
+        conn.prepare("INSERT INTO run_files(run_id,position,path) VALUES (?1,?2,?3)")?;
+    let mut add_result = conn
+        .prepare("INSERT INTO results(run_id,test_id,outcome,duration_ms) VALUES (?1,?2,?3,?4)")?;
     for key in data.tests.iter() {
-        conn.execute(
-            "INSERT INTO tests(suite,name) VALUES (?1,?2)",
-            params![key.suite().as_str(), key.name().as_str()],
-        )?;
+        add_test.execute(params![key.suite().as_str(), key.name().as_str()])?;
     }
     let mut chronological: Vec<_> = data.runs.iter().collect();
     chronological.sort_unstable_by(|a, b| {
@@ -561,16 +572,27 @@ fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
     });
     for run in chronological {
         let metadata = run.metadata();
-        conn.execute("INSERT INTO runs(commit_sha,source,ingested_at,partial,branch,tag,history_id,ci_run,started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",params![metadata.commit().map(FrozenText::as_str),metadata.source().as_str(),metadata.at().as_str(),metadata.partial(),metadata.branch().map(FrozenText::as_str),metadata.tag().map(FrozenText::as_str),metadata.history_id().as_str(),metadata.ci_run().map(FrozenText::as_str),metadata.started_at().as_str()])?;
-        let id = conn.last_insert_rowid();
+        let id = add_run.insert(params![
+            metadata.commit().map(FrozenText::as_str),
+            metadata.source().as_str(),
+            metadata.at().as_str(),
+            metadata.partial(),
+            metadata.branch().map(FrozenText::as_str),
+            metadata.tag().map(FrozenText::as_str),
+            metadata.history_id().as_str(),
+            metadata.ci_run().map(FrozenText::as_str),
+            metadata.started_at().as_str()
+        ])?;
         for report in run.reports().as_slice() {
-            conn.execute("INSERT INTO report_memberships(run_id,namespace,fingerprint_version,digest) VALUES (?1,?2,?3,?4)", params![id,report.namespace(),report.version(),report.digest()])?;
+            add_report.execute(params![
+                id,
+                report.namespace(),
+                report.version(),
+                report.digest()
+            ])?;
         }
         for (position, path) in run.files().iter() {
-            conn.execute(
-                "INSERT INTO run_files(run_id,position,path) VALUES (?1,?2,?3)",
-                params![id, position, path.as_bytes()],
-            )?;
+            add_file.execute(params![id, position, path.as_bytes()])?;
         }
         for result in run.results().iter() {
             data.tests
@@ -578,10 +600,12 @@ fn insert_data(conn: &Connection, data: &Data) -> Result<(), SnapshotError> {
                 .ok_or_else(|| invalid("result test missing from snapshot"))?;
             let test = i64::try_from(result.test().index() + 1)
                 .map_err(|_| invalid("test id exceeds SQLite range"))?;
-            conn.execute(
-                "INSERT INTO results(run_id,test_id,outcome,duration_ms) VALUES (?1,?2,?3,?4)",
-                params![id, test, result.outcome().as_str(), result.duration()],
-            )?;
+            add_result.execute(params![
+                id,
+                test,
+                result.outcome().as_str(),
+                result.duration()
+            ])?;
         }
     }
     Ok(())
