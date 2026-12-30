@@ -520,6 +520,61 @@ fn a_manifest_naming_a_chunk_that_is_not_there_is_refused_as_incomplete() {
     assert!(!output.exists());
 }
 
+/// The commands under the README's "Repairing published history", run as they
+/// are written there. Whether they succeeded.
+#[cfg(unix)]
+fn repair(repo: &Path) -> bool {
+    let readme = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");
+    let readme = std::fs::read_to_string(readme).unwrap();
+    let (_, section) = readme
+        .split_once("### Repairing published history")
+        .unwrap();
+    let (_, block) = section.split_once("```sh\n").unwrap();
+    let (commands, _) = block.split_once("```").unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    Command::new("sh")
+        .args(["-c", commands])
+        .current_dir(directory.path())
+        .env("url", format!("file://{}", repo.display()))
+        .env("HOME", directory.path())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_tip_with_a_missing_chunk_is_repaired_as_the_readme_says() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("remote.git");
+    repository(&repo);
+    git(&repo, &["config", "uploadpack.allowFilter", "true"]);
+    let transport = remote(&repo, ROOMY);
+    let runs: Vec<_> = (0..3).map(|index| one_run(dir.path(), index, 10)).collect();
+    let first = transport.publish(&runs[0], None).unwrap().oid().to_owned();
+    // Control: the one publication there is has none to go back to.
+    assert!(!repair(&repo));
+    assert_eq!(git_text(&repo, &["rev-parse", HISTORY_REF]), first);
+    transport.publish(&runs[1], None).unwrap();
+    let newest = chunk_file(listed(&manifest(&repo), "recent").last().unwrap());
+    let blob = git_text(&repo, &["rev-parse", &format!("{HISTORY_REF}:{newest}")]);
+    std::fs::remove_file(repo.join("objects").join(&blob[..2]).join(&blob[2..])).unwrap();
+    assert!(transport.publish(&runs[2], None).is_err());
+
+    assert!(repair(&repo));
+    assert_eq!(git_text(&repo, &["rev-parse", HISTORY_REF]), first);
+    // Publishing works again, and brings back the run the repair removed.
+    for run in [&runs[2], &runs[1]] {
+        transport.publish(run, None).unwrap();
+    }
+    let restored = dir.path().join("restored.sqlite");
+    transport.restore(&restored, None).unwrap();
+    let mut expected: Vec<_> = runs.iter().flat_map(|run| history_ids(run)).collect();
+    expected.sort();
+    assert_eq!(history_ids(&restored), expected);
+}
+
 /// A manifest made by hand can leave chunks out and still be whole by its own
 /// account. A publish on top of one is refused while the manifest before it
 /// says more was there.

@@ -76,7 +76,11 @@ it, which came with the tip's parents. It publishes nothing if a chunk sealed
 then is no longer listed in its place, or if the chunks hold fewer bytes in all.
 The comparison needs only the two manifests. It does not see a chunk replaced
 by another as large, and a restore, which fetches the tip alone, does not make
-it.
+it. The README says [how to repair the
+ref](../../README.md#repairing-published-history).
+
+A reader stops decompressing a chunk one byte past the size the manifest gives,
+so a small file cannot expand without bound.
 
 **One gzipped database.** Releases up to 0.13.0 publish a commit with one file,
 `history.sqlite.gz`. A restore reads that form. A publish converts it: the new
@@ -84,7 +88,9 @@ tip holds every run in the packed form. The database's commit is not a parent of
 the new tip, because it would keep the database reachable. Those releases
 refuse a tip that holds a manifest: they warn `history commit must contain
 exactly one regular snapshot`, restore nothing, publish nothing and exit 0.
-Upgrade every reader and publisher of a ref together. Pending refs hold one run
+Upgrade every reader and publisher of a ref together, once no job that uses an
+older release is running or queued: such a job stays green and its run is not
+recorded. Pending refs hold one run
 each, and keep the `history.sqlite.gz` form.
 
 **Cost.** Each run is stored once in the archive, and before that in recent
@@ -396,7 +402,9 @@ This is a documented threat scenario, not a report of an observed incident.
 The in-memory snapshot uses an immutable local test dictionary. Results hold
 typed dictionary-local IDs rather than copying suite/name text per result, and
 merging remaps IDs by the complete semantic test key before identity comparison.
-Reading published history joins and decodes all of its chunks in memory.
+Reading published history joins and decodes all of its chunks in memory. A
+publish keeps the published history, its artifact and their merge in memory at
+once, and writes none of them as a database.
 Retained text, binary file paths and completed collections expose read-only APIs;
 construction/remapping uses explicit mutable builders. The dictionary does not
 globally intern every equal string, change the SQLite wire schema or guarantee
