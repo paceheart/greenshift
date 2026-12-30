@@ -153,13 +153,7 @@ impl Packed {
                     "chunk {number} of {count} is missing"
                 )));
             };
-            let start = stream.len();
-            let intact = digest(file) == chunk.sha256
-                && flate2::read::GzDecoder::new(file.as_slice())
-                    .read_to_end(&mut stream)
-                    .is_ok()
-                && stream.len() - start == chunk.bytes;
-            if !intact {
+            if digest(file) != chunk.sha256 || !inflate(file, chunk.bytes, &mut stream) {
                 return Err(HistoryError::Incomplete(format!(
                     "chunk {number} of {count} does not match its manifest"
                 )));
@@ -239,6 +233,19 @@ impl Packed {
         self.files.insert(chunk.file(), file);
         Ok(chunk)
     }
+}
+
+/// Append what `file` decompresses to, and say whether that is `bytes` bytes.
+/// It stops one byte past them, so a file that holds more than the manifest
+/// claims costs no more memory than the claim.
+fn inflate(file: &[u8], bytes: usize, stream: &mut Vec<u8>) -> bool {
+    let start = stream.len();
+    let most = (bytes as u64).saturating_add(1);
+    flate2::read::GzDecoder::new(file)
+        .take(most)
+        .read_to_end(stream)
+        .is_ok()
+        && stream.len() - start == bytes
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -336,6 +343,38 @@ mod tests {
         let substitute = other.files[&other.recent[0].file()].clone();
         assert_eq!(other.recent[0].bytes, packed.recent[0].bytes);
         packed.files.insert(name, substitute);
+        assert!(matches!(
+            packed.stream(),
+            Err(HistoryError::Incomplete(why)) if why == "chunk 1 of 1 does not match its manifest"
+        ));
+    }
+
+    #[test]
+    fn test_stream_stops_one_byte_past_what_the_manifest_claims() {
+        let mut packed = Packed::default();
+        let zeros = vec![0; 1 << 20];
+        let mut chunk = packed.pack(&zeros, 0).unwrap();
+        let file = packed.files[&chunk.file()].clone();
+        assert!(file.len() < 2_000, "a small file that holds much more");
+        for (claimed, intact, held) in [
+            (10, false, 11),
+            (zeros.len() - 1, false, zeros.len()),
+            (zeros.len(), true, zeros.len()),
+            (zeros.len() + 1, false, zeros.len()),
+            (usize::MAX, false, zeros.len()),
+        ] {
+            let mut stream = b"before".to_vec();
+            assert_eq!(inflate(&file, claimed, &mut stream), intact, "{claimed}");
+            assert_eq!(stream.len(), b"before".len() + held, "{claimed}");
+        }
+        // The end of the file is still read, and its checksum checked.
+        let mut damaged = file.clone();
+        let checksum = damaged.len() - 8;
+        damaged[checksum] ^= 1;
+        assert!(!inflate(&damaged, zeros.len(), &mut Vec::new()));
+
+        chunk.bytes = 10;
+        packed.recent = vec![chunk];
         assert!(matches!(
             packed.stream(),
             Err(HistoryError::Incomplete(why)) if why == "chunk 1 of 1 does not match its manifest"
