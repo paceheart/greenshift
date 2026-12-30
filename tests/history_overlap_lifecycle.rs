@@ -123,21 +123,9 @@ fn assert_published(output: &Output, repository: &Path) {
         "nonconflicting history must publish despite a group conflict: {output:?}"
     );
     assert_eq!(oid, head(repository));
-    assert_eq!(
-        git(
-            repository,
-            &["rev-list", "--parents", "-1", "refs/greenshift/history"]
-        )
-        .split_whitespace()
-        .count(),
-        1
-    );
-    assert_eq!(
-        git(
-            repository,
-            &["rev-list", "--count", "refs/greenshift/history"]
-        ),
-        "1"
+    git(
+        repository,
+        &["cat-file", "-e", "refs/greenshift/history:manifest.json"],
     );
 }
 

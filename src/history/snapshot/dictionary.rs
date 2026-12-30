@@ -67,6 +67,11 @@ impl DictionaryBuilder {
         id
     }
 
+    /// The dictionary as it stands, while this one stays open to more.
+    pub(super) fn snapshot(&self) -> TestDictionary {
+        TestDictionary(self.keys.clone().into_boxed_slice())
+    }
+
     pub(super) fn freeze(self) -> TestDictionary {
         TestDictionary(self.keys.into_boxed_slice())
     }

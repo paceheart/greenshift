@@ -14,6 +14,7 @@ use crate::tainted::Tainted;
 
 mod dictionary;
 mod frozen;
+pub(super) mod packed;
 mod text;
 
 use dictionary::{DictionaryBuilder, TestDictionary, TestId, TestKey};
