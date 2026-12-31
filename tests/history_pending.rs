@@ -70,6 +70,16 @@ fn greenshift_refs(repo: &Path) -> Vec<(String, String)> {
 /// The history ids of the runs the snapshot at `reference` holds.
 fn runs_at(repo: &Path, reference: &str, scratch: &Path) -> Vec<String> {
     use std::io::Read;
+    let path = scratch.join(format!("read-{}.sqlite", reference.replace('/', "-")));
+    if reference == "refs/greenshift/history" {
+        // Published as chunks, unlike a pending run.
+        let _ = std::fs::remove_file(&path);
+        Remote::new(repo.to_str().unwrap())
+            .unwrap()
+            .restore(&path, None)
+            .unwrap();
+        return history_ids(&path);
+    }
     let compressed = git(
         repo,
         &[
@@ -82,7 +92,6 @@ fn runs_at(repo: &Path, reference: &str, scratch: &Path) -> Vec<String> {
     flate2::read::GzDecoder::new(compressed.as_slice())
         .read_to_end(&mut bytes)
         .unwrap();
-    let path = scratch.join(format!("read-{}.sqlite", reference.replace('/', "-")));
     std::fs::write(&path, bytes).unwrap();
     history_ids(&path)
 }
@@ -589,7 +598,7 @@ fn canonical_history_is_neither_read_nor_changed() {
     // Canonical history that could not even be read does not stop a save.
     let blob = String::from_utf8(git(
         &repo,
-        &["rev-parse", "refs/greenshift/history:history.sqlite.gz"],
+        &["rev-parse", "refs/greenshift/history:manifest.json"],
     ))
     .unwrap()
     .trim()
@@ -1265,6 +1274,8 @@ fn a_lost_publish_names_no_run_history_already_holds() {
     publish(&repo, &main).success();
     let [run] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
     let published = sorted([baseline, vec![run.clone()]].concat());
+    // It has nothing to add, so only a pending run to fold in makes it push.
+    save_pending(&repo, dir.path(), "waiting", "feature");
     let (assert, pushes) = race(
         &repo,
         &main,
@@ -1323,6 +1334,8 @@ fn a_lost_publish_does_not_name_a_run_the_merge_would_not_have_added() {
     let main = dir.path().join("main.sqlite");
     ingest(&main, "main");
     let [replay] = <[String; 1]>::try_from(history_ids(&main)).unwrap();
+    // It has nothing to add, so only a pending run to fold in makes it push.
+    save_pending(&repo, dir.path(), "waiting", "feature");
     let (assert, pushes) = race(
         &repo,
         &main,

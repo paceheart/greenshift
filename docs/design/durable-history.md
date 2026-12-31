@@ -1,12 +1,105 @@
-<!-- design-meta: status=implemented-repair-review-pending; last-updated=2026-11-21; phase=implementation -->
+<!-- design-meta: status=implemented-repair-review-pending; last-updated=2026-12-30; phase=implementation -->
 # Durable history
 
-`refs/greenshift/history` is the canonical full-database snapshot of published
-history, not a promise that every source observation was admitted. Each publication
-replaces a parentless commit containing exactly `history.sqlite.gz`. Reachable
-history is bounded to the current snapshot. Replaced objects remain subject to
-the forge's garbage collection and retention; this does not promise bounded
-physical server storage or immediate deletion.
+`refs/greenshift/history` is the canonical published history, every run of it,
+not a promise that every source observation was admitted. It is published as
+compressed chunks that a manifest lists ([Published form](#published-form)).
+Each publication adds a commit on top of the one before. Every earlier
+publication stays reachable from the ref, and readable.
+
+## Published form
+
+A local store is a SQLite database. Published history holds the same runs in
+another form, which only `history publish` writes and only a restore or a
+publish reads.
+
+**Packed stream.** History is a sequence of records. A record either names
+tests, which take the next free numbers, or holds one whole run. A run holds its
+history id, commit, source, times, partial flag, branch or tag, CI run digest,
+JUnit paths, report memberships and results. The results are one outcome byte
+for each test number, 0 where the run has none, then one variable-length
+duration for each result: 0 for `NULL`, `n + 1` for `n` milliseconds. A publish
+appends records for the runs and tests that history lacks. It never rewrites a
+record. `src/history/snapshot/packed.rs` gives the byte layout.
+
+**Chunks.** The stream is cut into chunks. Each is gzipped on its own and named
+by the SHA-256 of its file. A chunk holds at most 4 MiB of the stream before
+compression (`DEFAULT_CHUNK_BYTES`). Its size in bytes is the only thing that
+seals a chunk, not its date or how many runs it holds.
+
+- *Recent* chunks each hold whole records. A publish adds one. When the last
+  eight have been merged equally often, they are merged into one, so there are
+  few of them however many publishes there were.
+- *Archived* chunks are sealed: none ever changes. When the recent chunks and
+  the new records would not fit in one chunk, the recent ones are sealed as one.
+  New records that do not fit in one chunk are cut to size and sealed at once,
+  so one run can span chunks. Where the archived chunks end, a record ends.
+
+**Manifest.** `manifest.json` lists the chunks in order:
+
+```json
+{
+  "format": 1,
+  "archive": "COMMIT, or null when there are no archived chunks",
+  "archived": [{"sha256": "…", "bytes": 4194304}],
+  "recent": [{"sha256": "…", "bytes": 25000, "merges": 0}]
+}
+```
+
+`bytes` counts the stream, not the file. A reader refuses any other `format`
+and says to upgrade greenshift. It ignores fields it does not know. A change to
+what the manifest or the stream means takes a new `format`.
+
+**In git.** The tip of the ref holds `manifest.json` and the recent chunks. The
+archived chunks are in a commit of their own, the archive. The tip's parents
+are the manifest commit it follows, then the archive. Either is left out when
+there is none.
+
+- The archive is a parent so that garbage collection keeps it. A reader refuses
+  a manifest whose archive is not a parent of its commit.
+- The archive is not in the tip so that fetching the tip with `--depth=1` does
+  not download it. A restore then fetches the archive by its commit id. A
+  publish fetches the tip and its parents together, with `--depth=2`; without
+  the parents, git cannot tell that the remote has the archive and sends it
+  again.
+- The previous manifest commit is a parent so that a publish is a fast-forward,
+  and so that a reader that began before a publish can finish after it.
+
+A reader checks each chunk against the manifest and needs all of them. When one
+is missing or differs, it reports `the published history is incomplete`, and
+leaves the local store as it was. A publish that cannot read all of history
+publishes nothing. A publish also reads its own packed form back, and pushes
+only if that holds exactly the merged history.
+
+A publish with nothing to add, and no pending ref to delete, pushes nothing and
+prints the commit that is there.
+
+A publish only adds, so it also compares the tip's manifest with the one before
+it, which came with the tip's parents. It publishes nothing if a chunk sealed
+then is no longer listed in its place, or if the chunks hold fewer bytes in all.
+The comparison needs only the two manifests. It does not see a chunk replaced
+by another as large, and a restore, which fetches the tip alone, does not make
+it. The README says [how to repair the
+ref](../../README.md#repairing-published-history).
+
+A reader stops decompressing a chunk one byte past the size the manifest gives,
+so a small file cannot expand without bound.
+
+**One gzipped database.** Releases up to 0.13.0 publish a commit with one file,
+`history.sqlite.gz`. A restore reads that form. A publish converts it: the new
+tip holds every run in the packed form. The database's commit is not a parent of
+the new tip, because it would keep the database reachable. Those releases
+refuse a tip that holds a manifest: they warn `history commit must contain
+exactly one regular snapshot`, restore nothing, publish nothing and exit 0.
+Upgrade every reader and publisher of a ref together, once no job that uses an
+older release is running or queued: such a job stays green and its run is not
+recorded. Pending refs hold one run
+each, and keep the `history.sqlite.gz` form.
+
+**Cost.** Each run is stored once in the archive, and before that in recent
+chunks, which are written again as they merge. Every version of a recent chunk
+stays reachable through the earlier manifests, as does each archive commit's
+tree. The chunks an archive shares with the one before are stored once.
 
 ## Interfaces
 
@@ -29,7 +122,7 @@ its results, the tests they name, its report memberships, its JUnit file paths
 and the rest of its metadata (`branch`, `tag` and the Actions run attempt it was
 recorded in included), in the same
 validated snapshot format publish reads, so what this document says of
-published snapshots and their audience holds for it too. Merging a delta
+snapshots and their audience holds for it too. Merging a delta
 into a history that lacks its run adds that run; merging it again adds nothing,
 as the run keeps its history id. Delta mode refuses an occupied artifact path:
 if anything is already there (a file, a directory, a symlink, even a dangling
@@ -96,8 +189,7 @@ flag is exactly as strong as those checks.
 
 A plain publish that names its default branch (`--default-branch`, required
 in CI) folds pending runs in. After merging its artifact it lists the
-pending refs, then fetches and validates each one's snapshot as it does
-canonical history. A ref whose snapshot holds exactly the one run its name
+pending refs, then fetches and validates each one's snapshot. A ref whose snapshot holds exactly the one run its name
 says is merged into the candidate (for a `pending-pr` ref, a run recorded in
 the workflow run attempt its name gives, on the GitHub at the publish's
 `GITHUB_SERVER_URL`); a run history already has adds nothing
@@ -165,20 +257,21 @@ handler. Test-runner listing/build/run children do not inherit
 
 ## Published data and audience
 
-Snapshots preserve destination history and admitted incoming observations,
+Published history preserves destination history and admitted incoming observations,
 including `run_files.path` exactly as ingested. Keyed replays and conflicting
 incoming groups follow the schema-5 rules below; not every source observation is
 necessarily transferred. Absolute JUnit paths can contain workstation usernames or other
 host-specific information; anyone with repository access can read that metadata
 from the durable ref. Audit the destination audience before publishing. Ingest
-relative JUnit paths when absolute paths should not be shared. The snapshot does
+relative JUnit paths when absolute paths should not be shared. Publishing does
 not redact paths or silently change durable run identities.
 Pending saves (`publish --pending`) extend that audience to runs of every
 pushed branch, unmerged ones included: everything a snapshot holds for those
 runs, among it their branch names, commits, source labels, test names and
 outcomes (which tests fail on an unmerged branch), paths, timestamps and
 durations. Folding a pending run in deletes its ref and keeps the run in
-canonical history, from which nothing removes it, so a pending ref can be
+canonical history, from which nothing removes it: later publications follow
+from the one that added it. So a pending ref can be
 withdrawn only until the next default-branch publish; a ref that never
 folds in stays, even once its branch is deleted, until a default-branch
 publish finds it past its `--pending-ttl-days` (above). To remove one sooner by hand, list them with
@@ -193,9 +286,12 @@ garbage-collects them, which can take a request to the forge.
 
 `cache-key` prints `greenshift-history-COMMIT` or `greenshift-history-empty`.
 Only stock `actions/cache/restore` and `actions/cache/save` speak the cache
-protocol. The directory contains `COMMIT/history.sqlite.gz` and `COMMIT/commit`.
-The cached raw commit is hashed against the current canonical identity, then its
-tree is checked against the compressed payload's Git blob identity. Naming a
+protocol. The directory `COMMIT` contains the raw commit (`commit`), the listing
+of its tree (`tree`), `manifest.json` and every chunk, archived ones included.
+The cached raw commit is hashed against the current canonical identity, the
+listing against the commit's tree, the manifest against the listing, and each
+chunk against the manifest. A copy of a `history.sqlite.gz` commit holds that
+file and `commit`, and is checked the same way. Naming a
 directory after a commit is not sufficient to authenticate its contents. Invalid
 or absent cache data falls back to fetching the canonical ref. No prefix restore
 key can make an older cache authoritative.
@@ -277,7 +373,8 @@ branch, commit and results as recorded, unverified.
 
 The parser accepts only known supported schema versions/application id, disallows extra
 views/triggers/tables/indexes, verifies integrity and foreign keys, checks types,
-IDs/outcomes/durations/ref exclusivity. Artifact connections are read-only and defensive with
+IDs/outcomes/durations/ref exclusivity. Published history is decoded into a new
+canonical database, which passes the same checks. Artifact connections are read-only and defensive with
 untrusted schemas disabled. Export constructs a new canonical database using
 bound values; no input SQL is executed as SQL. Known older schemas are validated
 against their own exact trusted migration-prefix schema before data is projected
@@ -296,7 +393,7 @@ bound SQL values, never used as Git command arguments or shell input.
 History is deliberately uncapped by greenshift: there is no application-defined SQLite/file/logical-page,
 row-count, text/path-length, compressed/decompressed payload or application
 allocation limit, and no size knob to tune for large or frequently tested
-repositories. Old history is not pruned. These are not forge/platform limits.
+repositories. A chunk's size bounds one file, not history. Old history is not pruned. These are not forge/platform limits.
 
 This leaves a resource-exhaustion exposure. A compromised test dependency can
 rewrite the data artifact even when its job token is read-only; structurally
@@ -308,6 +405,9 @@ This is a documented threat scenario, not a report of an observed incident.
 The in-memory snapshot uses an immutable local test dictionary. Results hold
 typed dictionary-local IDs rather than copying suite/name text per result, and
 merging remaps IDs by the complete semantic test key before identity comparison.
+Reading published history joins and decodes all of its chunks in memory. A
+publish keeps the published history, its artifact and their merge in memory at
+once, and writes none of them as a database.
 Retained text, binary file paths and completed collections expose read-only APIs;
 construction/remapping uses explicit mutable builders. The dictionary does not
 globally intern every equal string, change the SQLite wire schema or guarantee
@@ -321,8 +421,7 @@ checks, owned Git-process cleanup, and atomic staged replacement still apply.
 Validation/build failures before the push leave the canonical ref unchanged;
 ordinary errors clean up owned temporary files. Optional cache I/O failure after
 a successful push does not undo publication. Resource exhaustion that aborts/kills the process is not a
-guarantee of graceful error reporting or destructor cleanup. Parentless refs do
-not promise provider-side garbage collection or bounded physical forge storage.
+guarantee of graceful error reporting or destructor cleanup.
 
 SQLite migration 4 gives each run a durable 128-bit identity. New runs use SQLite
 random bytes. Legacy identities hash typed run metadata, original local id,
@@ -420,7 +519,8 @@ Every writer-opened store and exported snapshot uses schema 8 (5 added report
 memberships, 6 the Actions run attempt a run was recorded in, 7 when each run
 started, which orders history, 8 the runs `backfill` read and skipped, which no
 snapshot carries), even for unkeyed
-executions. Read-only opens and export do not migrate their input. Upgrade all
+executions. Published history has a format number of its own, in its manifest,
+and is always restored as the current schema. Read-only opens and export do not migrate their input. Upgrade all
 writers/importers/runners and trusted publishers sharing a store/ref together.
 Generated workflows use one release/checksum pin for both jobs; regenerating with
 `--force` updates them together. A stale or downgraded pin older than schema 8 can leave CI
@@ -455,7 +555,10 @@ Primary sources:
 
 ## Verification boundaries
 
-Local tests cover complete ref round-trips after total cache deletion, stale
+Local tests cover the published form (`tests/history_chunks.rs`): the same picks
+from one history split ten ways, runs that span chunks, missing chunks, lost
+races, conversion of `history.sqlite.gz`, and what a fetch and a push transfer.
+They also cover complete ref round-trips after total cache deletion, stale
 snapshot union/replay, malformed cache fallback, tampered artifact/ref unchanged,
 legacy identity, independent identical new runs, data bounds and 50k+ rows.
 Live GitHub/Forgejo scratch CI, rulesets, fork restoration, actual cache-service

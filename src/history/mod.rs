@@ -1,8 +1,10 @@
 //! Durable history snapshots. Git is canonical; a CI cache is an optional copy.
 
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{
@@ -14,9 +16,12 @@ use std::time::{Duration, Instant};
 #[cfg(unix)]
 use secrecy::ExposeSecret;
 use secrecy::SecretString;
+use snapshot::Data;
 use tempfile::TempDir;
 
+mod manifest;
 mod outcome;
+mod published;
 pub mod snapshot;
 pub mod workflow_run;
 pub use outcome::{GroupOverlap, MergeReport, PendingOutcome, PublishOutcome, RestoreOutcome};
@@ -44,7 +49,12 @@ pub const PUBLISH_ATTEMPTS: usize = 4;
 /// The waits in seconds before each attempt but the first, as
 /// [`PublishBackoff::default`] takes them before jitter.
 const PUBLISH_DELAY_SECS: [u64; PUBLISH_ATTEMPTS - 1] = [1, 2, 4];
+/// The one file of a pending run's commit, and of history published by a
+/// release before the manifest: a gzipped SQLite snapshot.
 const BLOB: &str = "history.sqlite.gz";
+/// The most encoded bytes one published chunk holds, before compression,
+/// unless [`Remote::with_chunk_bytes`] says otherwise.
+pub const DEFAULT_CHUNK_BYTES: NonZeroUsize = NonZeroUsize::new(4 << 20).unwrap();
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Inherited git variables that only choose which certificate authorities
@@ -94,6 +104,11 @@ pub enum HistoryError {
     Artifact(&'static str),
     #[error("history: {0}")]
     Invalid(&'static str),
+    /// Part of the published history could not be had, so none was used.
+    #[error("history: the published history is incomplete: {0}")]
+    Incomplete(String),
+    #[error("history: it is published in format {format}, which this greenshift does not read; upgrade greenshift")]
+    Format { format: u64 },
     #[error("history I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("history text: {0}")]
@@ -272,6 +287,7 @@ pub struct Remote {
     ca_config: Vec<OsString>,
     timeout: Duration,
     cancellation: Arc<AtomicBool>,
+    chunk_bytes: NonZeroUsize,
 }
 
 /// Git settings that only choose which certificate authorities git trusts. The isolated
@@ -493,9 +509,17 @@ impl Remote {
             ),
             timeout: TIMEOUT,
             cancellation,
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
         };
         remote.git(["init", "--bare", "."], None)?;
         Ok(remote)
+    }
+
+    /// Publish chunks of at most `chunk_bytes` encoded bytes each. A reader
+    /// needs no such setting: the manifest lists what was written.
+    pub fn with_chunk_bytes(mut self, chunk_bytes: NonZeroUsize) -> Self {
+        self.chunk_bytes = chunk_bytes;
+        self
     }
 
     fn git<I, S>(&self, args: I, input: Option<&[u8]>) -> Result<Vec<u8>, HistoryError>
@@ -672,13 +696,9 @@ impl Remote {
         Ok(())
     }
 
-    fn read(&self, oid: &str, path: &Path) -> Result<(), HistoryError> {
-        self.fetch(oid)?;
-        self.read_fetched(oid, path)
-    }
-
-    /// [`Self::read`] of a commit this pass has already fetched.
-    fn read_fetched(&self, oid: &str, path: &Path) -> Result<(), HistoryError> {
+    /// Write the one gzipped snapshot a commit already fetched holds to
+    /// `path`, and return the history in it.
+    fn read_fetched(&self, oid: &str, path: &Path) -> Result<Data, HistoryError> {
         let tree = self.git(["ls-tree", oid], None)?;
         let tree = std::str::from_utf8(&tree).map_err(error)?;
         let parts: Vec<_> = tree.split_whitespace().collect();
@@ -694,38 +714,7 @@ impl Remote {
         }
         let bytes = self.git(["cat-file", "blob", parts[2]], None)?;
         decompress(&bytes, path)?;
-        snapshot::validate_published(path).map_err(error)
-    }
-
-    fn cached(&self, dir: &Path, oid: &str, stage: &Path) -> Result<(), HistoryError> {
-        let directory = dir.join(oid);
-        let commit = bounded_read(&directory.join("commit"), 16 * 1024)?;
-        let identity = self.git(["hash-object", "-t", "commit", "--stdin"], Some(&commit))?;
-        if identity.strip_suffix(b"\n") != Some(oid.as_bytes()) {
-            return Err(error("cached commit identity mismatch"));
-        }
-        let commit = std::str::from_utf8(&commit).map_err(error)?;
-        let tree = commit
-            .lines()
-            .next()
-            .and_then(|line| line.strip_prefix("tree "))
-            .filter(|tree| valid_oid(tree))
-            .ok_or_else(|| error("cached commit has no tree"))?;
-        let mut bytes = Vec::new();
-        cached_file(&directory.join(BLOB))?
-            .read_to_end(&mut bytes)
-            .map_err(error)?;
-        let blob = self.git(["hash-object", "--stdin"], Some(&bytes))?;
-        let blob = std::str::from_utf8(&blob).map_err(error)?.trim();
-        let expected = self.git(
-            ["mktree", "--missing"],
-            Some(format!("100644 blob {blob}\t{BLOB}\n").as_bytes()),
-        )?;
-        if expected.strip_suffix(b"\n") != Some(tree.as_bytes()) {
-            return Err(error("cached snapshot does not match canonical commit"));
-        }
-        decompress(&bytes, stage)?;
-        snapshot::validate_published(stage).map_err(error)
+        snapshot::load_published(path).map_err(error)
     }
 
     /// Restore canonical history, optionally using the exact immutable cache
@@ -753,7 +742,7 @@ impl Remote {
             }
         });
         if !hit {
-            self.read(&oid, stage.path())?;
+            self.read_published(&oid, stage.path())?;
         }
         self.check_cancelled()?;
         let report = self.persist_restore(stage, db)?;
@@ -808,7 +797,9 @@ impl Remote {
     /// could not publish, and saves them nowhere else. Neither concurrent
     /// saves nor caching serialize this operation. The outcome identifies
     /// whole incoming groups excluded by report overlap; committing the
-    /// candidate does not promise those source groups are durable.
+    /// candidate does not promise those source groups are durable. When
+    /// history already holds all there is to add, nothing is pushed and the
+    /// outcome names the commit that is there.
     pub fn publish(
         &self,
         artifact: &Path,
@@ -851,29 +842,30 @@ impl Remote {
         pending_ttl: Duration,
         backoff: &PublishBackoff,
     ) -> Result<PublishOutcome, HistoryError> {
-        snapshot::validate(artifact).map_err(error)?;
-        let current = self.scratch.path().join("current.sqlite");
-        let candidate = self.scratch.path().join("candidate.sqlite");
+        let artifact = snapshot::load(artifact).map_err(error)?;
+        let database = self.scratch.path().join("current.sqlite");
         let mut old = self.head()?;
         let mut attempt = 1;
         loop {
-            let report = if let Some(oid) = &old {
-                self.read(oid, &current)?;
-                snapshot::merge(&current, artifact, &candidate).map_err(error)?
-            } else {
-                snapshot::snapshot(artifact, &candidate).map_err(error)?;
-                MergeReport::default()
+            let (published, current) = match &old {
+                Some(oid) => self.read_to_extend(oid, &database)?,
+                None => Default::default(),
             };
+            let (mut candidate, report) = snapshot::union(&current, &artifact).map_err(error)?;
             let Pending { folded, expired } = match default_branch {
-                Some(branch) => self.fold_pending(&candidate, branch, forge_host, pending_ttl)?,
+                Some(branch) => {
+                    self.fold_pending(&mut candidate, branch, forge_host, pending_ttl)?
+                }
                 None => Pending::default(),
             };
             let deleted: Vec<_> = folded
                 .iter()
                 .chain(expired.iter().map(|(deletion, _)| deletion))
                 .collect();
-            let compressed = compress(&candidate)?;
-            let SnapshotCommit { commit: oid, .. } = self.commit_snapshot(&compressed)?;
+            let committed =
+                self.commit_published(published, &current, &candidate, deleted.is_empty())?;
+            let oid = &committed.commit;
+            let unchanged = old.as_ref() == Some(oid);
             let mut push = vec!["push".to_owned(), "--porcelain".to_owned()];
             if !deleted.is_empty() {
                 push.push("--atomic".to_owned());
@@ -888,27 +880,24 @@ impl Remote {
             push.push(self.url.clone());
             push.push(format!("{oid}:{HISTORY_REF}"));
             push.extend(deleted.iter().map(|(reference, _)| format!(":{reference}")));
-            match self.git(&push, None) {
+            let pushed = if unchanged {
+                Ok(Vec::new())
+            } else {
+                self.git(&push, None)
+            };
+            match pushed {
                 Ok(_) => {
                     for (_, warning) in &expired {
                         eprintln!("{warning}");
                     }
                     if let Some(dir) = cache {
-                        let cached = (|| -> Result<(), HistoryError> {
-                            let path = dir.join(&oid);
-                            fs::create_dir_all(&path).map_err(error)?;
-                            fs::write(path.join(BLOB), compressed).map_err(error)?;
-                            let commit = self.git(["cat-file", "commit", &oid], None)?;
-                            fs::write(path.join("commit"), commit).map_err(error)?;
-                            Ok(())
-                        })();
-                        if let Err(err) = cached {
+                        if let Err(err) = self.write_cache(dir, &committed) {
                             eprintln!(
                                 "greenshift: ⚠ history published, but cache copy failed: {err}"
                             );
                         }
                     }
-                    return Ok(PublishOutcome::new(oid, report));
+                    return Ok(PublishOutcome::new(committed.commit, report));
                 }
                 Err(
                     err @ HistoryError::Git {
@@ -920,21 +909,9 @@ impl Remote {
                         return Err(err);
                     }
                     let Some(delay) = backoff.delay(attempt, jitter_fraction()) else {
-                        // Naming the runs is best-effort: failing to read
-                        // them must not turn this failed publish into a
-                        // storage warning that exits 0.
-                        let unpublished = runs_left_unpublished(
-                            artifact,
-                            &candidate,
-                            old.is_some().then_some(current.as_path()),
-                        )
-                        .unwrap_or_else(|err| {
-                            eprintln!("greenshift: ⚠ could not name the unpublished runs: {err}");
-                            Box::default()
-                        });
                         return Err(HistoryError::Contended {
                             attempts: attempt,
-                            unpublished,
+                            unpublished: runs_left_unpublished(&artifact, &candidate, &current),
                         });
                     };
                     self.pause(delay)?;
@@ -980,7 +957,7 @@ impl Remote {
     /// deleted, and any other is warned of and left in place.
     fn fold_pending(
         &self,
-        candidate: &Path,
+        candidate: &mut Data,
         default_branch: &str,
         forge_host: &str,
         ttl: Duration,
@@ -995,7 +972,6 @@ impl Remote {
             ],
             None,
         )?;
-        let merged = self.scratch.path().join("folded.sqlite");
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_secs());
@@ -1021,7 +997,7 @@ impl Remote {
             // commit time read from what the ref holds now, never from a
             // copy an earlier pass left in the scratch repository.
             let fetched = std::cell::Cell::new(false);
-            let fold = || -> Result<(), HistoryError> {
+            let mut fold = || -> Result<(), HistoryError> {
                 if !valid_oid(oid) {
                     return Err(error("invalid pending history identity"));
                 }
@@ -1031,8 +1007,8 @@ impl Remote {
                 let pending = folding.path().join("pending.sqlite");
                 self.fetch(oid)?;
                 fetched.set(true);
-                self.read_fetched(oid, &pending)?;
-                match snapshot::run_heads(&pending).map_err(error)?.as_slice() {
+                let pending = self.read_fetched(oid, &pending)?;
+                match pending.run_heads().as_slice() {
                     [run] if !names(run) => {
                         Err(error("pending ref holds a run other than the one it names"))
                     }
@@ -1040,7 +1016,8 @@ impl Remote {
                         "pending run claims the default branch, whose runs only its own publish adds",
                     )),
                     [_] => {
-                        let report = snapshot::merge(candidate, &pending, &merged).map_err(error)?;
+                        let (merged, report) =
+                            snapshot::union(&*candidate, &pending).map_err(error)?;
                         if !report.excluded_groups().is_empty() {
                             return Err(error("pending run partly overlaps a published report group"));
                         }
@@ -1049,7 +1026,8 @@ impl Remote {
                                 "greenshift: ⚠ pending history {reference} replays reports history already holds; history keeps its own run and grouping for them"
                             );
                         }
-                        fs::rename(&merged, candidate).map_err(error)
+                        *candidate = merged;
+                        Ok(())
                     }
                     _ => Err(error("pending snapshot does not hold exactly one run")),
                 }
@@ -1103,19 +1081,37 @@ impl Remote {
 
     /// Write `compressed` as a parentless commit holding only [`BLOB`].
     fn commit_snapshot(&self, compressed: &[u8]) -> Result<SnapshotCommit, HistoryError> {
-        let blob = self.git(["hash-object", "-w", "--stdin"], Some(compressed))?;
-        let blob = std::str::from_utf8(&blob).map_err(error)?.trim();
-        let tree = self.git(
-            ["mktree"],
-            Some(format!("100644 blob {blob}\t{BLOB}\n").as_bytes()),
-        )?;
+        let blob = self.write_blob(compressed)?;
+        self.write_commit(&BTreeMap::from([(BLOB.to_owned(), blob)]), &[])
+    }
+
+    fn write_blob(&self, bytes: &[u8]) -> Result<String, HistoryError> {
+        let blob = self.git(["hash-object", "-w", "--stdin"], Some(bytes))?;
+        Ok(std::str::from_utf8(&blob).map_err(error)?.trim().to_owned())
+    }
+
+    /// Write a commit of `files`, blobs by name, with `parents`.
+    fn write_commit(
+        &self,
+        files: &BTreeMap<String, String>,
+        parents: &[&str],
+    ) -> Result<SnapshotCommit, HistoryError> {
+        let listing: String = files
+            .iter()
+            .map(|(name, blob)| format!("100644 blob {blob}\t{name}\n"))
+            .collect();
+        let tree = self.git(["mktree"], Some(listing.as_bytes()))?;
         let tree = std::str::from_utf8(&tree).map_err(error)?.trim().to_owned();
-        let commit = self.git(["commit-tree", &tree], Some(b"greenshift history\n"))?;
-        let oid = std::str::from_utf8(&commit)
+        let mut args = vec!["commit-tree", &tree];
+        for parent in parents {
+            args.extend(["-p", parent]);
+        }
+        let commit = self.git(args, Some(b"greenshift history\n"))?;
+        let commit = std::str::from_utf8(&commit)
             .map_err(error)?
             .trim()
             .to_owned();
-        Ok(SnapshotCommit { tree, commit: oid })
+        Ok(SnapshotCommit { tree, commit })
     }
 
     /// Save a delta artifact, which must hold exactly one run, as pending
@@ -1234,30 +1230,18 @@ fn pull_request_ci_run(forge_host: &str, id: u64, attempt: u64) -> String {
     ))
 }
 
-/// The history ids of the runs in `artifact` that the merged snapshot at
-/// `candidate` would have added to the one at `current` (to nothing, when
-/// there is no `current`). A run the merge left out, excluded for a report
-/// group overlap or taken as a replay of reports history holds, is not
-/// among them: a re-run would not publish it either.
-fn runs_left_unpublished(
-    artifact: &Path,
-    candidate: &Path,
-    current: Option<&Path>,
-) -> Result<Box<[String]>, HistoryError> {
-    let mut runs = snapshot::history_ids(artifact).map_err(error)?;
-    let added: std::collections::HashSet<_> = snapshot::history_ids(candidate)
-        .map_err(error)?
-        .into_iter()
-        .collect();
-    runs.retain(|run| added.contains(run));
-    if let Some(current) = current {
-        let held: std::collections::HashSet<_> = snapshot::history_ids(current)
-            .map_err(error)?
-            .into_iter()
-            .collect();
-        runs.retain(|run| !held.contains(run));
-    }
-    Ok(runs.into())
+/// The history ids of the runs in `artifact` that the merged `candidate`
+/// would have added to `current`. A run the merge left out, excluded for a
+/// report group overlap or taken as a replay of reports history holds, is
+/// not among them: a re-run would not publish it either.
+fn runs_left_unpublished(artifact: &Data, candidate: &Data, current: &Data) -> Box<[String]> {
+    let added: HashSet<_> = candidate.history_ids().collect();
+    let held: HashSet<_> = current.history_ids().collect();
+    artifact
+        .history_ids()
+        .filter(|run| added.contains(run) && !held.contains(run))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// The pending refs a default-branch publish deletes, each with the object
@@ -1271,7 +1255,7 @@ struct Pending {
     expired: Vec<((String, String), String)>,
 }
 
-/// A snapshot written as a commit: the commit and the tree it holds.
+/// Files written as a commit: the commit and the tree it holds.
 struct SnapshotCommit {
     tree: String,
     commit: String,
@@ -1399,6 +1383,7 @@ mod tests {
             ca_config: Vec::new(),
             timeout: TIMEOUT,
             cancellation: Arc::clone(&cancellation),
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
         };
         // No Git runs here: the interrupt arrives after local validation and
         // must still fence the actual atomic replacement.
@@ -1423,6 +1408,7 @@ mod tests {
             ca_config: Vec::new(),
             timeout: TIMEOUT,
             cancellation: Arc::new(AtomicBool::new(true)),
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
         };
         // This covers the early check before choosing create or update, not
         // the final create fence after that branch's destination observation.
@@ -1450,6 +1436,7 @@ mod tests {
             ca_config: Vec::new(),
             timeout: TIMEOUT,
             cancellation: Arc::clone(&cancellation),
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
         };
         let mut inspected = false;
         let mut created = false;
@@ -1493,6 +1480,7 @@ mod tests {
             ca_config: Vec::new(),
             timeout: TIMEOUT,
             cancellation: Arc::new(AtomicBool::new(false)),
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
         };
         let mut attempts = 0;
         remote
@@ -1572,6 +1560,7 @@ mod tests {
             ca_config: Vec::new(),
             timeout: TIMEOUT,
             cancellation: Arc::clone(&cancellation),
+            chunk_bytes: DEFAULT_CHUNK_BYTES,
         };
         let wait = Duration::from_secs(30);
         let started = Instant::now();
@@ -1659,12 +1648,9 @@ mod tests {
             .unwrap()
             .oid()
             .to_owned();
-        for name in ["commit", BLOB] {
-            fs::copy(
-                other_cache.join(&other_oid).join(name),
-                cache.join(&oid).join(name),
-            )
-            .unwrap();
+        for file in fs::read_dir(other_cache.join(&other_oid)).unwrap() {
+            let file = file.unwrap();
+            fs::copy(file.path(), cache.join(&oid).join(file.file_name())).unwrap();
         }
         assert!(matches!(
             remote.cached(&cache, &oid, &dir.path().join("stage")),

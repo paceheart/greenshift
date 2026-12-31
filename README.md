@@ -110,7 +110,9 @@ greenshift ingest target/nextest/default/junit.xml \
   ⚠ warnings containing `unsupported snapshot schema version` and
   `History was not published`: history publication stops and that run's artifact
   is not recovered automatically. Move the pin forward to a schema-8-capable release; do not
-  downgrade the database.
+  downgrade the database. Releases up to 0.13.0 cannot read history published
+  as chunks: they warn `history commit must contain exactly one regular
+  snapshot`, and neither restore nor publish.
   Membership survives snapshot export, merge and restore. Publication keeps
   the remote destination's grouping/provenance; restore into an existing store
   keeps the local destination's. Unlike strict local imports, transport excludes
@@ -1158,9 +1160,17 @@ completed.
 
 ## Durable CI history
 
-Opt-in git-ref snapshots, stock cache integration and a separate trusted publisher
+Opt-in history in a git ref, stock cache integration and a separate trusted publisher
 are described in [durable history](docs/design/durable-history.md), including the
 GitHub workflow reference and the unresolved stock Forgejo token-isolation gate.
+Published history is split into compressed chunks, so no file in it nears a
+forge's size limit. Every run is kept. The first publish by this release
+converts a `history.sqlite.gz` that an older one published, and the older ones
+cannot read the result: upgrade every job that uses the ref together. Before
+that first publish, also let the jobs that still use an older release finish,
+queued ones as well as running ones, or cancel them. A 0.13.0 job that meets
+the new form warns, exits 0 and does not record its run, so the job can be
+green while a failure it found is missing from history.
 `greenshift history --help` lists the storage commands. Existing local runs keep
 their current behavior unless `--history-remote` is supplied. Restore combines
 canonical and local history rather than discarding unpublished local runs.
@@ -1176,6 +1186,33 @@ or one that cannot be read or folded, is skipped with a warning and left in
 place until it is older than `--pending-ttl-days` (14 by default, counted from
 its commit), when that publish deletes it, with a warning; one it could not
 fetch, or that holds no commit, has no age and stays.
+
+### Repairing published history
+
+A publish needs all of the published history. When a chunk is missing or
+damaged, or a manifest lists less than the one before it, every publish warns
+`the published history is incomplete`, changes nothing and exits 0. No new run
+is recorded until the ref is repaired. The first parent of the ref's tip is the
+publication before it. To repair the ref, move it there, with `url` set to the
+history remote:
+
+```sh
+git init --bare repair.git && cd repair.git &&
+git fetch --filter=blob:none --depth=2 "$url" refs/greenshift/history &&
+tip=$(git rev-parse FETCH_HEAD) &&
+test -n "$(git ls-tree "$tip^1" manifest.json)" &&
+git push --force-with-lease="refs/greenshift/history:$tip" \
+  "$url" "$tip^1:refs/greenshift/history"
+```
+
+`--filter=blob:none` leaves the chunks out, so the fetch works although one is
+missing, if the forge supports partial fetches. The push is refused if the ref
+moved meanwhile. If publishes still warn, that publication is damaged too:
+repeat the commands from `git fetch` on. If they stop at `test`, the tip has no
+publication before it, and history can only begin anew: delete the ref.
+
+The runs that the removed publications added are no longer in history. Run
+their publish jobs again, while their artifacts last, to add them back.
 
 ### Pull request runs
 

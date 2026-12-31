@@ -16,6 +16,17 @@ fn record(path: &Path, name: &str) {
     history_fixtures::record_on(path, name, "main");
 }
 
+/// The one chunk file in a cache copy of a small history.
+fn only_chunk(copy: &Path) -> std::path::PathBuf {
+    let mut chunks = std::fs::read_dir(copy)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind == "gz"));
+    let chunk = chunks.next().unwrap();
+    assert_eq!(chunks.next(), None);
+    chunk
+}
+
 fn count(path: &Path) -> i64 {
     Connection::open(path)
         .unwrap()
@@ -38,9 +49,13 @@ fn publish_then_wipe_cache_restores_every_run_without_rebuild() {
         .unwrap()
         .oid()
         .to_owned();
-    assert_eq!(remote.head().unwrap(), Some(oid));
+    assert_eq!(remote.head().unwrap(), Some(oid.clone()));
     record(&data, "third");
-    remote.publish(&data, Some(&cache)).unwrap();
+    let second = remote
+        .publish(&data, Some(&cache))
+        .unwrap()
+        .oid()
+        .to_owned();
     std::fs::remove_dir_all(cache).unwrap();
     let restored = dir.path().join("restored.sqlite");
     assert!(matches!(
@@ -48,27 +63,20 @@ fn publish_then_wipe_cache_restores_every_run_without_rebuild() {
         RestoreOutcome::Restored(_)
     ));
     assert_eq!(count(&restored), 3);
-    // A replacement commit has no parents: one live full snapshot, not a log.
-    let parents = Command::new("git")
+    // The second manifest's commit follows the first's.
+    let commits = Command::new("git")
         .arg("--git-dir")
         .arg(&repo)
-        .args(["rev-list", "--parents", "-1", "refs/greenshift/history"])
+        .args(["rev-list", "refs/greenshift/history"])
         .output()
         .unwrap();
     assert_eq!(
-        String::from_utf8(parents.stdout)
+        String::from_utf8(commits.stdout)
             .unwrap()
-            .split_whitespace()
-            .count(),
-        1
+            .lines()
+            .collect::<Vec<_>>(),
+        [second, oid]
     );
-    let count = Command::new("git")
-        .arg("--git-dir")
-        .arg(&repo)
-        .args(["rev-list", "--count", "refs/greenshift/history"])
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8(count.stdout).unwrap().trim(), "1");
 }
 
 #[test]
@@ -104,7 +112,7 @@ fn corrupt_or_substituted_cache_falls_back_to_ref_and_tampered_artifact_cannot_p
     let remote = Remote::new(repo.to_str().unwrap()).unwrap();
     let cache = dir.path().join("cache");
     let oid = remote.publish(&db, Some(&cache)).unwrap().oid().to_owned();
-    std::fs::write(cache.join(&oid).join("history.sqlite.gz"), b"not a gzip").unwrap();
+    std::fs::write(only_chunk(&cache.join(&oid)), b"not a gzip").unwrap();
     let restored = dir.path().join("read.sqlite");
     remote.restore(&restored, Some(&cache)).unwrap();
     assert_eq!(count(&restored), 1);
@@ -331,7 +339,6 @@ fn healthy_authenticated_cache_restores_when_fetch_is_disabled_and_special_cache
 
 #[test]
 fn cache_named_after_ref_cannot_substitute_another_valid_database() {
-    use std::io::Write;
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("remote.git");
     repository(&repo);
@@ -346,13 +353,23 @@ fn cache_named_after_ref_cannot_substitute_another_valid_database() {
         .unwrap()
         .oid()
         .to_owned();
-    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gzip.write_all(&std::fs::read(&other).unwrap()).unwrap();
-    std::fs::write(
-        cache.join(oid).join("history.sqlite.gz"),
-        gzip.finish().unwrap(),
-    )
-    .unwrap();
+    // Every file but the commit, which alone is checked against the ref, is
+    // another history's, consistent with each other.
+    let other_repo = dir.path().join("other.git");
+    repository(&other_repo);
+    let other_cache = dir.path().join("other-cache");
+    let other_oid = Remote::new(other_repo.to_str().unwrap())
+        .unwrap()
+        .publish(&other, Some(&other_cache))
+        .unwrap()
+        .oid()
+        .to_owned();
+    for file in std::fs::read_dir(other_cache.join(other_oid)).unwrap() {
+        let file = file.unwrap();
+        if file.file_name() != "commit" {
+            std::fs::copy(file.path(), cache.join(&oid).join(file.file_name())).unwrap();
+        }
+    }
     let restored = dir.path().join("read.sqlite");
     remote.restore(&restored, Some(&cache)).unwrap();
     let source: String = Connection::open(restored)
@@ -583,10 +600,14 @@ fn forced_lease_collision_retries_once_and_keeps_all_run_identities() {
     let commits = Command::new("git")
         .arg("--git-dir")
         .arg(&repo)
-        .args(["rev-list", "--count", "refs/greenshift/history"])
+        .args(["rev-parse", "refs/greenshift/history^"])
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8(commits.stdout).unwrap().trim(), "1");
+    assert_eq!(
+        String::from_utf8(commits.stdout).unwrap().trim(),
+        competing.oid(),
+        "the retry builds on the commit it lost to"
+    );
 }
 
 #[cfg(unix)]
