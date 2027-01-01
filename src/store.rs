@@ -915,8 +915,17 @@ impl Store {
                 .collect()
             })
             .map_err(&sqlite)?;
+        // A test first reported by a run left out would not be known.
+        let known = match before {
+            Some(_) => format!(
+                "WHERE id IN (SELECT r.test_id FROM results r JOIN runs u ON u.id = r.run_id
+                              WHERE {})",
+                self.is_before(before)
+            ),
+            None => String::new(),
+        };
         let tests = tx
-            .prepare("SELECT id, suite, name FROM tests")
+            .prepare(&format!("SELECT id, suite, name FROM tests {known}"))
             .and_then(|mut stmt| {
                 stmt.query_map([], |r| {
                     let suite: String = r.get(1)?;

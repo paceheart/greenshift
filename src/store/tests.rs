@@ -1623,3 +1623,42 @@ fn history_before_a_run_of_a_version_1_store_goes_by_when_runs_were_ingested() {
         Err(StoreError::NoSuchRun { run: 4, .. })
     ));
 }
+
+#[test]
+fn history_before_a_run_equals_that_of_a_store_never_given_the_rest() {
+    let runs = [
+        (
+            "junit",
+            vec![tc("gearbox", "cog", Outcome::Passed, Some(10))],
+        ),
+        (
+            "nextest",
+            vec![
+                tc("gearbox", "cog", Outcome::Failed, Some(900)),
+                tc("gearbox", "axle", Outcome::Passed, Some(50)),
+            ],
+        ),
+        ("junit", vec![tc("clutch", "dial", Outcome::Passed, None)]),
+    ];
+    let holding = |count: usize| {
+        let mut store = Store::open_in_memory().unwrap();
+        for (source, cases) in &runs[..count] {
+            store.record_run(&run_from(source), cases).unwrap();
+        }
+        store
+    };
+    let whole = holding(runs.len());
+    for count in 0..runs.len() {
+        let first_hidden = i64::try_from(count).unwrap() + 1;
+        let never_given = holding(count);
+        // With a source chosen too, the other source's tests stay named.
+        for sources in [vec![], vec!["junit".to_owned()]] {
+            assert_eq!(
+                whole.history_before(&sources, Some(first_hidden)).unwrap(),
+                never_given.history(&sources).unwrap(),
+                "before run {first_hidden}, sources {sources:?}"
+            );
+        }
+    }
+    assert_eq!(whole.history(&[]).unwrap().tests().len(), 3);
+}
