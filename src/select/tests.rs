@@ -1003,6 +1003,23 @@ fn an_unreached_threshold_never_shows_its_highest_at_or_over_it() {
 }
 
 #[test]
+fn the_green_runs_a_confidence_takes_are_counted_before_rounding() {
+    // Both show as 99.00, but one is under 99 and the other is not.
+    let after = |green| 100.0 * Wilson.p_green(green, 0);
+    assert_eq!(
+        format!("{:.5} {:.5}", after(380), after(381)),
+        "98.99917 99.00177"
+    );
+    assert_eq!(Wilson::green_needed(99.0), Some(381));
+    for wanted in [0.0, 1.0, 20.65, 20.66, 50.0, 95.0, 96.301, 99.9, 99.999] {
+        let green = Wilson::green_needed(wanted).unwrap();
+        assert!(after(green) >= wanted, "{wanted} {green}");
+        assert!(green == 0 || after(green - 1) < wanted, "{wanted} {green}");
+    }
+    assert_eq!(Wilson::green_needed(100.0), None);
+}
+
+#[test]
 fn an_empty_cover_has_nothing_to_split() {
     for thresholds in [DEFAULT, coverage(50.0), confidence(99.0), both(1.0, 1.0)] {
         assert_eq!(split(&[], &[], thresholds), Split::new(0, vec![]));

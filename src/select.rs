@@ -59,6 +59,23 @@ pub struct Wilson;
 impl Wilson {
     /// The normal quantile for a two-sided 95% interval.
     pub const Z: f64 = 1.96;
+
+    /// The fewest green runs with which the estimate, as a percentage,
+    /// reaches `wanted` once no row is missed; `None` when no number does.
+    /// Without a row it is green / (green + z²).
+    pub fn green_needed(wanted: f64) -> Option<u64> {
+        if wanted >= 100.0 {
+            return None;
+        }
+        let reached = |green| 100.0 * Self.p_green(green, 0) >= wanted;
+        // A little under the solution, as that is rounded.
+        let about = Self::Z * Self::Z * wanted / (100.0 - wanted);
+        let mut green = (about as u64).saturating_sub(1);
+        while !reached(green) {
+            green += 1;
+        }
+        Some(green)
+    }
 }
 
 impl Estimator for Wilson {

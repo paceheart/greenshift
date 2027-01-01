@@ -2057,7 +2057,22 @@ fn with_history(
     let lines = select::lines(&analysis, estimator, decided.rich(), args.min_runs);
     let code = written(write(Some(lines.as_slice())))?;
     for missed in decided.unreached() {
-        eprintln!("greenshift: {missed}");
+        // A threshold is out of reach only of the whole cover, which misses
+        // no row: what is wanting is green runs.
+        let why = match (missed.measure(), args.estimator) {
+            (select::Measure::Confidence, EstimatorKind::Wilson) => {
+                let takes = match Wilson::green_needed(missed.wanted()) {
+                    Some(green) => format!(
+                        "it takes {green} green full runs, of which there are {}",
+                        analysis.green()
+                    ),
+                    None => "no number of green full runs is enough".to_owned(),
+                };
+                format!(": every failure on record is caught, and {takes}")
+            }
+            _ => String::new(),
+        };
+        eprintln!("greenshift: {missed}{why}");
     }
     Ok(code)
 }
