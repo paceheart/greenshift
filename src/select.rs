@@ -5,7 +5,7 @@
 //! ([`lines`]) are separate steps over those numbers.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 mod misses;
@@ -24,6 +24,11 @@ const FULL_SHARE: (u64, u64) = (9, 10);
 
 /// How many of the latest full runs a run is compared with.
 const FULL_WINDOW: usize = 3;
+
+/// How many short runs in a row, none of them partial, are taken to be a
+/// suite that shrank for good. It is a guess: no history has been measured
+/// to choose it.
+const SHORT_RUNS: usize = 10;
 
 /// A row missed for certain, in the whole numbers chances of missing a row
 /// are added up and compared in.
@@ -142,68 +147,113 @@ pub fn analyse(history: &History) -> Option<Analysis> {
     analyse_among(history, |_, _| true)
 }
 
-/// [`analyse`], with only the tests `eligible` keeps, by suite and name,
-/// in the universe: the tests that can run now, so the cover is chosen
-/// from them rather than from tests that are gone. Which runs are full is
-/// still decided on the whole runs, every test in them, so leaving tests
-/// out never makes a run that was cut short count as full. A run in which
-/// only tests left out failed is not a matrix row, as no test that can
-/// run now caught its failure, and it is not green either: it failed, and
-/// counting it green would overstate the confidence. With every test
-/// eligible there is no such run, so [`analyse`] is unchanged by this.
+/// [`analyse_listed`] with nothing listed: the universe is the tests that
+/// `eligible` keeps, by suite and name, of the run that stands for the suite
+/// ([`Sizes`]), which is the newest full run until a suite shrinks.
+pub fn analyse_among(
+    history: &History,
+    eligible: impl Fn(&Tainted, &Tainted) -> bool,
+) -> Option<Analysis> {
+    analyse_listed(history, &[], eligible)
+}
+
+/// Analyse `history` for the tests that can run now. `None` when it has no
+/// full run.
 ///
-/// Whether a run is full decides the universe, which runs can be green and
-/// what catches its row, not whether its results count. An unfinished run,
+/// The universe is every test of `listed`, by suite and name, whether or
+/// not the history knows it, and with them the tests that `eligible` keeps of
+/// the run that stands for the suite ([`Sizes`]). `eligible` says whether a
+/// stored test can run now: a listing that names every test keeps exactly
+/// those it names, and one that names only some binaries keeps the rest of
+/// that run for the others. A stored test that is neither listed nor kept is
+/// retired: it is not in the universe, so it is never picked, while its
+/// results stay in the store and count again once it is listed again.
+///
+/// A listed test that no run has reported is [`TestInfo::is_reported`]
+/// `false`: it has no pass and no failure, and [`lines`] leaves it out as
+/// new.
+///
+/// Which runs are full is decided on the whole runs, every test in them, so
+/// leaving tests out never makes a run that was cut short count as full. A
+/// run in which any test failed is never green, whatever the universe is. One
+/// in which only tests outside it failed is not a matrix row either, as no
+/// test that can run now caught its failure.
+///
+/// Whether a run is full decides which runs can be green and what catches
+/// its row, not whether its results count. An unfinished run,
 /// recorded as partial or too short to be full, adds its passes to
 /// [`TestInfo::passes`] and is a matrix row when a universe test failed in
 /// it. A universe test it did not reach gets neither from it; what such a
 /// test says of the run once picked is [`Cover`]'s to say. It is never
 /// green, as the tests it leaves out may have failed.
-pub fn analyse_among(
+pub fn analyse_listed(
     history: &History,
+    listed: &[(Tainted, Tainted)],
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
 ) -> Option<Analysis> {
-    let full = full_runs(history.runs());
-    let (newest, _) = history.runs().iter().zip(&full).rfind(|(_, &full)| full)?;
+    let Sizes {
+        full,
+        newest_full,
+        suite,
+        green_bar,
+    } = sizes(history.runs())?;
+    let tests_of = |run: usize| history.runs()[run].results().iter().map(|r| r.test_id());
 
     // The universe, by suite and name; `index` maps a test id into it.
     let no_name = (Tainted::default(), Tainted::default());
     let name_of = |id: &i64| history.tests().get(id).unwrap_or(&no_name);
-    let mut ids: Vec<i64> = newest
-        .results()
+    // The names of the listed tests that some run has reported with their
+    // suite. What a run without suites says of such a name is not known to be
+    // about the listed test, which has results of its own, so it is left out.
+    let named: HashSet<&(Tainted, Tainted)> = listed.iter().collect();
+    let own_results: HashSet<&str> = history
+        .runs()
         .iter()
-        .map(|r| r.test_id())
-        .filter(|id| {
-            let (suite, name) = name_of(id);
-            eligible(suite, name)
+        .flat_map(|run| run.results())
+        .map(|r| name_of(&r.test_id()))
+        .filter(|test| !test.0.as_raw().is_empty() && named.contains(test))
+        .map(|(_, name)| name.as_raw())
+        .collect();
+    let kept = tests_of(suite)
+        .map(|id| name_of(&id))
+        .filter(|(suite, name)| eligible(suite, name))
+        .filter(|(suite, name)| !suite.as_raw().is_empty() || !own_results.contains(name.as_raw()));
+    let universe: BTreeMap<(&str, &str), &(Tainted, Tainted)> = listed
+        .iter()
+        .chain(kept)
+        .map(|test| ((test.0.as_raw(), test.1.as_raw()), test))
+        .collect();
+    let places: HashMap<(&str, &str), usize> = universe
+        .keys()
+        .enumerate()
+        .map(|(place, &key)| (key, place))
+        .collect();
+    let universe: Vec<&(Tainted, Tainted)> = universe.into_values().collect();
+    let index: HashMap<i64, usize> = history
+        .tests()
+        .iter()
+        .filter_map(|(&id, (suite, name))| {
+            let place = places.get(&(suite.as_raw(), name.as_raw()))?;
+            Some((id, *place))
         })
         .collect();
-    let raw = |id: &i64| {
-        let (suite, name) = name_of(id);
-        (suite.as_raw(), name.as_raw())
-    };
-    ids.sort_by(|a, b| raw(a).cmp(&raw(b)));
-    let index: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
     // The matrix: the runs, full or not, in which a universe test failed.
-    let mut passes = vec![0u64; ids.len()];
+    let mut passes = vec![0u64; universe.len()];
     let mut matrix: Vec<Row> = Vec::new();
     let mut green = 0;
     for (run, &full) in history.runs().iter().zip(&full) {
         let mut row = Row {
             full,
             failing: Vec::new(),
-            failed: vec![None; ids.len()],
+            failed: vec![None; universe.len()],
         };
-        // Whether a test `eligible` left out failed in the run.
+        // Whether a test that is not in the universe failed in the run.
         let mut left_out_failed = false;
         for r in run.results() {
             let failed = matches!(r.outcome(), Outcome::Failed | Outcome::Error);
             let Some(&i) = index.get(&r.test_id()) else {
-                if failed && !left_out_failed {
-                    let (suite, name) = name_of(&r.test_id());
-                    left_out_failed = !eligible(suite, name);
-                }
+                left_out_failed |= failed;
                 continue;
             };
             match r.outcome() {
@@ -229,13 +279,15 @@ pub fn analyse_among(
     // Result counts and the latest durations, newest first, over every run,
     // full or not: each result is a real run of its test. A skip
     // is not a run of the test, so it adds neither a count nor a duration.
-    let mut results = vec![0u64; ids.len()];
-    let mut latest: Vec<Vec<u64>> = vec![Vec::new(); ids.len()];
+    let mut results = vec![0u64; universe.len()];
+    let mut reported = vec![false; universe.len()];
+    let mut latest: Vec<Vec<u64>> = vec![Vec::new(); universe.len()];
     for run in history.runs().iter().rev() {
         for r in run.results() {
             let Some(&i) = index.get(&r.test_id()) else {
                 continue;
             };
+            reported[i] = true;
             if r.outcome() == Outcome::Skipped {
                 continue;
             }
@@ -254,44 +306,117 @@ pub fn analyse_among(
         .collect();
     let fallback = median_eighths(medians.iter().flatten().copied().collect()).unwrap_or(8);
 
-    let tests: Vec<TestInfo> = ids
+    let tests: Vec<TestInfo> = universe
         .iter()
         .enumerate()
-        .map(|(i, id)| {
-            let (suite, name) = name_of(id).clone();
-            TestInfo::new(
-                suite,
-                name,
-                medians[i].unwrap_or(fallback),
-                passes[i],
-                results[i],
-            )
+        .map(|(i, test)| {
+            let (suite, name) = (*test).clone();
+            if reported[i] {
+                TestInfo::new(
+                    suite,
+                    name,
+                    medians[i].unwrap_or(fallback),
+                    passes[i],
+                    results[i],
+                )
+            } else {
+                TestInfo::never_reported(suite, name, fallback)
+            }
         })
         .collect();
     let cover = greedy_cover(&tests, &matrix);
-    Some(Analysis::new(tests, cover, matrix.len() as u64, green))
+    let analysis = Analysis::new(tests, cover, matrix.len() as u64, green);
+    Some(if suite == newest_full {
+        analysis
+    } else {
+        analysis.with_suite_under(green_bar)
+    })
 }
 
-/// Whether each of `runs`, oldest first, is full. A run recorded as partial
-/// is never full, whatever its size. Of the rest, the first is full; after
-/// that a run is full when it has at least [`FULL_SHARE`] of the largest
-/// result count among the [`FULL_WINDOW`] full runs before it.
-fn full_runs(runs: &[StoredRun]) -> Vec<bool> {
-    // The result counts of the full runs so far.
-    let mut counts: Vec<u64> = Vec::new();
-    runs.iter()
-        .map(|run| {
-            let count = run.results().len() as u64;
-            let largest = counts.iter().rev().take(FULL_WINDOW).max();
-            let (num, den) = FULL_SHARE;
-            let full =
-                !run.partial() && largest.is_none_or(|&largest| count * den >= largest * num);
-            if full {
-                counts.push(count);
+/// Which runs are full, and which run's tests are the suite when no listing
+/// names it.
+///
+/// These are two questions with a bar each. Both bars are [`FULL_SHARE`] of
+/// the largest result count among the latest [`FULL_WINDOW`] runs that
+/// passed them, and they are the same until a suite shrinks by more than a
+/// tenth at once, and again from the next full run on.
+///
+/// - The *green bar* says which runs are full. Only runs that pass it move
+///   it, so short runs never lower it, however many there are.
+/// - The *size estimate* says how large the suite is. [`SHORT_RUNS`] runs in
+///   a row under it replace it: the largest of them is then the size to
+///   compare with.
+///
+/// A run over the size estimate and under the green bar is as large as the
+/// suite is taken to be, but it is not full: the same reports come from a
+/// suite that lost a test and from one that hangs in that test every night,
+/// so their number says nothing of whether the whole suite passed.
+struct Sizes {
+    /// Whether each run is full.
+    full: Vec<bool>,
+    /// The newest full run.
+    newest_full: usize,
+    /// The newest run that passed the size estimate: its tests are the
+    /// suite. Never older than `newest_full`.
+    suite: usize,
+    /// The fewest results a run must have to be full.
+    green_bar: u64,
+}
+
+/// Judge `runs`, oldest first. `None` when none is full.
+///
+/// A run recorded as partial is never full, whatever its size. Of the rest,
+/// the first is full. A partial run or one with no result ends a row of short
+/// runs, as it does not say how large the suite is.
+fn sizes(runs: &[StoredRun]) -> Option<Sizes> {
+    let (num, den) = FULL_SHARE;
+    let largest = |counts: &[u64]| counts.iter().rev().take(FULL_WINDOW).max().copied();
+    let passes = |count: u64, largest: u64| count * den >= largest * num;
+    // The result counts of the runs that passed each bar so far.
+    let (mut over_green, mut over_size): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+    // The short runs in a row so far: each one's place and result count.
+    let mut short: Vec<(usize, u64)> = Vec::new();
+    let mut full = vec![false; runs.len()];
+    let (mut newest_full, mut suite) = (None, None);
+    for (at, run) in runs.iter().enumerate() {
+        if run.partial() {
+            short.clear();
+            continue;
+        }
+        let count = run.results().len() as u64;
+        full[at] = largest(&over_green).is_none_or(|largest| passes(count, largest));
+        if full[at] {
+            over_green.push(count);
+            newest_full = Some(at);
+            let latest = over_green.len().saturating_sub(FULL_WINDOW);
+            over_size = over_green[latest..].to_vec();
+            suite = Some(at);
+            short.clear();
+        } else if largest(&over_size).is_some_and(|largest| passes(count, largest)) {
+            over_size.push(count);
+            suite = Some(at);
+            short.clear();
+        } else if count == 0 {
+            short.clear();
+        } else {
+            short.push((at, count));
+            if short.len() == SHORT_RUNS {
+                let most = short.iter().map(|&(_, count)| count).max().unwrap_or(0);
+                over_size.clear();
+                // One of the ten may itself have been cut short.
+                for (at, count) in short.drain(..).filter(|&(_, count)| passes(count, most)) {
+                    over_size.push(count);
+                    suite = Some(at);
+                }
             }
-            full
-        })
-        .collect()
+        }
+    }
+    Some(Sizes {
+        full,
+        newest_full: newest_full?,
+        suite: suite?,
+        green_bar: (largest(&over_green)? * num).div_ceil(den),
+    })
 }
 
 /// The median of `values`; the mean of the middle two for an even count.
@@ -700,9 +825,9 @@ pub enum Class {
 }
 
 /// The output lines: the first `rich` picks of the cover in pick order,
-/// then poor tests (every other universe test with at least `min_runs`
-/// results) by median duration, suite and name. The rest are new and not
-/// listed.
+/// then poor tests (every other universe test that a run has reported, with
+/// at least `min_runs` results) by median duration, suite and name. The
+/// rest are new and not listed.
 pub fn lines<'a>(
     analysis: &'a Analysis,
     estimator: &dyn Estimator,
@@ -739,7 +864,7 @@ pub fn lines<'a>(
         .tests()
         .iter()
         .zip(&is_rich)
-        .filter(|(t, &rich)| !rich && t.results() >= min_runs)
+        .filter(|(t, &rich)| !rich && t.is_reported() && t.results() >= min_runs)
         .map(|(t, _)| t)
         .collect();
     poor.sort_by(|a, b| {

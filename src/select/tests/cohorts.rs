@@ -393,7 +393,7 @@ fn a_hundred_runs_that_stop_at_mostly_different_failures_make_each_test_rich() {
 }
 
 /// The next number of a fixed sequence, below `limit`.
-fn draw(state: &mut u64, limit: usize) -> usize {
+pub(super) fn draw(state: &mut u64, limit: usize) -> usize {
     *state = state
         .wrapping_mul(6_364_136_223_846_793_005)
         .wrapping_add(1_442_695_040_888_963_407);

@@ -138,7 +138,7 @@ fn selects_from_every_source_by_default() {
     let h = history();
     // The vaelii run is the newest full run, so its tests are the universe;
     // it is the only run any of them failed in. fixtures at 0 ms covers it,
-    // leaving the 4 nextest runs, all green for this universe.
+    // leaving the 4 nextest runs, of which the 2 that did not fail are green.
     let out = h
         .select(&["--min-runs", "1", "--estimator", "empirical"])
         .success();
@@ -151,11 +151,11 @@ fn selects_from_every_source_by_default() {
          poor\t100.0\t100.0\twidgets.sprocket-test\tspins-under-load\n"
     );
     // With the default --min-runs of 120, every test here is new; the
-    // default estimator gives the Wilson lower bound for 4 of 4 green.
+    // default estimator gives the Wilson lower bound for 2 of 2 green.
     let out = h.select(&[]).success();
     assert_eq!(
         stdout(&out),
-        "rich\t100.0\t51.0\twidgets.flywheel-test\tfixtures\n"
+        "rich\t100.0\t34.2\twidgets.flywheel-test\tfixtures\n"
     );
 }
 
@@ -513,6 +513,57 @@ fn name_beats_insertion_order() {
 fn suite_beats_name() {
     let h = two_that_tie([("z", "A"), ("a", "B")]);
     assert_the_tie_goes_to(&h, "a\tB", "z\tA");
+}
+
+#[test]
+fn a_suite_taken_to_be_smaller_is_named_with_what_to_do() {
+    let case = |name: &str| format!("<testcase classname=\"s\" name=\"{name}\" time=\"0.005\"/>");
+    let report = |names: &[&str]| {
+        let cases: String = names.iter().map(|name| case(name)).collect();
+        format!("<testsuites><testsuite name=\"run\">{cases}</testsuite></testsuites>")
+    };
+    let names = |out: &assert_cmd::assert::Assert| -> Vec<String> {
+        stdout(out)
+            .lines()
+            .map(|line| line.rsplit('\t').next().unwrap().to_owned())
+            .collect()
+    };
+    let mut h = History::new();
+    for _ in 0..3 {
+        h.ingest(&report(&["a", "b", "c"]), "ci");
+    }
+    for _ in 0..9 {
+        h.ingest(&report(&["a", "b"]), "ci");
+    }
+    let out = h.select(&["--min-runs", "1"]).success();
+    assert_eq!(names(&out), ["a", "b", "c"]);
+    assert_eq!(stderr(&out), "");
+    h.ingest(&report(&["a", "b"]), "ci");
+    let out = h.select(&["--min-runs", "1"]).success();
+    assert_eq!(names(&out), ["a", "b"]);
+    assert_eq!(
+        stderr(&out),
+        "greenshift: the suite looks smaller than in its last full run: the latest runs have fewer \
+         than 3 results, so none of them counts as green and there are still 3 green full runs. If \
+         those runs were of only some of the tests, one run of them all puts this right. If a test \
+         stopped reporting, fix that. If the suite is smaller for good, record its runs under a new \
+         --source and select from that one, which counts green runs from zero\n"
+    );
+    // What it says to do: runs of the smaller suite count there.
+    for _ in 0..4 {
+        h.ingest(&report(&["a", "b"]), "smaller");
+    }
+    let out = h
+        .select(&["--min-runs", "1", "--source", "smaller"])
+        .success();
+    assert_eq!(names(&out), ["a", "b"]);
+    assert_eq!(stderr(&out), "");
+    // Four green runs: 4 / (4 + 1.96^2).
+    assert!(
+        stdout(&out).starts_with("poor\t100.0\t51.0\t"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]

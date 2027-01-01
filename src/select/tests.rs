@@ -2,6 +2,8 @@ use super::*;
 
 mod cohorts;
 mod extremes;
+mod listing;
+mod shrunk;
 
 /// `p` as the percentage `select` prints.
 fn pct(p: f64) -> String {
@@ -396,12 +398,12 @@ fn the_universe_is_the_newest_full_run() {
     ]);
     let lines = out(&store, 0);
     assert!(lines.iter().any(|l| l.ends_with("\ts\tnew")), "{lines:?}");
-    // old is not in the universe, so its failure makes no row: run 1 is
-    // green.
+    // old is not in the universe, so its failure makes no row. Run 1 failed
+    // all the same, so it is not green.
     assert!(!lines.iter().any(|l| l.contains("old")), "{lines:?}");
     assert_eq!(rich(&lines), Vec::<&str>::new());
     let a = analysis(&store, &[]).unwrap();
-    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 2, 11));
+    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 1, 11));
 }
 
 #[test]
@@ -506,17 +508,16 @@ fn a_run_failing_only_tests_left_out_is_not_green() {
 }
 
 #[test]
-fn every_test_eligible_still_counts_a_run_failing_only_gone_tests_green() {
+fn a_run_failing_only_a_gone_test_is_not_green_with_every_test_eligible() {
     // `old` fails in the first run but is not in the newest full run, so
-    // it is outside the universe; with no test left out, that run is
-    // green, as select has always counted it.
+    // it is outside the universe. The run failed, so it is not green.
     let store = store_of(&[
         with(fillers(10), &[t("old", F, 10)]),
         with(fillers(10), &[t("b", P, 10)]),
     ]);
     let history = store.history(&[]).unwrap();
     let a = analyse(&history).unwrap();
-    assert_eq!((a.rows(), a.green()), (0, 2));
+    assert_eq!((a.rows(), a.green()), (0, 1));
     assert_eq!(analyse_among(&history, |_, _| true), Some(a));
 }
 
