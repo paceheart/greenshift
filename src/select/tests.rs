@@ -1,5 +1,8 @@
 use super::*;
 
+mod cohorts;
+mod extremes;
+
 /// `p` as the percentage `select` prints.
 fn pct(p: f64) -> String {
     format!("{:.1}", 100.0 * p)

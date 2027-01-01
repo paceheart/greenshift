@@ -5,10 +5,12 @@
 //! ([`lines`]) are separate steps over those numbers.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
+mod misses;
 mod payload;
+pub use misses::{Doubt, Misses};
 pub use payload::{Analysis, Line, Lines, Pick, Split, TestInfo, Unreached};
 
 use crate::junit::Outcome;
@@ -23,6 +25,10 @@ const FULL_SHARE: (u64, u64) = (9, 10);
 /// How many of the latest full runs a run is compared with.
 const FULL_WINDOW: usize = 3;
 
+/// A row missed for certain, in the whole numbers chances of missing a row
+/// are added up and compared in.
+const WHOLE: u64 = 1 << 32;
+
 /// How many of a test's latest durations its median is taken over.
 const MEDIAN_OF: usize = 5;
 
@@ -30,14 +36,15 @@ const MEDIAN_OF: usize = 5;
 pub trait Estimator {
     /// `green` is the number of full runs in which no universe test failed;
     /// `rows_left` the number of matrix rows (failing full and partial runs)
-    /// that none of the tests so far fails in. Returns a probability in
-    /// `[0, 1]`.
+    /// that the tests so far miss. Returns a
+    /// probability in `[0, 1]`. When that number is in doubt,
+    /// [`cover_confidences`] averages this over it.
     fn p_green(&self, green: u64, rows_left: u64) -> f64;
 }
 
 /// The lower bound of the Wilson score interval for the share of green runs
-/// among the `n = green + rows_left` runs in which none of the tests so far
-/// failed, with `z` = [`Wilson::Z`]:
+/// among the `n = green + rows_left` runs that the tests so far miss,
+/// with `z` = [`Wilson::Z`]:
 ///
 /// ```text
 /// p = green / n
@@ -68,7 +75,7 @@ impl Estimator for Wilson {
 }
 
 /// `green / (green + rows_left)`: the share of green runs among the green
-/// runs and rows in which none of the tests so far failed. With no such run
+/// runs and rows that the tests so far miss. With no such run
 /// at all (no green run and no row left) nothing in history contradicts a
 /// green suite, so it is 1.
 #[derive(Debug, Clone, Copy, Default)]
@@ -115,13 +122,14 @@ pub fn analyse(history: &History) -> Option<Analysis> {
 /// A failure in a run recorded as partial counts: the run is a matrix row
 /// when a universe test failed in it. A pass in one does not count towards
 /// [`TestInfo::passes`], and a partial run is never green, as the tests it
-/// leaves out may have failed.
+/// leaves out may have failed. What a pick that such a run
+/// did not reach says of it is [`Cover`]'s to say.
 pub fn analyse_among(
     history: &History,
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
 ) -> Option<Analysis> {
     let full = full_runs(history.runs());
-    let newest = full.last()?;
+    let (newest, _) = history.runs().iter().zip(&full).rfind(|(_, &full)| full)?;
 
     // The universe, by suite and name; `index` maps a test id into it.
     let no_name = (Tainted::default(), Tainted::default());
@@ -142,13 +150,19 @@ pub fn analyse_among(
     ids.sort_by(|a, b| raw(a).cmp(&raw(b)));
     let index: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
-    // The matrix: for each failing full or partial run, the universe tests
-    // failing in it.
+    // The matrix: the full and partial runs in which a universe test failed.
     let mut passes = vec![0u64; ids.len()];
-    let mut matrix: Vec<Vec<usize>> = Vec::new();
+    let mut matrix: Vec<Row> = Vec::new();
     let mut green = 0;
-    for run in &full {
-        let mut failing = Vec::new();
+    for (run, &full) in history.runs().iter().zip(&full) {
+        if !full && !run.partial() {
+            continue;
+        }
+        let mut row = Row {
+            full,
+            failing: Vec::new(),
+            failed: vec![None; ids.len()],
+        };
         // Whether a test `eligible` left out failed in the run.
         let mut left_out_failed = false;
         for r in run.results() {
@@ -161,26 +175,24 @@ pub fn analyse_among(
                 continue;
             };
             match r.outcome() {
-                Outcome::Passed => passes[i] += 1,
-                Outcome::Failed | Outcome::Error => failing.push(i),
+                Outcome::Passed => {
+                    row.failed[i] = Some(false);
+                    if full {
+                        passes[i] += 1;
+                    }
+                }
+                Outcome::Failed | Outcome::Error => {
+                    row.failed[i] = Some(true);
+                    row.failing.push(i);
+                }
                 Outcome::Skipped => {}
             }
         }
-        if !failing.is_empty() {
-            matrix.push(failing);
-        } else if !left_out_failed {
+        if !row.failing.is_empty() {
+            row.failing.sort_unstable();
+            matrix.push(row);
+        } else if full && !left_out_failed {
             green += 1;
-        }
-    }
-    for run in history.runs().iter().filter(|run| run.partial()) {
-        let failing: Vec<usize> = run
-            .results()
-            .iter()
-            .filter(|r| matches!(r.outcome(), Outcome::Failed | Outcome::Error))
-            .filter_map(|r| index.get(&r.test_id()).copied())
-            .collect();
-        if !failing.is_empty() {
-            matrix.push(failing);
         }
     }
 
@@ -230,26 +242,26 @@ pub fn analyse_among(
     Some(Analysis::new(tests, cover, matrix.len() as u64, green))
 }
 
-/// The full runs among `runs`, oldest first. A run recorded as partial is
-/// never full, whatever its size. Of the rest, the first is full; after
+/// Whether each of `runs`, oldest first, is full. A run recorded as partial
+/// is never full, whatever its size. Of the rest, the first is full; after
 /// that a run is full when it has at least [`FULL_SHARE`] of the largest
 /// result count among the [`FULL_WINDOW`] full runs before it.
-fn full_runs(runs: &[StoredRun]) -> Vec<&StoredRun> {
-    let mut full: Vec<&StoredRun> = Vec::new();
-    for run in runs.iter().filter(|run| !run.partial()) {
-        let count = run.results().len() as u64;
-        let largest = full
-            .iter()
-            .rev()
-            .take(FULL_WINDOW)
-            .map(|r| r.results().len() as u64)
-            .max();
-        let (num, den) = FULL_SHARE;
-        if largest.is_none_or(|largest| count * den >= largest * num) {
-            full.push(run);
-        }
-    }
-    full
+fn full_runs(runs: &[StoredRun]) -> Vec<bool> {
+    // The result counts of the full runs so far.
+    let mut counts: Vec<u64> = Vec::new();
+    runs.iter()
+        .map(|run| {
+            let count = run.results().len() as u64;
+            let largest = counts.iter().rev().take(FULL_WINDOW).max();
+            let (num, den) = FULL_SHARE;
+            let full =
+                !run.partial() && largest.is_none_or(|&largest| count * den >= largest * num);
+            if full {
+                counts.push(count);
+            }
+            full
+        })
+        .collect()
 }
 
 /// The median of `values`; the mean of the middle two for an even count.
@@ -269,48 +281,255 @@ fn median_eighths(mut values: Vec<u128>) -> Option<u128> {
     })
 }
 
-/// Pick universe tests until every row of `matrix` has a picked test
-/// failing in it; see [`better`] for which comes first.
-fn greedy_cover(tests: &[TestInfo], matrix: &[Vec<usize>]) -> Vec<Pick> {
-    let mut rows_of: Vec<Vec<usize>> = vec![Vec::new(); tests.len()];
-    for (row, failing) in matrix.iter().enumerate() {
-        for &t in failing {
-            rows_of[t].push(row);
+/// A matrix row: a run in which a universe test failed.
+#[derive(Clone)]
+struct Row {
+    /// Whether the run is full.
+    full: bool,
+    /// The universe tests failing in it, in the universe's order.
+    failing: Vec<usize>,
+    /// For each universe test, whether it failed or passed; `None` when it
+    /// did not run, which a skipped test did not.
+    failed: Vec<Option<bool>>,
+}
+
+/// How a test did in the rows in which another failed and it ran: it failed
+/// in `caught` of the `ran`.
+#[derive(Debug, Clone, Copy)]
+struct Beside {
+    caught: u64,
+    ran: u64,
+}
+
+impl Beside {
+    /// The chance that the test fails where the other does: the mean of
+    /// Beta(caught, ran - caught + 2). One never seen to, whether it passed
+    /// or never ran, gets no credit: there is no such distribution then.
+    fn chance(self) -> f64 {
+        if self.caught == 0 {
+            return 0.0;
+        }
+        self.caught as f64 / (self.ran as f64 + 2.0)
+    }
+}
+
+/// A pick standing in for the failures of an unfinished run that did not
+/// reach it.
+#[derive(Debug, Clone, Copy)]
+struct StandIn {
+    test: usize,
+    /// The chance that it would have failed there.
+    chance: f64,
+    /// The chance that nothing that passed there rules it out.
+    stands: f64,
+}
+
+/// What the picks so far say of each matrix row.
+///
+/// - A pick that failed in the row's run catches it, for certain.
+/// - A full run in which no pick failed is missed, for certain: a test it
+///   does not hold was not in the suite, so it could not have caught it.
+/// - An unfinished run in which no pick failed may have stopped before one
+///   that would have. Each pick that did not run there *stands in*: for each
+///   test that failed there it has a chance of failing too, by how often it
+///   did when both ran ([`Beside::chance`]), and its chance for the row is
+///   the mean of those, less what the tests that passed there say against it
+///   ([`Cover::stands`]). The row is caught with the chance of its best
+///   stand-in. With none that has a chance, it is missed for certain.
+///
+/// Rows with one failing test, the same one, and the same best stand-in
+/// share one unknown rate of missing ([`Doubt::shared`]). All else is taken
+/// to be independent, though it is not quite: pairs can have a test in
+/// common, and so can rows with several failing tests, for which there is no
+/// one rate to share.
+struct Cover<'a> {
+    matrix: &'a [Row],
+    /// The rows each test fails in.
+    rows_of: Vec<Vec<usize>>,
+    /// For each row, whether a pick failed in it, and if not the best
+    /// stand-in so far.
+    rows: Vec<Caught>,
+    /// The chance that each row is missed, in parts of [`WHOLE`].
+    missed: Vec<u64>,
+    /// For each test, `missed` summed over the rows it fails in: how many
+    /// failures it is expected to newly catch.
+    catches: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Caught {
+    Yes,
+    Perhaps(StandIn),
+    No,
+}
+
+impl<'a> Cover<'a> {
+    fn new(tests: usize, matrix: &'a [Row]) -> Self {
+        let mut rows_of = vec![Vec::new(); tests];
+        for (i, row) in matrix.iter().enumerate() {
+            for &t in &row.failing {
+                rows_of[t].push(i);
+            }
+        }
+        Self {
+            matrix,
+            rows: vec![Caught::No; matrix.len()],
+            missed: vec![WHOLE; matrix.len()],
+            catches: rows_of
+                .iter()
+                .map(|rows| WHOLE * rows.len() as u64)
+                .collect(),
+            rows_of,
         }
     }
-    // Failures in the rows still left.
-    let mut fails: Vec<u64> = rows_of.iter().map(|rows| rows.len() as u64).collect();
-    let mut left = vec![true; matrix.len()];
-    let mut rows_left = matrix.len() as u64;
-    let mut picked = vec![false; tests.len()];
-    let mut cover = Vec::new();
-    while rows_left > 0 {
-        let best = (0..tests.len())
-            .filter(|&t| !picked[t] && fails[t] > 0)
-            .min_by(|&a, &b| better(tests, &fails, a, b))
-            .expect("every row left has a failing test that is not picked");
-        picked[best] = true;
-        for &row in &rows_of[best] {
-            if std::mem::replace(&mut left[row], false) {
-                rows_left -= 1;
-                for &t in &matrix[row] {
-                    fails[t] -= 1;
+
+    /// Whether every row has a pick that failed in it.
+    fn is_done(&self) -> bool {
+        self.rows.iter().all(|row| matches!(row, Caught::Yes))
+    }
+
+    /// How `test` did in the rows in which `other` failed.
+    fn beside(&self, test: usize, other: usize) -> Beside {
+        let mut beside = Beside { caught: 0, ran: 0 };
+        for &row in &self.rows_of[other] {
+            if let Some(failed) = self.matrix[row].failed[test] {
+                beside.ran += 1;
+                beside.caught += u64::from(failed);
+            }
+        }
+        beside
+    }
+
+    /// The chance that a pick is not ruled out by what passed in `row`. Each
+    /// of `companions` is a test and its chance of failing where the pick
+    /// does: the likelier that is, the more its passing says that the pick
+    /// would have passed too. The likeliest of them decides.
+    fn stands(row: &Row, companions: &[(usize, f64)]) -> f64 {
+        let passed = companions
+            .iter()
+            .filter(|(t, _)| row.failed[*t] == Some(false));
+        1.0 - passed.map(|&(_, chance)| chance).fold(0.0, f64::max)
+    }
+
+    fn pick(&mut self, pick: usize) {
+        let companions: Vec<(usize, f64)> = (0..self.rows_of.len())
+            .map(|t| (t, self.beside(t, pick).chance()))
+            .filter(|&(_, chance)| chance > 0.0)
+            .collect();
+        // The chance that the pick fails beside each failing test, once it
+        // is asked for.
+        let mut chances: HashMap<usize, f64> = HashMap::new();
+        for (i, row) in self.matrix.iter().enumerate() {
+            let old = self.rows[i];
+            let new = match (old, row.failed[pick]) {
+                (Caught::Yes, _) | (_, Some(true)) => Caught::Yes,
+                (_, Some(false)) => old,
+                (_, None) if row.full => old,
+                (_, None) => {
+                    let beside_each = row.failing.iter().map(|&failing| {
+                        *chances
+                            .entry(failing)
+                            .or_insert_with(|| self.beside(pick, failing).chance())
+                    });
+                    let mean = beside_each.sum::<f64>() / row.failing.len() as f64;
+                    let stands = Self::stands(row, &companions);
+                    let new = StandIn {
+                        test: pick,
+                        chance: mean * stands,
+                        stands,
+                    };
+                    // Of equals, the first of the universe, so that it does
+                    // not matter in which order they are picked.
+                    let better = match old {
+                        Caught::Perhaps(old) => {
+                            new.chance > old.chance
+                                || new.chance == old.chance && new.test < old.test
+                        }
+                        _ => new.chance > 0.0,
+                    };
+                    if better {
+                        Caught::Perhaps(new)
+                    } else {
+                        old
+                    }
+                }
+            };
+            self.rows[i] = new;
+            let missed = match new {
+                Caught::Yes => 0,
+                Caught::Perhaps(by) => ((1.0 - by.chance) * WHOLE as f64).round() as u64,
+                Caught::No => WHOLE,
+            };
+            let newly = self.missed[i] - missed;
+            self.missed[i] = missed;
+            if newly > 0 {
+                for &t in &row.failing {
+                    self.catches[t] -= newly;
                 }
             }
         }
-        cover.push(Pick::new(best, rows_left));
+    }
+
+    /// How many rows the picks so far miss.
+    fn misses(&self) -> Misses {
+        let mut certain = 0;
+        // By stand-in and failing test; these and the chances are then in an
+        // order that that of the runs does not change.
+        let mut shared: BTreeMap<(usize, usize), Vec<f64>> = BTreeMap::new();
+        let mut alone = Vec::new();
+        for (row, caught) in self.matrix.iter().zip(&self.rows) {
+            match (caught, &row.failing[..]) {
+                (Caught::Yes, _) => {}
+                (Caught::No, _) => certain += 1,
+                (Caught::Perhaps(by), &[failing]) => {
+                    shared
+                        .entry((by.test, failing))
+                        .or_default()
+                        .push(by.stands);
+                }
+                (Caught::Perhaps(by), _) => alone.push(by.chance),
+            }
+        }
+        alone.sort_by(f64::total_cmp);
+        let shared = shared.into_iter().map(|((test, failing), stands)| {
+            let beside = self.beside(test, failing);
+            Doubt::shared(beside.caught, beside.ran, stands)
+        });
+        Misses::new(certain, shared.chain(alone.into_iter().map(Doubt::alone)))
+    }
+}
+
+/// Pick universe tests until every row of `matrix` has a picked test
+/// failing in it; see [`better`] for which comes first, and [`Cover`] for
+/// what is known in between. A pick stays when later ones catch all its
+/// rows, as it was the best test to run at its place in the order.
+fn greedy_cover(tests: &[TestInfo], matrix: &[Row]) -> Vec<Pick> {
+    let mut so_far = Cover::new(tests.len(), matrix);
+    let mut cover = Vec::new();
+    while !so_far.is_done() {
+        // A test already picked catches nothing new.
+        let best = (0..tests.len())
+            .filter(|&t| so_far.catches[t] > 0)
+            .min_by(|&a, &b| better(tests, &so_far.catches, a, b))
+            .expect("every row left has a failing test that is not picked");
+        so_far.pick(best);
+        cover.push(Pick::new(best, so_far.misses()));
     }
     cover
 }
 
 /// `Less` when test `a` is to be picked before `b`: the higher failure
-/// chance per second, f / (f + p) / median, where f is its failures in the
-/// rows left and p its passes in full runs; then the shorter median, then
-/// suite, then name. Chances are compared exactly, by cross-multiplying.
-fn better(tests: &[TestInfo], fails: &[u64], a: usize, b: usize) -> Ordering {
+/// chance per second, f / (f + p) / median, where f is the failures it is
+/// expected to newly catch ([`Cover::catches`]) and p its passes in full
+/// runs; then the shorter median, then suite, then name. Chances are
+/// compared exactly, by cross-multiplying. The only rounding is of the
+/// chance that a row is missed, to parts of [`WHOLE`], so the sums do not
+/// depend on the order of the runs.
+fn better(tests: &[TestInfo], catches: &[u64], a: usize, b: usize) -> Ordering {
     let (ta, tb) = (&tests[a], &tests[b]);
-    let (fa, fb) = (u128::from(fails[a]), u128::from(fails[b]));
-    let (ra, rb) = (fa + u128::from(ta.passes()), fb + u128::from(tb.passes()));
+    let (fa, fb) = (u128::from(catches[a]), u128::from(catches[b]));
+    let passes = |t: &TestInfo| u128::from(WHOLE) * u128::from(t.passes());
+    let (ra, rb) = (fa + passes(ta), fb + passes(tb));
     // a's chance is fa / (ra * ma), b's is fb / (rb * mb).
     let lhs = fa
         .checked_mul(rb)
@@ -333,10 +552,11 @@ fn better(tests: &[TestInfo], fails: &[u64], a: usize, b: usize) -> Ordering {
 }
 
 /// The coverage after each pick of the cover, as a percentage of the
-/// matrix rows. It is exactly 100 only once no row is left, however close
-/// to it a pick before comes.
+/// matrix rows: those expected to be caught, as [`Cover`] has it. It is
+/// exactly 100 only once no row can be missed, however close to it a pick
+/// before comes.
 pub fn cover_coverages(analysis: &Analysis) -> Vec<f64> {
-    let rows = analysis.rows();
+    let rows = analysis.rows() as f64;
     analysis
         .cover()
         .iter()
@@ -344,20 +564,28 @@ pub fn cover_coverages(analysis: &Analysis) -> Vec<f64> {
             if pick.rows_left() == 0 {
                 100.0
             } else {
-                let caught = 100.0 * (rows - pick.rows_left()) as f64 / rows as f64;
+                let caught = 100.0 * (rows - pick.misses().expected()) / rows;
                 caught.min(100f64.next_down())
             }
         })
         .collect()
 }
 
-/// The confidence after each pick of the cover, as a percentage.
+/// The confidence after each pick of the cover, as a percentage: what
+/// `estimator` makes of each number of rows the picks may miss, averaged by
+/// how likely that number is. What a pick adds to it is what the pick is
+/// worth.
 pub fn cover_confidences(analysis: &Analysis, estimator: &dyn Estimator) -> Vec<f64> {
     analysis
         .cover()
         .iter()
-        .map(|pick| 100.0 * estimator.p_green(analysis.green(), pick.rows_left()))
+        .map(|pick| 100.0 * mean_confidence(analysis.green(), pick.misses(), estimator))
         .collect()
+}
+
+fn mean_confidence(green: u64, misses: &Misses, estimator: &dyn Estimator) -> f64 {
+    // The weights add up to 1 but for rounding.
+    misses.mean(|rows| estimator.p_green(green, rows)).min(1.0)
 }
 
 /// A number a split can be decided on.
@@ -469,7 +697,7 @@ pub fn lines<'a>(
             } else {
                 coverage
             };
-            let confidence = 100.0 * estimator.p_green(analysis.green(), pick.rows_left());
+            let confidence = 100.0 * mean_confidence(analysis.green(), pick.misses(), estimator);
             line(
                 Class::Rich,
                 coverage,

@@ -246,12 +246,25 @@ on record, and *poor* tests, which can run after them:
   *green*. A partial run is never green. A run that is too short to be
   full and is not recorded as partial is neither a row nor green.
 - **Rich.** Tests are picked one at a time, highest failure chance per
-  second first: f / (f + p) / median, where f is the test's failures in the
-  rows not yet covered and p its passes in every full run. Ties go to the
-  shorter median, then suite, then name, in byte order. Every row the pick
-  fails in is then covered. Picking stops when no row is left, so the rich
-  tests together fail in every row; a test that fails in no row left is
-  never picked.
+  second first: f / (f + p) / median, where f is the failures the test is
+  expected to newly catch (its rows, each counted by the chance that the
+  picks so far miss it) and p its passes in every full run. Ties go to the
+  shorter median, then suite, then name, in byte order. Picking stops when
+  every row has a pick that failed in it, so the picked tests together fail
+  in every row; a test that fails in no row left is never picked. How much of
+  that order is rich is up to `--coverage` and `--confidence`, below.
+- **Missed rows.** A row in which a pick failed is caught, and a full run in
+  which none did is missed. A partial run may have stopped before a pick
+  that would have failed in it, so there it is a matter of chance. Say test e
+  failed in it and pick x did not run (or was skipped). Of the n runs in
+  which e failed and x ran, x failed in k: x would have failed here with a
+  chance of k / (n + 2), and with none when k is 0. Where several tests
+  failed, x has the mean of its chances. A test u that passed in the partial
+  run speaks against x: its own chance of failing where x does is taken off,
+  as x × (1 - u), for the likeliest such u. The row is caught with the chance
+  of the best pick. So a slow test that fails only together with a fast one
+  adds little, and is rich only when nearly all there is to know is asked
+  for.
 - **Poor.** Every other universe test with at least `--min-runs` results
   (default 120) that passed, failed or errored, in any run read; skips do
   not count. The rest are *new* and not listed.
@@ -267,13 +280,17 @@ class	coverage	confidence	suite	name
 ```
 
 - `class`: `rich` or `poor`.
-- `coverage`: the percentage of rows covered once this test and every line
-  before it pass, to one decimal. It reads `100.0` only when no row is left,
-  and on every poor line.
+- `coverage`: the percentage of rows that this test and every line before it
+  are expected to catch, to one decimal. It reads `100.0` only when every row
+  has a test among them that failed in it, and on every poor line.
 - `confidence`: an estimate, as a percentage to one decimal, of how likely
   the whole suite is to be green once this test and every line before it
-  pass, from the number of green full runs G and the rows left R: of the
-  G + R runs in which none of those tests failed, G were green. By default
+  pass, from the number of green full runs G and the rows they miss R: of the
+  G + R runs in which none of those tests failed, G were green. Where R is a
+  matter of chance, it is the average of the estimate over each R, by how
+  likely that R is. Partial runs in which the same one test failed, with the
+  same best pick, share one unknown chance, so they tend to be missed
+  together; other runs are taken to be independent. By default
   (`--estimator wilson`) the estimate is the lower end of the Wilson score
   interval for that share, with z = 1.96: a cautious figure that stays low
   while there are few runs to go on, and is 0 when none of them was green.
@@ -286,7 +303,9 @@ By default rich is every picked test. `--coverage N` and `--confidence N`
 (percentages from 0 to 100) end rich early, at the first picked test whose
 coverage or confidence is at least N; the rest of the picked tests are then
 treated like any other non-rich test: poor with enough results, otherwise
-new. With neither flag, rich behaves as with `--coverage 100`. With both,
+new. With neither flag, rich behaves as with `--coverage 100`, which leaves
+nothing to chance; a `--confidence` a little under the highest your history
+allows leaves out the tests that only repeat what a faster one says. With both,
 rich ends at the first test where both hold, so it is never shorter than
 either flag alone would make it. If a threshold is never reached, rich is
 all the picked tests and stderr names the threshold and the highest value

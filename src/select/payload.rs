@@ -1,5 +1,5 @@
 //! Completed selector values, separate from mutable algorithm working state.
-use super::{Class, Measure};
+use super::{Class, Measure, Misses};
 use crate::tainted::Tainted;
 use std::fmt;
 
@@ -21,15 +21,15 @@ impl TestInfo {
 }
 
 /// One step of the greedy cover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Pick {
     test: usize,
-    rows_left: u64,
+    misses: Misses,
 }
 
 /// Everything [`super::lines`] needs, computed from history before anything is
 /// decided.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
     tests: Vec<TestInfo>,
     cover: Vec<Pick>,
@@ -139,16 +139,22 @@ impl TestInfo {
     }
 }
 impl Pick {
-    pub fn new(test: usize, rows_left: u64) -> Self {
-        Self { test, rows_left }
+    pub fn new(test: usize, misses: Misses) -> Self {
+        Self { test, misses }
     }
     /// Index into [`Analysis::tests`].
     pub fn test(&self) -> usize {
         self.test
     }
-    /// Matrix rows that no test picked so far, this one included, fails in.
+    /// How many matrix rows the tests picked so far, this one included,
+    /// miss.
+    pub fn misses(&self) -> &Misses {
+        &self.misses
+    }
+    /// Matrix rows that none of the tests picked so far, this one included,
+    /// was seen to fail in: the most that they may miss.
     pub fn rows_left(&self) -> u64 {
-        self.rows_left
+        self.misses.at_most()
     }
 }
 impl Analysis {
@@ -230,13 +236,13 @@ impl<'a> Line<'a> {
     pub fn class(&self) -> Class {
         self.class
     }
-    /// Percentage of the matrix rows caught once this test and every line
+    /// Percentage of the matrix rows expected to be caught once this test and every line
     /// before it pass.
     pub fn coverage(&self) -> f64 {
         self.coverage
     }
-    /// [`super::Estimator::p_green`] once this test and every line before it pass,
-    /// as a percentage.
+    /// [`super::cover_confidences`] once this test and every line before it
+    /// pass, a percentage.
     pub fn confidence(&self) -> f64 {
         self.confidence
     }
