@@ -95,7 +95,8 @@ pub use payload::{BinaryIds, Listing};
 
 /// A `cargo nextest list --message-format json` listing, full
 /// (`rust-suites`) or `--list-type binaries-only` (`rust-binaries`):
-/// each entry's `binary-id` and, when it has them, its `testcases`.
+/// each entry's `binary-id` and, when it has them, the `testcases` that can
+/// run.
 pub fn listing(json: &str) -> Result<Listing, InventoryError> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| InventoryError(err.to_string()))?;
@@ -118,9 +119,19 @@ pub fn listing(json: &str) -> Result<Listing, InventoryError> {
             let cases = cases
                 .as_object()
                 .ok_or_else(|| InventoryError("testcases are not an object".to_owned()))?;
-            listing
-                .tests
-                .insert(id.to_owned(), cases.keys().cloned().collect());
+            // A testcase that the listing's filters, or its being ignored,
+            // leave out is a `mismatch`: a run does not reach it.
+            let can_run = |case: &serde_json::Value| {
+                case.pointer("/filter-match/status")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("mismatch")
+            };
+            let names = cases
+                .iter()
+                .filter(|(_, case)| can_run(case))
+                .map(|(name, _)| name.clone())
+                .collect();
+            listing.tests.insert(id.to_owned(), names);
         }
         listing.binaries.insert(id.to_owned());
     }

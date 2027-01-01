@@ -634,6 +634,76 @@ fn a_full_listing_adds_the_tests_the_newest_full_run_lacks() {
     );
 }
 
+/// A test's suite, name, whether it failed, and its seconds.
+type Case<'a> = (&'a str, &'a str, bool, &'a str);
+
+/// The filterset `class` gets from `listing` and a store of `runs`, each its
+/// cases and whether it is partial.
+fn filter_after(runs: &[(Vec<Case<'_>>, bool)], listing: &str, class: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    for (i, (cases, partial)) in runs.iter().enumerate() {
+        let cases: String = cases
+            .iter()
+            .map(|(suite, name, failed, time)| {
+                let suite = if suite.is_empty() {
+                    String::new()
+                } else {
+                    format!(" classname=\"{suite}\"")
+                };
+                let body = if *failed { "<failure/>" } else { "" };
+                format!("<testcase{suite} name=\"{name}\" time=\"{time}\">{body}</testcase>")
+            })
+            .collect();
+        let file = dir.path().join(format!("run{i}.xml"));
+        let xml = format!("<testsuites><testsuite name=\"\">{cases}</testsuite></testsuites>");
+        std::fs::write(&file, xml).unwrap();
+        let mut ingest = greenshift();
+        ingest.arg("ingest").arg("--db").arg(&db);
+        ingest.args(["--commit", &format!("{i:07x}")]);
+        if *partial {
+            ingest.arg("--partial");
+        }
+        ingest.arg(&file).assert().success();
+    }
+    let out = greenshift()
+        .arg("nextest-filter")
+        .arg("--db")
+        .arg(&db)
+        .args(["--inventory", "-", "--min-runs", "1", class])
+        .write_stdin(listing)
+        .assert()
+        .success();
+    String::from_utf8(out.get_output().stdout.clone()).unwrap()
+}
+
+#[test]
+fn a_listed_test_that_cannot_run_is_not_picked_for_one_that_can() {
+    // A and B failed together and B is the quicker, but B is ignored now.
+    let listing = |b: &str| {
+        format!(
+            r#"{{"rust-suites":{{"s":{{"binary-id":"s","status":"listed","testcases":{{
+            "A":{{"ignored":false,"filter-match":{{"status":"matches"}}}},
+            "B":{b}}}}}}}}}"#
+        )
+    };
+    let runs = [
+        (vec![("s", "A", false, "1.0")], false),
+        (
+            vec![("s", "A", true, "1.0"), ("s", "B", true, "0.001")],
+            true,
+        ),
+    ];
+    let ignored = r#"{"ignored":true,"filter-match":{"status":"mismatch","reason":"ignored"}}"#;
+    assert_eq!(filter_after(&runs, &listing(ignored), "--poor"), "none()\n");
+    // While B can run, it is the pick, and A can wait.
+    let runnable = r#"{"ignored":false,"filter-match":{"status":"matches"}}"#;
+    assert_eq!(
+        filter_after(&runs, &listing(runnable), "--poor"),
+        "(binary_id(=s) & test(=A))\n"
+    );
+}
+
 #[test]
 fn the_inventory_can_come_from_stdin() {
     let mut p = Project::new();

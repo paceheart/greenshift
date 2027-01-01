@@ -52,8 +52,9 @@ impl Listing {
     pub fn binaries(&self) -> &BinaryIds {
         &self.binaries
     }
-    /// The test names of each binary whose tests the listing gives: the
-    /// `testcases` of a full listing's `listed` binaries. A binaries-only
+    /// The names of the tests that can run in each binary whose tests the
+    /// listing gives: the `testcases` of a full listing's `listed` binaries,
+    /// but for those marked `mismatch`, as an ignored test is. A binaries-only
     /// listing, or a binary a full listing skipped, names no tests.
     pub fn tests(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.tests
