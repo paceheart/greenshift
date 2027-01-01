@@ -29,14 +29,15 @@ const MEDIAN_OF: usize = 5;
 /// Estimates P(suite green | the tests so far passed).
 pub trait Estimator {
     /// `green` is the number of full runs in which no universe test failed;
-    /// `rows_left` the number of matrix rows (failing full runs) that none
-    /// of the tests so far fails in. Returns a probability in `[0, 1]`.
+    /// `rows_left` the number of matrix rows (failing full and partial runs)
+    /// that none of the tests so far fails in. Returns a probability in
+    /// `[0, 1]`.
     fn p_green(&self, green: u64, rows_left: u64) -> f64;
 }
 
 /// The lower bound of the Wilson score interval for the share of green runs
-/// among the `n = green + rows_left` runs in which the tests so far passed,
-/// with `z` = [`Wilson::Z`]:
+/// among the `n = green + rows_left` runs in which none of the tests so far
+/// failed, with `z` = [`Wilson::Z`]:
 ///
 /// ```text
 /// p = green / n
@@ -66,10 +67,10 @@ impl Estimator for Wilson {
     }
 }
 
-/// `green / (green + rows_left)`: the share of history runs in which the
-/// tests so far passed that were green. With no such run at all (no green
-/// run and no row left) nothing in history contradicts a green suite, so
-/// it is 1.
+/// `green / (green + rows_left)`: the share of green runs among the green
+/// runs and rows in which none of the tests so far failed. With no such run
+/// at all (no green run and no row left) nothing in history contradicts a
+/// green suite, so it is 1.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Empirical;
 
@@ -110,6 +111,11 @@ pub fn analyse(history: &History) -> Option<Analysis> {
 /// run now caught its failure, and it is not green either: it failed, and
 /// counting it green would overstate the confidence. With every test
 /// eligible there is no such run, so [`analyse`] is unchanged by this.
+///
+/// A failure in a run recorded as partial counts: the run is a matrix row
+/// when a universe test failed in it. A pass in one does not count towards
+/// [`TestInfo::passes`], and a partial run is never green, as the tests it
+/// leaves out may have failed.
 pub fn analyse_among(
     history: &History,
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
@@ -136,7 +142,8 @@ pub fn analyse_among(
     ids.sort_by(|a, b| raw(a).cmp(&raw(b)));
     let index: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
-    // The matrix: for each failing full run, the universe tests failing in it.
+    // The matrix: for each failing full or partial run, the universe tests
+    // failing in it.
     let mut passes = vec![0u64; ids.len()];
     let mut matrix: Vec<Vec<usize>> = Vec::new();
     let mut green = 0;
@@ -163,6 +170,17 @@ pub fn analyse_among(
             matrix.push(failing);
         } else if !left_out_failed {
             green += 1;
+        }
+    }
+    for run in history.runs().iter().filter(|run| run.partial()) {
+        let failing: Vec<usize> = run
+            .results()
+            .iter()
+            .filter(|r| matches!(r.outcome(), Outcome::Failed | Outcome::Error))
+            .filter_map(|r| index.get(&r.test_id()).copied())
+            .collect();
+        if !failing.is_empty() {
+            matrix.push(failing);
         }
     }
 

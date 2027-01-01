@@ -68,8 +68,9 @@ greenshift ingest target/nextest/default/junit.xml \
   before greenshift kept it have none.
 - `--partial` records the run as holding only part of the suite: one pass
   of several when another wrote no JUnit, say. `select` never counts a
-  partial run as full, whatever its size; its results still count towards
-  `--min-runs`.
+  partial run as full, whatever its size. A failure in a partial run
+  counts as one in a full run does. A pass in a partial run does not lower
+  a test's failure chance. Both count towards `--min-runs`.
 - Imports are idempotent per report: the key is SHA-256 of its exact bytes
   together with the normalized textual `--commit`. Paths and file order do
   not enter the key; repeated identical files in one invocation count once.
@@ -239,16 +240,18 @@ on record, and *poor* tests, which can run after them:
   tests) is not full either. With `--source`, given once or more, only runs from
   those sources are read; by default all are.
 - **Universe.** The tests of the newest full run.
-- **Rows.** Every full run in which a universe test failed (`failed` and
-  `error` count alike; `skipped` counts as neither a pass nor a failure).
-  Full runs with no universe failure are *green*.
+- **Rows.** Every full run, and every run recorded as partial, in which a
+  universe test failed (`failed` and `error` count alike; `skipped` counts
+  as neither a pass nor a failure). Full runs with no universe failure are
+  *green*. A partial run is never green. A run that is too short to be
+  full and is not recorded as partial is neither a row nor green.
 - **Rich.** Tests are picked one at a time, highest failure chance per
   second first: f / (f + p) / median, where f is the test's failures in the
   rows not yet covered and p its passes in every full run. Ties go to the
   shorter median, then suite, then name, in byte order. Every row the pick
   fails in is then covered. Picking stops when no row is left, so the rich
-  tests together fail in every failing full run; a test that fails in no
-  row left is never picked.
+  tests together fail in every row; a test that fails in no row left is
+  never picked.
 - **Poor.** Every other universe test with at least `--min-runs` results
   (default 120) that passed, failed or errored, in any run read; skips do
   not count. The rest are *new* and not listed.
@@ -270,7 +273,7 @@ class	coverage	confidence	suite	name
 - `confidence`: an estimate, as a percentage to one decimal, of how likely
   the whole suite is to be green once this test and every line before it
   pass, from the number of green full runs G and the rows left R: of the
-  G + R full runs in which those tests passed, G were green. By default
+  G + R runs in which none of those tests failed, G were green. By default
   (`--estimator wilson`) the estimate is the lower end of the Wilson score
   interval for that share, with z = 1.96: a cautious figure that stays low
   while there are few runs to go on, and is 0 when none of them was green.
@@ -291,9 +294,9 @@ reached.
 
 Exit status:
 
-- 0: the selection was printed. That can be nothing at all: with no
-  failing full run there is no rich test, and until a test has
-  `--min-runs` results it is new, so a young history lists nothing.
+- 0: the selection was printed. That can be nothing at all: with no row
+  there is no rich test, and until a test has `--min-runs` results it is
+  new, so a young history lists nothing.
 - 1: an error, such as a `--db` file that is not a greenshift store.
 - 2: no full run from the chosen sources, or no store at all. stderr says
   `no history: run the full suite` and nothing is printed to stdout.

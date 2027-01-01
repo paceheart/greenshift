@@ -404,7 +404,7 @@ fn a_store_with_runs_from_other_sources_names_every_source() {
 }
 
 #[test]
-fn a_run_ingested_as_partial_is_not_full() {
+fn a_run_ingested_as_partial_is_not_full_but_its_failures_count() {
     let nextest = fixture("nextest.xml");
     let green = without(&without(&nextest, "failure"), "error");
     let mut h = History::new();
@@ -413,7 +413,15 @@ fn a_run_ingested_as_partial_is_not_full() {
     h.ingest_with(&nextest, "nextest", &["--partial"]);
     let out = h.select(&["--min-runs", "1"]).success();
     let out = stdout(&out);
-    assert!(!out.contains("rich\t"), "{out}");
+    // One green full run and one row, which the 12 ms cog covers.
+    assert_eq!(
+        out,
+        "rich\t100.0\t20.7\tsprocket-works\twidgets::rejects_a_bent_cog\n\
+         poor\t100.0\t20.7\tsprocket-works::assembly\tlists_parts\n\
+         poor\t100.0\t20.7\tsprocket-works\twidgets::parses_a_sprocket\n\
+         poor\t100.0\t20.7\tsprocket-works\twidgets::spins_eventually\n\
+         poor\t100.0\t20.7\tsprocket-works::assembly\tassembles_a_gearbox\n"
+    );
     // Both runs count towards min-runs.
     assert_eq!(
         h.select(&["--min-runs", "2"]).success().get_output().stdout,

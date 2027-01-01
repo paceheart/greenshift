@@ -168,7 +168,7 @@ impl Analysis {
     pub fn cover(&self) -> &[Pick] {
         &self.cover
     }
-    /// Matrix rows: full runs in which a universe test failed.
+    /// Matrix rows: full and partial runs in which a universe test failed.
     pub fn rows(&self) -> u64 {
         self.rows
     }
