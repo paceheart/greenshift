@@ -3,6 +3,7 @@ use super::*;
 mod cohorts;
 mod extremes;
 mod listing;
+mod shrunk;
 
 /// `p` as the percentage `select` prints.
 fn pct(p: f64) -> String {

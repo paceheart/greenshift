@@ -1773,7 +1773,7 @@ pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
 /// Print the selection as one nextest filterset, from lines made as
 /// [`select()`] makes them but for the inventory's tests: those it names
 /// ([`nextest::Listing::named`]) and, for a binary whose tests it does not
-/// name, those of the newest full run ([`nextest::Listing::has`]). So rich
+/// name, those [`select()`] takes ([`nextest::Listing::has`]). So rich
 /// is never a test the inventory shows is gone.
 /// With no history there are no lines, so every test is rich: it prints
 /// `all()` or `none()` and exits 0. So does a store with runs but none
@@ -2063,6 +2063,17 @@ fn with_history(
     );
     let lines = select::lines(&analysis, estimator, decided.rich(), args.min_runs);
     let code = written(write(Some(lines.as_slice())))?;
+    if let Some(bar) = analysis.suite_under() {
+        eprintln!(
+            "greenshift: the suite looks smaller than in its last full run: the latest runs have \
+             fewer than {bar} results, so none of them counts as green and there are still {} \
+             green full runs. If those runs were of only some of the tests, one run of them all \
+             puts this right. If a test stopped reporting, fix that. If the suite is smaller for \
+             good, record its runs under a new --source and select from that one, which counts \
+             green runs from zero",
+            analysis.green()
+        );
+    }
     for missed in decided.unreached() {
         // A threshold is out of reach only of the whole cover, which misses
         // no row: what is wanting is green runs.

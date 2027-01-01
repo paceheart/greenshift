@@ -11,8 +11,8 @@
 //! selection itself is made for the tests the inventory has (see
 //! [`Listing::named`] and [`Listing::has`]): a gone binary's tests, and a
 //! full listing's gone tests, are never rich. A binaries-only listing names
-//! no tests, so the newest full run stands in for it, and a test gone from
-//! a binary it lists can still be rich.
+//! no tests, so the run `select` takes the suite from stands in for it, and a
+//! test gone from a binary it lists can still be rich.
 
 use std::fmt::Write;
 

@@ -241,7 +241,31 @@ on record, and *poor* tests, which can run after them:
   its run is full; a test that an unfinished run did not reach gets neither a
   pass nor a failure from it. With `--source`, given once or more, only runs from
   those sources are read; by default all are.
-- **Universe.** The tests of the newest full run. `select` is given no list
+- **Green bar and suite size.** That 90% is the *green bar*: short runs
+  never lower it, however many there are. How large the suite is is a
+  separate estimate, the same until the suite shrinks by more than a tenth
+  at once. Then, once 10 runs in a row are under it, none of them partial or
+  empty, they are taken for the suite: the newest of them with at least 90%
+  as many results as their largest gives the tests, and later runs are
+  compared with them. None of these runs is full or green, nor is a later
+  one under the green bar, because a suite that lost a test and one that
+  hangs in it every night send the same reports. Nor does a run that failed
+  become green because the test that failed has left the suite. The next run
+  over the green bar puts both back together. The 10 is a guess that has not
+  been measured. So give `ingest` `--partial` for a run of only some of the
+  tests: ten in a row that are not marked are taken for the suite. `run` does
+  not mark one for you when arguments after `--` choose fewer tests; one run
+  of all of them puts the suite back.
+- **When the suite shrank for good.** The green count stays where it was,
+  and `select`, `nextest-filter`, `plan` and `run` say so on stderr, with the
+  number of results a green run takes. To count green runs of the smaller
+  suite, record them under a new `--source` and select from that source: its
+  first run is full, and its green runs are counted from zero. The failures
+  recorded under the old source are not read then. If the runs are short
+  because a test stopped reporting, fix that instead: a new source would
+  take the short runs for whole ones.
+- **Universe.** The tests of the newest full run, or of the newest run that
+  stands for a smaller suite, as above. `select` is given no list
   of the tests there are. `plan`, `nextest-filter` and `run` are, and take
   that list as the universe instead: see **Inventory** and **Groups** below.
 - **Rows.** Every run, full or not, in which a universe test failed
@@ -368,7 +392,7 @@ cargo nextest run -E "$(greenshift nextest-filter --source nextest \
   out the same way, one that the newest full run lacks is in it with every
   result it has, and one never reported is new. For a binaries-only
   listing, or a binary a full listing skipped, the universe has the
-  binary's tests in the newest full run. Which runs count as full is still
+  binary's tests as `select` would take them. Which runs count as full is still
   decided on the whole runs, and a run in which only tests left out
   failed is never counted as green.
   A binaries-only listing ignores `-E`, and a full one keeps binaries it

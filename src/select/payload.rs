@@ -36,6 +36,7 @@ pub struct Analysis {
     cover: Vec<Pick>,
     rows: u64,
     green: u64,
+    suite_under: Option<u64>,
 }
 
 /// A threshold no prefix of the cover reached.
@@ -178,7 +179,21 @@ impl Analysis {
             cover,
             rows,
             green,
+            suite_under: None,
         }
+    }
+    /// The analysis of a history whose latest runs are taken for the whole
+    /// suite though each has fewer than `green_bar` results.
+    pub fn with_suite_under(self, green_bar: u64) -> Self {
+        Self {
+            suite_under: Some(green_bar),
+            ..self
+        }
+    }
+    /// The fewest results a run must have to count as green, when the runs
+    /// now taken for the whole suite have fewer, so that none of them does.
+    pub fn suite_under(&self) -> Option<u64> {
+        self.suite_under
     }
     /// The universe, by suite and then name.
     pub fn tests(&self) -> &[TestInfo] {
@@ -193,7 +208,8 @@ impl Analysis {
         self.rows
     }
     /// Full runs in which no universe test failed, and no test that
-    /// [`super::analyse_listed`] retired failed either. An
+    /// [`super::analyse_listed`] retired, or that left the suite when it was
+    /// taken to be smaller, failed either. An
     /// unfinished run is never one, as the tests it left out may have
     /// failed.
     pub fn green(&self) -> u64 {

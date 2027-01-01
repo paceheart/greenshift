@@ -5,7 +5,7 @@
 //! ([`lines`]) are separate steps over those numbers.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 mod misses;
@@ -24,6 +24,11 @@ const FULL_SHARE: (u64, u64) = (9, 10);
 
 /// How many of the latest full runs a run is compared with.
 const FULL_WINDOW: usize = 3;
+
+/// How many short runs in a row, none of them partial, are taken to be a
+/// suite that shrank for good. It is a guess: no history has been measured
+/// to choose it.
+const SHORT_RUNS: usize = 10;
 
 /// A row missed for certain, in the whole numbers chances of missing a row
 /// are added up and compared in.
@@ -142,8 +147,9 @@ pub fn analyse(history: &History) -> Option<Analysis> {
     analyse_among(history, |_, _| true)
 }
 
-/// [`analyse_listed`] with nothing listed: the universe is the tests of the
-/// newest full run that `eligible` keeps, by suite and name.
+/// [`analyse_listed`] with nothing listed: the universe is the tests that
+/// `eligible` keeps, by suite and name, of the run that stands for the suite
+/// ([`Sizes`]), which is the newest full run until a suite shrinks.
 pub fn analyse_among(
     history: &History,
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
@@ -155,11 +161,11 @@ pub fn analyse_among(
 /// full run.
 ///
 /// The universe is every test of `listed`, by suite and name, whether or
-/// not the history knows it, and with them the tests of the newest full run
-/// that `eligible` keeps. `eligible` says whether a stored test can run
-/// now: a listing that names every test keeps exactly those it names, and
-/// one that names only some binaries keeps the rest of the newest full run
-/// for the others. A stored test that is neither listed nor kept is
+/// not the history knows it, and with them the tests that `eligible` keeps of
+/// the run that stands for the suite ([`Sizes`]). `eligible` says whether a
+/// stored test can run now: a listing that names every test keeps exactly
+/// those it names, and one that names only some binaries keeps the rest of
+/// that run for the others. A stored test that is neither listed nor kept is
 /// retired: it is not in the universe, so it is never picked, while its
 /// results stay in the store and count again once it is listed again.
 ///
@@ -171,7 +177,10 @@ pub fn analyse_among(
 /// leaving tests out never makes a run that was cut short count as full. A
 /// run in which only retired tests failed is not a matrix row, as no test
 /// that can run now caught its failure, and it is not green either: it
-/// failed, and counting it green would overstate the confidence.
+/// failed, and counting it green would overstate the confidence. The same
+/// holds of a test of the newest full run that is not in the universe since
+/// the suite was taken to be smaller: a smaller suite never makes a run that
+/// failed green.
 ///
 /// Whether a run is full decides which runs can be green and what catches
 /// its row, not whether its results count. An unfinished run,
@@ -185,16 +194,19 @@ pub fn analyse_listed(
     listed: &[(Tainted, Tainted)],
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
 ) -> Option<Analysis> {
-    let full = full_runs(history.runs());
-    let (newest, _) = history.runs().iter().zip(&full).rfind(|(_, &full)| full)?;
+    let Sizes {
+        full,
+        newest_full,
+        suite,
+        green_bar,
+    } = sizes(history.runs())?;
+    let tests_of = |run: usize| history.runs()[run].results().iter().map(|r| r.test_id());
 
     // The universe, by suite and name; `index` maps a test id into it.
     let no_name = (Tainted::default(), Tainted::default());
     let name_of = |id: &i64| history.tests().get(id).unwrap_or(&no_name);
-    let kept = newest
-        .results()
-        .iter()
-        .map(|r| name_of(&r.test_id()))
+    let kept = tests_of(suite)
+        .map(|id| name_of(&id))
         .filter(|(suite, name)| eligible(suite, name));
     let universe: BTreeMap<(&str, &str), &(Tainted, Tainted)> = listed
         .iter()
@@ -220,20 +232,22 @@ pub fn analyse_listed(
     let mut passes = vec![0u64; universe.len()];
     let mut matrix: Vec<Row> = Vec::new();
     let mut green = 0;
+    let in_full: HashSet<i64> = tests_of(newest_full).collect();
     for (run, &full) in history.runs().iter().zip(&full) {
         let mut row = Row {
             full,
             failing: Vec::new(),
             failed: vec![None; universe.len()],
         };
-        // Whether a test `eligible` left out failed in the run.
+        // Whether a test failed in the run that is out of the universe for
+        // being retired, or for the suite being taken to be smaller.
         let mut left_out_failed = false;
         for r in run.results() {
             let failed = matches!(r.outcome(), Outcome::Failed | Outcome::Error);
             let Some(&i) = index.get(&r.test_id()) else {
                 if failed && !left_out_failed {
                     let (suite, name) = name_of(&r.test_id());
-                    left_out_failed = !eligible(suite, name);
+                    left_out_failed = in_full.contains(&r.test_id()) || !eligible(suite, name);
                 }
                 continue;
             };
@@ -306,29 +320,98 @@ pub fn analyse_listed(
         })
         .collect();
     let cover = greedy_cover(&tests, &matrix);
-    Some(Analysis::new(tests, cover, matrix.len() as u64, green))
+    let analysis = Analysis::new(tests, cover, matrix.len() as u64, green);
+    Some(if suite == newest_full {
+        analysis
+    } else {
+        analysis.with_suite_under(green_bar)
+    })
 }
 
-/// Whether each of `runs`, oldest first, is full. A run recorded as partial
-/// is never full, whatever its size. Of the rest, the first is full; after
-/// that a run is full when it has at least [`FULL_SHARE`] of the largest
-/// result count among the [`FULL_WINDOW`] full runs before it.
-fn full_runs(runs: &[StoredRun]) -> Vec<bool> {
-    // The result counts of the full runs so far.
-    let mut counts: Vec<u64> = Vec::new();
-    runs.iter()
-        .map(|run| {
-            let count = run.results().len() as u64;
-            let largest = counts.iter().rev().take(FULL_WINDOW).max();
-            let (num, den) = FULL_SHARE;
-            let full =
-                !run.partial() && largest.is_none_or(|&largest| count * den >= largest * num);
-            if full {
-                counts.push(count);
+/// Which runs are full, and which run's tests are the suite when no listing
+/// names it.
+///
+/// These are two questions with a bar each. Both bars are [`FULL_SHARE`] of
+/// the largest result count among the latest [`FULL_WINDOW`] runs that
+/// passed them, and they are the same until a suite shrinks by more than a
+/// tenth at once, and again from the next full run on.
+///
+/// - The *green bar* says which runs are full. Only runs that pass it move
+///   it, so short runs never lower it, however many there are.
+/// - The *size estimate* says how large the suite is. [`SHORT_RUNS`] runs in
+///   a row under it replace it: the largest of them is then the size to
+///   compare with.
+///
+/// A run over the size estimate and under the green bar is as large as the
+/// suite is taken to be, but it is not full: the same reports come from a
+/// suite that lost a test and from one that hangs in that test every night,
+/// so their number says nothing of whether the whole suite passed.
+struct Sizes {
+    /// Whether each run is full.
+    full: Vec<bool>,
+    /// The newest full run.
+    newest_full: usize,
+    /// The newest run that passed the size estimate: its tests are the
+    /// suite. Never older than `newest_full`.
+    suite: usize,
+    /// The fewest results a run must have to be full.
+    green_bar: u64,
+}
+
+/// Judge `runs`, oldest first. `None` when none is full.
+///
+/// A run recorded as partial is never full, whatever its size. Of the rest,
+/// the first is full. A partial run or one with no result ends a row of short
+/// runs, as it does not say how large the suite is.
+fn sizes(runs: &[StoredRun]) -> Option<Sizes> {
+    let (num, den) = FULL_SHARE;
+    let largest = |counts: &[u64]| counts.iter().rev().take(FULL_WINDOW).max().copied();
+    let passes = |count: u64, largest: u64| count * den >= largest * num;
+    // The result counts of the runs that passed each bar so far.
+    let (mut over_green, mut over_size): (Vec<u64>, Vec<u64>) = (Vec::new(), Vec::new());
+    // The short runs in a row so far: each one's place and result count.
+    let mut short: Vec<(usize, u64)> = Vec::new();
+    let mut full = vec![false; runs.len()];
+    let (mut newest_full, mut suite) = (None, None);
+    for (at, run) in runs.iter().enumerate() {
+        if run.partial() {
+            short.clear();
+            continue;
+        }
+        let count = run.results().len() as u64;
+        full[at] = largest(&over_green).is_none_or(|largest| passes(count, largest));
+        if full[at] {
+            over_green.push(count);
+            newest_full = Some(at);
+            let latest = over_green.len().saturating_sub(FULL_WINDOW);
+            over_size = over_green[latest..].to_vec();
+            suite = Some(at);
+            short.clear();
+        } else if largest(&over_size).is_some_and(|largest| passes(count, largest)) {
+            over_size.push(count);
+            suite = Some(at);
+            short.clear();
+        } else if count == 0 {
+            short.clear();
+        } else {
+            short.push((at, count));
+            if short.len() == SHORT_RUNS {
+                let most = short.iter().map(|&(_, count)| count).max().unwrap_or(0);
+                over_size.clear();
+                // One of the ten may itself have been cut short.
+                for (at, count) in short.drain(..).filter(|&(_, count)| passes(count, most)) {
+                    over_size.push(count);
+                    suite = Some(at);
+                }
             }
-            full
-        })
-        .collect()
+        }
+    }
+    Some(Sizes {
+        full,
+        newest_full: newest_full?,
+        suite: suite?,
+        green_bar: (largest(&over_green)? * num).div_ceil(den),
+    })
 }
 
 /// The median of `values`; the mean of the middle two for an even count.
