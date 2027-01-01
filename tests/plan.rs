@@ -437,6 +437,34 @@ fn the_cover_is_chosen_from_the_inventory_not_cut_down_to_it() {
 }
 
 #[test]
+fn a_test_in_the_inventory_counts_though_the_newest_full_run_lacks_it() {
+    // The suite halves, so no run after the first is full, and `slow` and
+    // `flaky` are in none that is.
+    let mut h = History::new();
+    h.ingest(&[
+        ("s", "a", false),
+        ("s", "b", false),
+        ("s", "c", false),
+        ("s", "d", false),
+        ("s", "e", false),
+        ("s", "f", false),
+    ]);
+    for flaky_fails in [false, true, false] {
+        h.ingest(&[
+            ("s", "a", false),
+            ("s", "flaky", flaky_fails),
+            ("s", "slow", false),
+        ]);
+    }
+    let now = &[("s", "slow"), ("s", "fresh"), ("s", "a"), ("s", "flaky")];
+    let out = h.plan(&inventory(now), &["--min-runs", "3"]).success();
+    let (rich, poor) = groups(&stdout(&out));
+    // `flaky` caught the one failure, and `fresh` has never run.
+    assert_eq!(rich, owned(&[("s", "flaky"), ("s", "fresh")]));
+    assert_eq!(poor, owned(&[("s", "a"), ("s", "slow")]));
+}
+
+#[test]
 fn a_run_failing_only_a_test_gone_from_the_inventory_is_not_green() {
     // B fails in the first run and C in the second; the third fails only
     // A, which is gone; the fourth is green.

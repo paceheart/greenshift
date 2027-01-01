@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::tainted::Tainted;
+
 /// Completed binary identities in sorted order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BinaryIds {
@@ -55,6 +57,18 @@ impl Listing {
     /// listing, or a binary a full listing skipped, names no tests.
     pub fn tests(&self) -> &BTreeMap<String, BTreeSet<String>> {
         &self.tests
+    }
+    /// Suite and name of every test the listing names, by binary id and then
+    /// name: those of [`Listing::tests`].
+    pub fn named(&self) -> Vec<(Tainted, Tainted)> {
+        self.tests
+            .iter()
+            .flat_map(|(id, names)| {
+                names
+                    .iter()
+                    .map(|name| (Tainted::raw(id.as_str()), Tainted::raw(name.as_str())))
+            })
+            .collect()
     }
     pub fn into_binary_ids(self) -> BinaryIds {
         self.binaries

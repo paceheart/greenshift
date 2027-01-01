@@ -589,6 +589,52 @@ fn a_full_listing_leaves_out_tests_gone_from_a_binary_it_lists() {
 }
 
 #[test]
+fn a_full_listing_adds_the_tests_the_newest_full_run_lacks() {
+    // No run after the first is full, and `later` is in none that is.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let runs: [&[(&str, bool)]; 3] = [
+        &[("A", false), ("B", false), ("C", false), ("D", false)],
+        &[("A", false), ("later", false)],
+        &[("A", false), ("later", false)],
+    ];
+    for (i, run) in runs.iter().enumerate() {
+        let file = dir.path().join(format!("run{i}.xml"));
+        std::fs::write(&file, junit_of(run)).unwrap();
+        greenshift()
+            .arg("ingest")
+            .arg("--db")
+            .arg(&db)
+            .args(["--commit", &format!("{i:07x}")])
+            .arg(&file)
+            .assert()
+            .success();
+    }
+    let poor = |listing: &str| {
+        let out = greenshift()
+            .arg("nextest-filter")
+            .arg("--db")
+            .arg(&db)
+            .args(["--inventory", "-", "--min-runs", "2", "--poor"])
+            .write_stdin(listing)
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+    assert_eq!(
+        poor(
+            r#"{"rust-suites":{"s":{"binary-id":"s","status":"listed","testcases":{"A":{},"later":{}}}}}"#
+        ),
+        "(binary_id(=s) & test(=A)) | (binary_id(=s) & test(=later))\n"
+    );
+    // A binaries-only listing names no test, so the newest full run does.
+    assert_eq!(
+        poor(r#"{"rust-binaries":{"s":{"binary-id":"s"}}}"#),
+        "(binary_id(=s) & test(=A))\n"
+    );
+}
+
+#[test]
 fn the_inventory_can_come_from_stdin() {
     let mut p = Project::new();
     p.run(&[]);

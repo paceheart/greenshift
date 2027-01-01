@@ -230,7 +230,7 @@ greenshift select [--db PATH] [--source NAME]... [--min-runs N]
 ```
 
 `select` reads the store and writes nothing. It sorts the tests of your
-latest full run into *rich* tests, which together have caught every failure
+suite into *rich* tests, which together have caught every failure
 on record, and *poor* tests, which can run after them:
 
 - **Full runs.** Runs are taken oldest first. A run ingested with
@@ -241,7 +241,9 @@ on record, and *poor* tests, which can run after them:
   its run is full; a test that an unfinished run did not reach gets neither a
   pass nor a failure from it. With `--source`, given once or more, only runs from
   those sources are read; by default all are.
-- **Universe.** The tests of the newest full run.
+- **Universe.** The tests of the newest full run. `select` is given no list
+  of the tests there are. `plan`, `nextest-filter` and `run` are, and take
+  that list as the universe instead: see **Inventory** and **Groups** below.
 - **Rows.** Every run, full or not, in which a universe test failed
   (`failed` and `error` count alike; `skipped` counts as neither a pass nor
   a failure). Full runs with no universe failure are *green*. A run that is
@@ -339,7 +341,7 @@ greenshift nextest-filter --inventory FILE [--rich | --poor]
 ```
 
 `nextest-filter` takes `select`'s options, works out `select`'s lines
-from the inventory's tests (see **Inventory** below), and prints one
+for the inventory's tests (see **Inventory** below), and prints one
 [filterset](https://nexte.st/docs/filtersets/) for `cargo nextest run -E`. `--inventory` is the current
 `cargo nextest list --message-format json` output, full or
 `--list-type binaries-only`, as a file or `-` for stdin:
@@ -361,10 +363,12 @@ cargo nextest run -E "$(greenshift nextest-filter --source nextest \
   They are left out before the cover is picked, so a failure only a gone
   test would have been picked for gets a pick of its own from the tests
   left that also failed in it: one of them, not every one. A full
-  listing also names each listed binary's tests, and a stored test
-  missing from its binary is left out the same
-  way; a binaries-only listing, or a binary a full listing skipped,
-  keeps every test of the binary. Which runs count as full is still
+  listing also names each listed binary's tests, and they are the
+  binary's tests in the universe: a stored test missing from them is left
+  out the same way, one that the newest full run lacks is in it with every
+  result it has, and one never reported is new. For a binaries-only
+  listing, or a binary a full listing skipped, the universe has the
+  binary's tests in the newest full run. Which runs count as full is still
   decided on the whole runs, and a run in which only tests left out
   failed is never counted as green.
   A binaries-only listing ignores `-E`, and a full one keeps binaries it
@@ -411,8 +415,8 @@ greenshift plan --inventory FILE [--db PATH] [--source NAME]...
 ```
 
 `plan` is `nextest-filter` for any test runner. It takes `select`'s
-options, works out `select`'s lines from the inventory's tests alone,
-and splits the tests that exist now into a rich group, to run first, and
+options, works out `select`'s lines with the inventory's tests as the
+universe, and splits the tests that exist now into a rich group, to run first, and
 a poor group, to run after.
 `--inventory` lists those tests, one JSON object per line, as a file or
 `-` for stdin:
@@ -458,7 +462,9 @@ It prints one line of JSON:
   every other inventory test: first `select`'s rich tests in pick order,
   then the rest in inventory order. So tests the store has never seen, and
   those with fewer than `--min-runs` results (`select`'s *new* tests), are
-  rich. Stored tests that are not in the inventory are left out, and
+  rich. An inventory test that the newest full run lacks counts with every
+  result it has, from any run. Stored tests that are not in the inventory are
+  retired: their results are kept, and they are left out
   before the cover is picked: when a failing run's only rich witness is
   gone, the cover picks one of the inventory tests that also failed in
   it instead, not every one of them.

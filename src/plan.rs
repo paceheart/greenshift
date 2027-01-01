@@ -5,9 +5,10 @@
 //! tests, to run after. Every inventory test is in exactly one of them.
 //! Poor is exactly the inventory tests on `select`'s poor lines; rich is
 //! every other inventory test, so tests new to the store, or seen too few
-//! times to be poor, run rich. The lines are chosen from the inventory's
-//! tests alone: stored tests not in it are left out before the cover is
-//! picked, so a failure they caught is caught by a pick from the
+//! times to be poor, run rich. The lines are made with the inventory's
+//! tests as the whole suite: one that the newest full run lacks counts with
+//! every result it has, and stored tests not in it are left out before the
+//! cover is picked, so a failure they caught is caught by a pick from the
 //! inventory tests that also failed with them (one, not every one).
 //!
 //! The inventory is JSON lines, one `{"suite": "...", "name": "..."}`

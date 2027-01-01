@@ -1757,7 +1757,7 @@ fn resolve_git_ref(
 /// it is not taken for a fresh store, and also exits [`NO_HISTORY`].
 pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
     let every_test = |_: &Tainted, _: &Tainted| true;
-    with_lines(args, every_test, |lines| {
+    with_lines(args, &[], every_test, |lines| {
         let Some(lines) = lines else {
             return Ok(ExitCode::from(NO_HISTORY));
         };
@@ -1771,9 +1771,10 @@ pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
 }
 
 /// Print the selection as one nextest filterset, from lines made as
-/// [`select()`] makes them but chosen from the inventory's tests only
-/// ([`nextest::Listing::has`]), so rich is never a test the inventory
-/// shows is gone.
+/// [`select()`] makes them but for the inventory's tests: those it names
+/// ([`nextest::Listing::named`]) and, for a binary whose tests it does not
+/// name, those of the newest full run ([`nextest::Listing::has`]). So rich
+/// is never a test the inventory shows is gone.
 /// With no history there are no lines, so every test is rich: it prints
 /// `all()` or `none()` and exits 0. So does a store with runs but none
 /// from the chosen sources, after naming it on stderr as a warning, as
@@ -1782,7 +1783,7 @@ pub fn select(args: &SelectArgs) -> anyhow::Result<ExitCode> {
 pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
     let listing = read_inventory(&args.inventory, nextest::listing)?;
     let eligible = |suite: &Tainted, name: &Tainted| listing.has(suite.as_raw(), name.as_raw());
-    with_lines(&args.select, eligible, |lines| {
+    with_lines(&args.select, &listing.named(), eligible, |lines| {
         let mut out = std::io::stdout().lock();
         let lines = lines.unwrap_or_default();
         let filter = nextest::filter(lines, args.class(), listing.binaries());
@@ -1793,7 +1794,7 @@ pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
 }
 
 /// Print the plan: the inventory split into rich and poor, from lines made
-/// as [`select()`] makes them but chosen from the inventory's tests only,
+/// as [`select()`] makes them but with the inventory's tests as the suite,
 /// by suite and name, as one line of JSON. A missing store is created
 /// empty, through [`Store::open`]; an existing one is only read. With no
 /// history there are no lines, so every test is rich. A store that cannot
@@ -1816,7 +1817,7 @@ pub fn plan(args: &PlanArgs) -> anyhow::Result<ExitCode> {
 }
 
 /// `tests` split into rich and poor as [`plan()`] splits them, from lines
-/// made as [`select()`] makes them but chosen from `tests` alone, by
+/// made as [`select()`] makes them but with `tests` as the suite, by
 /// suite and name, and whether the store could be used. A missing store
 /// is created empty; an existing one is only read. With no history, or a
 /// store that cannot be created or read, every test is rich; stderr says
@@ -1837,9 +1838,13 @@ pub fn plan_groups<'t>(
         .map(|test| (test.suite(), test.name()))
         .collect();
     let eligible = |suite: &Tainted, name: &Tainted| known.contains(&(suite, name));
+    let listed: Vec<(Tainted, Tainted)> = tests
+        .iter()
+        .map(|test| (test.suite().clone(), test.name().clone()))
+        .collect();
     let mut groups = None;
     // The closure's exit code is always success; the groups are the result.
-    let _ = with_history(&history, args, eligible, |lines| {
+    let _ = with_history(&history, args, &listed, eligible, |lines| {
         groups = Some(plan::plan(lines.unwrap_or_default(), tests));
         Ok(ExitCode::SUCCESS)
     })?;
@@ -2005,10 +2010,11 @@ impl std::fmt::Display for InventoryContext {
 /// on stderr and hands `write` `None`. A store with runs but none from the
 /// chosen sources ([`NoRunFromSource`]) is named on stderr as a warning,
 /// and `write` is handed `None` too, so it falls back as with no history.
-/// The lines are chosen from the tests `eligible` keeps, by suite and
-/// name; see [`select::analyse_among`].
+/// The lines are chosen from the tests `listed` and those `eligible` keeps,
+/// by suite and name; see [`select::analyse_listed`].
 fn with_lines(
     args: &SelectArgs,
+    listed: &[(Tainted, Tainted)],
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
     write: impl FnOnce(Option<&[Line<'_>]>) -> std::io::Result<ExitCode>,
 ) -> anyhow::Result<ExitCode> {
@@ -2020,7 +2026,7 @@ fn with_lines(
         }
         Err(err) => return Err(err),
     };
-    with_history(&history, args, eligible, write)
+    with_history(&history, args, listed, eligible, write)
 }
 
 /// The history of the chosen sources in the store, read only: none if
@@ -2038,10 +2044,11 @@ fn read_history(args: &SelectArgs) -> anyhow::Result<store::History> {
 fn with_history(
     history: &store::History,
     args: &SelectArgs,
+    listed: &[(Tainted, Tainted)],
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
     write: impl FnOnce(Option<&[Line<'_>]>) -> std::io::Result<ExitCode>,
 ) -> anyhow::Result<ExitCode> {
-    let Some(analysis) = select::analyse_among(history, eligible) else {
+    let Some(analysis) = select::analyse_listed(history, listed, eligible) else {
         eprintln!("no history: run the full suite");
         return written(write(None));
     };

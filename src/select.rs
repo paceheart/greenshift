@@ -142,25 +142,47 @@ pub fn analyse(history: &History) -> Option<Analysis> {
     analyse_among(history, |_, _| true)
 }
 
-/// [`analyse`], with only the tests `eligible` keeps, by suite and name,
-/// in the universe: the tests that can run now, so the cover is chosen
-/// from them rather than from tests that are gone. Which runs are full is
-/// still decided on the whole runs, every test in them, so leaving tests
-/// out never makes a run that was cut short count as full. A run in which
-/// only tests left out failed is not a matrix row, as no test that can
-/// run now caught its failure, and it is not green either: it failed, and
-/// counting it green would overstate the confidence. With every test
-/// eligible there is no such run, so [`analyse`] is unchanged by this.
+/// [`analyse_listed`] with nothing listed: the universe is the tests of the
+/// newest full run that `eligible` keeps, by suite and name.
+pub fn analyse_among(
+    history: &History,
+    eligible: impl Fn(&Tainted, &Tainted) -> bool,
+) -> Option<Analysis> {
+    analyse_listed(history, &[], eligible)
+}
+
+/// Analyse `history` for the tests that can run now. `None` when it has no
+/// full run.
 ///
-/// Whether a run is full decides the universe, which runs can be green and
-/// what catches its row, not whether its results count. An unfinished run,
+/// The universe is every test of `listed`, by suite and name, whether or
+/// not the history knows it, and with them the tests of the newest full run
+/// that `eligible` keeps. `eligible` says whether a stored test can run
+/// now: a listing that names every test keeps exactly those it names, and
+/// one that names only some binaries keeps the rest of the newest full run
+/// for the others. A stored test that is neither listed nor kept is
+/// retired: it is not in the universe, so it is never picked, while its
+/// results stay in the store and count again once it is listed again.
+///
+/// A listed test that no run has reported is [`TestInfo::is_reported`]
+/// `false`: it has no pass and no failure, and [`lines`] leaves it out as
+/// new.
+///
+/// Which runs are full is decided on the whole runs, every test in them, so
+/// leaving tests out never makes a run that was cut short count as full. A
+/// run in which only retired tests failed is not a matrix row, as no test
+/// that can run now caught its failure, and it is not green either: it
+/// failed, and counting it green would overstate the confidence.
+///
+/// Whether a run is full decides which runs can be green and what catches
+/// its row, not whether its results count. An unfinished run,
 /// recorded as partial or too short to be full, adds its passes to
 /// [`TestInfo::passes`] and is a matrix row when a universe test failed in
 /// it. A universe test it did not reach gets neither from it; what such a
 /// test says of the run once picked is [`Cover`]'s to say. It is never
 /// green, as the tests it leaves out may have failed.
-pub fn analyse_among(
+pub fn analyse_listed(
     history: &History,
+    listed: &[(Tainted, Tainted)],
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
 ) -> Option<Analysis> {
     let full = full_runs(history.runs());
@@ -169,31 +191,40 @@ pub fn analyse_among(
     // The universe, by suite and name; `index` maps a test id into it.
     let no_name = (Tainted::default(), Tainted::default());
     let name_of = |id: &i64| history.tests().get(id).unwrap_or(&no_name);
-    let mut ids: Vec<i64> = newest
+    let kept = newest
         .results()
         .iter()
-        .map(|r| r.test_id())
-        .filter(|id| {
-            let (suite, name) = name_of(id);
-            eligible(suite, name)
+        .map(|r| name_of(&r.test_id()))
+        .filter(|(suite, name)| eligible(suite, name));
+    let universe: BTreeMap<(&str, &str), &(Tainted, Tainted)> = listed
+        .iter()
+        .chain(kept)
+        .map(|test| ((test.0.as_raw(), test.1.as_raw()), test))
+        .collect();
+    let places: HashMap<(&str, &str), usize> = universe
+        .keys()
+        .enumerate()
+        .map(|(place, &key)| (key, place))
+        .collect();
+    let universe: Vec<&(Tainted, Tainted)> = universe.into_values().collect();
+    let index: HashMap<i64, usize> = history
+        .tests()
+        .iter()
+        .filter_map(|(&id, (suite, name))| {
+            let place = places.get(&(suite.as_raw(), name.as_raw()))?;
+            Some((id, *place))
         })
         .collect();
-    let raw = |id: &i64| {
-        let (suite, name) = name_of(id);
-        (suite.as_raw(), name.as_raw())
-    };
-    ids.sort_by(|a, b| raw(a).cmp(&raw(b)));
-    let index: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
     // The matrix: the runs, full or not, in which a universe test failed.
-    let mut passes = vec![0u64; ids.len()];
+    let mut passes = vec![0u64; universe.len()];
     let mut matrix: Vec<Row> = Vec::new();
     let mut green = 0;
     for (run, &full) in history.runs().iter().zip(&full) {
         let mut row = Row {
             full,
             failing: Vec::new(),
-            failed: vec![None; ids.len()],
+            failed: vec![None; universe.len()],
         };
         // Whether a test `eligible` left out failed in the run.
         let mut left_out_failed = false;
@@ -229,13 +260,15 @@ pub fn analyse_among(
     // Result counts and the latest durations, newest first, over every run,
     // full or not: each result is a real run of its test. A skip
     // is not a run of the test, so it adds neither a count nor a duration.
-    let mut results = vec![0u64; ids.len()];
-    let mut latest: Vec<Vec<u64>> = vec![Vec::new(); ids.len()];
+    let mut results = vec![0u64; universe.len()];
+    let mut reported = vec![false; universe.len()];
+    let mut latest: Vec<Vec<u64>> = vec![Vec::new(); universe.len()];
     for run in history.runs().iter().rev() {
         for r in run.results() {
             let Some(&i) = index.get(&r.test_id()) else {
                 continue;
             };
+            reported[i] = true;
             if r.outcome() == Outcome::Skipped {
                 continue;
             }
@@ -254,18 +287,22 @@ pub fn analyse_among(
         .collect();
     let fallback = median_eighths(medians.iter().flatten().copied().collect()).unwrap_or(8);
 
-    let tests: Vec<TestInfo> = ids
+    let tests: Vec<TestInfo> = universe
         .iter()
         .enumerate()
-        .map(|(i, id)| {
-            let (suite, name) = name_of(id).clone();
-            TestInfo::new(
-                suite,
-                name,
-                medians[i].unwrap_or(fallback),
-                passes[i],
-                results[i],
-            )
+        .map(|(i, test)| {
+            let (suite, name) = (*test).clone();
+            if reported[i] {
+                TestInfo::new(
+                    suite,
+                    name,
+                    medians[i].unwrap_or(fallback),
+                    passes[i],
+                    results[i],
+                )
+            } else {
+                TestInfo::never_reported(suite, name, fallback)
+            }
         })
         .collect();
     let cover = greedy_cover(&tests, &matrix);
@@ -700,9 +737,9 @@ pub enum Class {
 }
 
 /// The output lines: the first `rich` picks of the cover in pick order,
-/// then poor tests (every other universe test with at least `min_runs`
-/// results) by median duration, suite and name. The rest are new and not
-/// listed.
+/// then poor tests (every other universe test that a run has reported, with
+/// at least `min_runs` results) by median duration, suite and name. The
+/// rest are new and not listed.
 pub fn lines<'a>(
     analysis: &'a Analysis,
     estimator: &dyn Estimator,
@@ -739,7 +776,7 @@ pub fn lines<'a>(
         .tests()
         .iter()
         .zip(&is_rich)
-        .filter(|(t, &rich)| !rich && t.results() >= min_runs)
+        .filter(|(t, &rich)| !rich && t.is_reported() && t.results() >= min_runs)
         .map(|(t, _)| t)
         .collect();
     poor.sort_by(|a, b| {
