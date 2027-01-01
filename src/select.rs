@@ -5,7 +5,7 @@
 //! ([`lines`]) are separate steps over those numbers.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 
 mod misses;
@@ -202,9 +202,22 @@ pub fn analyse_listed(
     // The universe, by suite and name; `index` maps a test id into it.
     let no_name = (Tainted::default(), Tainted::default());
     let name_of = |id: &i64| history.tests().get(id).unwrap_or(&no_name);
+    // The names of the listed tests that some run has reported with their
+    // suite. What a run without suites says of such a name is not known to be
+    // about the listed test, which has results of its own, so it is left out.
+    let named: HashSet<&(Tainted, Tainted)> = listed.iter().collect();
+    let own_results: HashSet<&str> = history
+        .runs()
+        .iter()
+        .flat_map(|run| run.results())
+        .map(|r| name_of(&r.test_id()))
+        .filter(|test| !test.0.as_raw().is_empty() && named.contains(test))
+        .map(|(_, name)| name.as_raw())
+        .collect();
     let kept = tests_of(suite)
         .map(|id| name_of(&id))
-        .filter(|(suite, name)| eligible(suite, name));
+        .filter(|(suite, name)| eligible(suite, name))
+        .filter(|(suite, name)| !suite.as_raw().is_empty() || !own_results.contains(name.as_raw()));
     let universe: BTreeMap<(&str, &str), &(Tainted, Tainted)> = listed
         .iter()
         .chain(kept)

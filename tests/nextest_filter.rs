@@ -705,6 +705,37 @@ fn a_listed_test_that_cannot_run_is_not_picked_for_one_that_can() {
 }
 
 #[test]
+fn history_with_no_suite_does_not_make_a_test_with_its_own_poor() {
+    // b::x caught the one failure. Ten later runs of x say no suite, and a
+    // term for them would match b::x too.
+    let mut runs = vec![(
+        vec![("b", "x", true, "0.01"), ("b", "y", false, "0.01")],
+        false,
+    )];
+    runs.extend((0..10).map(|_| (vec![("", "x", false, "0.01")], false)));
+    let listing = |names: &[&str]| {
+        let cases: Vec<String> = names
+            .iter()
+            .map(|n| format!(r#""{n}":{{"ignored":false,"filter-match":{{"status":"matches"}}}}"#))
+            .collect();
+        format!(
+            r#"{{"rust-suites":{{"b":{{"binary-id":"b","status":"listed","testcases":{{{}}}}}}}}}"#,
+            cases.join(",")
+        )
+    };
+    assert_eq!(
+        filter_after(&runs, &listing(&["x", "y"]), "--poor"),
+        "(binary_id(=b) & test(=y))\n"
+    );
+    // A test that no run names with its suite still goes by its name alone.
+    let unnamed = [(vec![("", "x", false, "0.01")], false)];
+    assert_eq!(
+        filter_after(&unnamed, &listing(&["x"]), "--poor"),
+        "test(=x)\n"
+    );
+}
+
+#[test]
 fn the_inventory_can_come_from_stdin() {
     let mut p = Project::new();
     p.run(&[]);

@@ -392,7 +392,8 @@ cargo nextest run -E "$(greenshift nextest-filter --source nextest \
   binary's tests in the universe, but for those marked `mismatch`, which do
   not run, as an ignored test does not: a stored test missing from them is left
   out the same way, one that the newest full run lacks is in it with every
-  result it has, and one never reported is new. For a binaries-only
+  result it has, and one never reported is new. Results stored with no suite
+  are left out for a name that a listed test has results of its own under. For a binaries-only
   listing, or a binary a full listing skipped, the universe has the
   binary's tests as `select` would take them. Which runs count as full is still
   decided on the whole runs, and a run in which only tests left out
