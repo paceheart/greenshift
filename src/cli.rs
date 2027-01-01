@@ -598,9 +598,8 @@ pub struct IngestArgs {
 
     /// The files hold only part of the suite (one pass of several, say,
     /// when another wrote no JUnit). Such a run never counts as full.
-    /// `select` counts its failures as it counts a full run's. Its passes
-    /// count towards each test's results, but do not lower its failure
-    /// chance.
+    /// `select` counts its passes and failures as it counts a full run's,
+    /// and neither for a test it does not hold.
     #[arg(long)]
     pub partial: bool,
 

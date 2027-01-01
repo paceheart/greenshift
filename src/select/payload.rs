@@ -129,7 +129,7 @@ impl TestInfo {
     pub fn median_eighths(&self) -> u128 {
         self.median_eighths
     }
-    /// Passed results in full runs.
+    /// Passed results in any run read, full or not.
     pub fn passes(&self) -> u64 {
         self.passes
     }
@@ -174,12 +174,14 @@ impl Analysis {
     pub fn cover(&self) -> &[Pick] {
         &self.cover
     }
-    /// Matrix rows: full and partial runs in which a universe test failed.
+    /// Matrix rows: runs, full or not, in which a universe test failed.
     pub fn rows(&self) -> u64 {
         self.rows
     }
     /// Full runs in which no universe test failed, and no test that
-    /// [`super::analyse_among`]'s `eligible` left out failed either.
+    /// [`super::analyse_among`]'s `eligible` left out failed either. An
+    /// unfinished run is never one, as the tests it left out may have
+    /// failed.
     pub fn green(&self) -> u64 {
         self.green
     }

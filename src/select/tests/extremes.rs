@@ -282,9 +282,10 @@ fn a_thousand_runs_of_two_tests_do_not_sink_the_confidence_for_one_odd_day() {
     for (name, thousand, (k, n), want) in days {
         for (green, want) in [100, 1000].into_iter().zip(want) {
             let all = 100.0 * Wilson.p_green(green as u64, 0);
-            // The whole suite is the two tests, or the thousand are marked
-            // partial among runs of a larger one: the same either way.
-            for (others, partial) in [(0, false), (10, true)] {
+            // The whole suite is the two tests, or the thousand are among
+            // runs of a larger one, marked partial or only too short to be
+            // full: the same every way.
+            for (others, partial) in [(0, false), (10, true), (10, false)] {
                 let a = history_with(green, others, partial, &thousand);
                 let (f, both) = f_then_e(&a);
                 println!("{name}, {green} green, {} tests{}: k {k} n {n} q {:.4}; F {f:.2}, F and E {both:.2}",
@@ -312,7 +313,9 @@ fn a_thousand_runs_of_one_test_say_nothing_of_another() {
     for green in [100, 1000] {
         let c = |rows| 100.0 * Wilson.p_green(green as u64, rows);
         let scored = |day: Day| {
-            let a = history_with(green, 10, true, &a_thousand(day, None));
+            let of = |partial| history_with(green, 10, partial, &a_thousand(day, None));
+            let a = of(true);
+            assert_eq!(of(false), a);
             assert_eq!((a.tests().len(), a.green()), (12, green as u64));
             let of_picks: Vec<String> = picks(&a).iter().map(|p| p.to_string()).collect();
             (of_picks, cover_confidences(&a, &Wilson))

@@ -486,8 +486,15 @@ impl Cut {
             seen
         };
         let whole = (0..runs).map(|run| (false, seen(run, tests))).collect();
+        // A run cut too short to be full need not be marked partial.
         let cut = (0..runs)
-            .map(|run| (stops[run].is_some(), seen(run, stops[run].unwrap_or(tests))))
+            .map(|run| match stops[run] {
+                Some(stop) => {
+                    let short = stop * 10 < tests * 9;
+                    (!short || draw(state, 2) == 0, seen(run, stop))
+                }
+                None => (false, seen(run, tests)),
+            })
             .collect();
         Cut {
             ms,
@@ -661,4 +668,39 @@ fn the_doubt_is_as_defined_whatever_the_outcomes() {
     }
     println!("{doubtful} doubtful runs, {alone} of them on their own, {shared} groups of more than one; {against} stand-ins a passing test speaks against");
     assert!(shared > 0 && alone > 0 && against > 0);
+}
+
+#[test]
+fn an_unfinished_run_that_reached_every_test_that_ever_failed_counts_as_a_full_one() {
+    // Whether a run is finished matters only for the tests it did not run. Of
+    // 12 tests the last never fails, and one run with a failure leaves it
+    // out: marked partial or not, it says the same of every test.
+    let mut state = 20_270_103;
+    for _ in 0..2000 {
+        let any = |state: &mut u64| {
+            let mut seen: Vec<Seen> = (0..11)
+                .map(|_| Some([P, P, F, S][draw(state, 4)]))
+                .collect();
+            seen.push(Some(P));
+            seen
+        };
+        let mut runs: Vec<(bool, Vec<Seen>)> = (0..2 + draw(&mut state, 4))
+            .map(|_| (false, any(&mut state)))
+            .collect();
+        let at = 1 + draw(&mut state, runs.len() - 1);
+        // A skipped test was not reached either, so none is skipped there.
+        for seen in &mut runs[at].1 {
+            if *seen == Some(S) {
+                *seen = Some(P);
+            }
+        }
+        runs[at].1[draw(&mut state, 11)] = Some(F);
+        runs[at].1[11] = None;
+        runs.push((false, vec![Some(P); 12]));
+        let ms: Vec<i64> = (0..12).map(|_| 1 + draw(&mut state, 9) as i64).collect();
+        let finished = analyse(&history_of(&ms, &runs)).unwrap();
+        runs[at].0 = true;
+        let unfinished = analyse(&history_of(&ms, &runs)).unwrap();
+        assert_eq!(unfinished, finished, "run {at} of {runs:#?}");
+    }
 }

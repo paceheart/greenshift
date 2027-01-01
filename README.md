@@ -68,9 +68,9 @@ greenshift ingest target/nextest/default/junit.xml \
   before greenshift kept it have none.
 - `--partial` records the run as holding only part of the suite: one pass
   of several when another wrote no JUnit, say. `select` never counts a
-  partial run as full, whatever its size. A failure in a partial run
-  counts as one in a full run does. A pass in a partial run does not lower
-  a test's failure chance. Both count towards `--min-runs`.
+  partial run as full, whatever its size, so it never decides which tests
+  there are. Its passes and failures count for their tests as a full run's
+  do; a test it does not hold gets neither.
 - Imports are idempotent per report: the key is SHA-256 of its exact bytes
   together with the normalized textual `--commit`. Paths and file order do
   not enter the key; repeated identical files in one invocation count once.
@@ -237,29 +237,30 @@ on record, and *poor* tests, which can run after them:
   `--partial` is never full. Of the rest, the first is full; after that
   a run is full when it has at least 90% as many results as the largest of
   the three full runs before it, so a short run (say, of only the selected
-  tests) is not full either. With `--source`, given once or more, only runs from
+  tests) is not full either. A result counts for its test whether or not
+  its run is full; a test that an unfinished run did not reach gets neither a
+  pass nor a failure from it. With `--source`, given once or more, only runs from
   those sources are read; by default all are.
 - **Universe.** The tests of the newest full run.
-- **Rows.** Every full run, and every run recorded as partial, in which a
-  universe test failed (`failed` and `error` count alike; `skipped` counts
-  as neither a pass nor a failure). Full runs with no universe failure are
-  *green*. A partial run is never green. A run that is too short to be
-  full and is not recorded as partial is neither a row nor green.
+- **Rows.** Every run, full or not, in which a universe test failed
+  (`failed` and `error` count alike; `skipped` counts as neither a pass nor
+  a failure). Full runs with no universe failure are *green*. A run that is
+  not full is never green, as the tests it left out may have failed.
 - **Rich.** Tests are picked one at a time, highest failure chance per
   second first: f / (f + p) / median, where f is the failures the test is
   expected to newly catch (its rows, each counted by the chance that the
-  picks so far miss it) and p its passes in every full run. Ties go to the
+  picks so far miss it) and p its passes in any run read. Ties go to the
   shorter median, then suite, then name, in byte order. Picking stops when
   every row has a pick that failed in it, so the picked tests together fail
   in every row; a test that fails in no row left is never picked. How much of
   that order is rich is up to `--coverage` and `--confidence`, below.
 - **Missed rows.** A row in which a pick failed is caught, and a full run in
-  which none did is missed. A partial run may have stopped before a pick
+  which none did is missed. An unfinished run may have stopped before a pick
   that would have failed in it, so there it is a matter of chance. Say test e
   failed in it and pick x did not run (or was skipped). Of the n runs in
   which e failed and x ran, x failed in k: x would have failed here with a
   chance of k / (n + 2), and with none when k is 0. Where several tests
-  failed, x has the mean of its chances. A test u that passed in the partial
+  failed, x has the mean of its chances. A test u that passed in the same
   run speaks against x: its own chance of failing where x does is taken off,
   as x × (1 - u), for the likeliest such u. The row is caught with the chance
   of the best pick. So a slow test that fails only together with a fast one
@@ -288,7 +289,7 @@ class	coverage	confidence	suite	name
   pass, from the number of green full runs G and the rows they miss R: of the
   G + R runs in which none of those tests failed, G were green. Where R is a
   matter of chance, it is the average of the estimate over each R, by how
-  likely that R is. Partial runs in which the same one test failed, with the
+  likely that R is. Unfinished runs in which the same one test failed, with the
   same best pick, share one unknown chance, so they tend to be missed
   together; other runs are taken to be independent. By default
   (`--estimator wilson`) the estimate is the lower end of the Wilson score

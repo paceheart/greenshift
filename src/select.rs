@@ -35,8 +35,8 @@ const MEDIAN_OF: usize = 5;
 /// Estimates P(suite green | the tests so far passed).
 pub trait Estimator {
     /// `green` is the number of full runs in which no universe test failed;
-    /// `rows_left` the number of matrix rows (failing full and partial runs)
-    /// that the tests so far miss. Returns a
+    /// `rows_left` the number of matrix rows (runs, full or not, in which a
+    /// universe test failed) that the tests so far miss. Returns a
     /// probability in `[0, 1]`. When that number is in doubt,
     /// [`cover_confidences`] averages this over it.
     fn p_green(&self, green: u64, rows_left: u64) -> f64;
@@ -119,11 +119,13 @@ pub fn analyse(history: &History) -> Option<Analysis> {
 /// counting it green would overstate the confidence. With every test
 /// eligible there is no such run, so [`analyse`] is unchanged by this.
 ///
-/// A failure in a run recorded as partial counts: the run is a matrix row
-/// when a universe test failed in it. A pass in one does not count towards
-/// [`TestInfo::passes`], and a partial run is never green, as the tests it
-/// leaves out may have failed. What a pick that such a run
-/// did not reach says of it is [`Cover`]'s to say.
+/// Whether a run is full decides the universe, which runs can be green and
+/// what catches its row, not whether its results count. An unfinished run,
+/// recorded as partial or too short to be full, adds its passes to
+/// [`TestInfo::passes`] and is a matrix row when a universe test failed in
+/// it. A universe test it did not reach gets neither from it; what such a
+/// test says of the run once picked is [`Cover`]'s to say. It is never
+/// green, as the tests it leaves out may have failed.
 pub fn analyse_among(
     history: &History,
     eligible: impl Fn(&Tainted, &Tainted) -> bool,
@@ -150,14 +152,11 @@ pub fn analyse_among(
     ids.sort_by(|a, b| raw(a).cmp(&raw(b)));
     let index: HashMap<i64, usize> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
 
-    // The matrix: the full and partial runs in which a universe test failed.
+    // The matrix: the runs, full or not, in which a universe test failed.
     let mut passes = vec![0u64; ids.len()];
     let mut matrix: Vec<Row> = Vec::new();
     let mut green = 0;
     for (run, &full) in history.runs().iter().zip(&full) {
-        if !full && !run.partial() {
-            continue;
-        }
         let mut row = Row {
             full,
             failing: Vec::new(),
@@ -177,9 +176,7 @@ pub fn analyse_among(
             match r.outcome() {
                 Outcome::Passed => {
                     row.failed[i] = Some(false);
-                    if full {
-                        passes[i] += 1;
-                    }
+                    passes[i] += 1;
                 }
                 Outcome::Failed | Outcome::Error => {
                     row.failed[i] = Some(true);
@@ -197,7 +194,7 @@ pub fn analyse_among(
     }
 
     // Result counts and the latest durations, newest first, over every run,
-    // partial ones included: each result is a real run of its test. A skip
+    // full or not: each result is a real run of its test. A skip
     // is not a run of the test, so it adds neither a count nor a duration.
     let mut results = vec![0u64; ids.len()];
     let mut latest: Vec<Vec<u64>> = vec![Vec::new(); ids.len()];
@@ -520,8 +517,8 @@ fn greedy_cover(tests: &[TestInfo], matrix: &[Row]) -> Vec<Pick> {
 
 /// `Less` when test `a` is to be picked before `b`: the higher failure
 /// chance per second, f / (f + p) / median, where f is the failures it is
-/// expected to newly catch ([`Cover::catches`]) and p its passes in full
-/// runs; then the shorter median, then suite, then name. Chances are
+/// expected to newly catch ([`Cover::catches`]) and p its passes in any
+/// run read; then the shorter median, then suite, then name. Chances are
 /// compared exactly, by cross-multiplying. The only rounding is of the
 /// chance that a row is missed, to parts of [`WHOLE`], so the sums do not
 /// depend on the order of the runs.
