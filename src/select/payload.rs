@@ -207,9 +207,7 @@ impl Analysis {
     pub fn rows(&self) -> u64 {
         self.rows
     }
-    /// Full runs in which no universe test failed, and no test that
-    /// [`super::analyse_listed`] retired, or that left the suite when it was
-    /// taken to be smaller, failed either. An
+    /// Full runs in which no test failed, in the universe or not. An
     /// unfinished run is never one, as the tests it left out may have
     /// failed.
     pub fn green(&self) -> u64 {

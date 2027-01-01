@@ -5,7 +5,7 @@
 //! ([`lines`]) are separate steps over those numbers.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 mod misses;
@@ -175,12 +175,9 @@ pub fn analyse_among(
 ///
 /// Which runs are full is decided on the whole runs, every test in them, so
 /// leaving tests out never makes a run that was cut short count as full. A
-/// run in which only retired tests failed is not a matrix row, as no test
-/// that can run now caught its failure, and it is not green either: it
-/// failed, and counting it green would overstate the confidence. The same
-/// holds of a test of the newest full run that is not in the universe since
-/// the suite was taken to be smaller: a smaller suite never makes a run that
-/// failed green.
+/// run in which any test failed is never green, whatever the universe is. One
+/// in which only tests outside it failed is not a matrix row either, as no
+/// test that can run now caught its failure.
 ///
 /// Whether a run is full decides which runs can be green and what catches
 /// its row, not whether its results count. An unfinished run,
@@ -232,23 +229,18 @@ pub fn analyse_listed(
     let mut passes = vec![0u64; universe.len()];
     let mut matrix: Vec<Row> = Vec::new();
     let mut green = 0;
-    let in_full: HashSet<i64> = tests_of(newest_full).collect();
     for (run, &full) in history.runs().iter().zip(&full) {
         let mut row = Row {
             full,
             failing: Vec::new(),
             failed: vec![None; universe.len()],
         };
-        // Whether a test failed in the run that is out of the universe for
-        // being retired, or for the suite being taken to be smaller.
+        // Whether a test that is not in the universe failed in the run.
         let mut left_out_failed = false;
         for r in run.results() {
             let failed = matches!(r.outcome(), Outcome::Failed | Outcome::Error);
             let Some(&i) = index.get(&r.test_id()) else {
-                if failed && !left_out_failed {
-                    let (suite, name) = name_of(&r.test_id());
-                    left_out_failed = in_full.contains(&r.test_id()) || !eligible(suite, name);
-                }
+                left_out_failed |= failed;
                 continue;
             };
             match r.outcome() {

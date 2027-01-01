@@ -237,3 +237,21 @@ fn a_listing_given_now_makes_no_earlier_run_green() {
     assert_eq!((a.tests().len(), a.green()), (2, 5));
     assert_eq!(a.suite_under(), Some(3));
 }
+
+#[test]
+fn a_run_that_failed_is_never_green_whatever_the_suite_becomes() {
+    // c alone fails in the first run, and the newest full run has no c. The
+    // ten short runs bring c back into the suite, the next drops it again,
+    // and the last brings it back.
+    let day = |names: &[&str]| -> Vec<TestCase> { names.iter().map(|n| t(n, P, 10)).collect() };
+    let mut c_failed = day(&["a", "b", "c"]);
+    c_failed[2] = t("c", F, 10);
+    let mut runs = vec![c_failed, day(&["a", "b", "d"])];
+    assert_eq!(analysis(&store_of(&runs), &[]).unwrap().green(), 1);
+    runs.extend(times(10, &day(&["a", "c"])));
+    for next in [&["a", "b"], &["a", "c"]] {
+        assert_eq!(analysis(&store_of(&runs), &[]).unwrap().green(), 1);
+        runs.push(day(next));
+    }
+    assert_eq!(analysis(&store_of(&runs), &[]).unwrap().green(), 1);
+}

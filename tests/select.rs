@@ -138,7 +138,7 @@ fn selects_from_every_source_by_default() {
     let h = history();
     // The vaelii run is the newest full run, so its tests are the universe;
     // it is the only run any of them failed in. fixtures at 0 ms covers it,
-    // leaving the 4 nextest runs, all green for this universe.
+    // leaving the 4 nextest runs, of which the 2 that did not fail are green.
     let out = h
         .select(&["--min-runs", "1", "--estimator", "empirical"])
         .success();
@@ -151,11 +151,11 @@ fn selects_from_every_source_by_default() {
          poor\t100.0\t100.0\twidgets.sprocket-test\tspins-under-load\n"
     );
     // With the default --min-runs of 120, every test here is new; the
-    // default estimator gives the Wilson lower bound for 4 of 4 green.
+    // default estimator gives the Wilson lower bound for 2 of 2 green.
     let out = h.select(&[]).success();
     assert_eq!(
         stdout(&out),
-        "rich\t100.0\t51.0\twidgets.flywheel-test\tfixtures\n"
+        "rich\t100.0\t34.2\twidgets.flywheel-test\tfixtures\n"
     );
 }
 

@@ -270,8 +270,9 @@ on record, and *poor* tests, which can run after them:
   that list as the universe instead: see **Inventory** and **Groups** below.
 - **Rows.** Every run, full or not, in which a universe test failed
   (`failed` and `error` count alike; `skipped` counts as neither a pass nor
-  a failure). Full runs with no universe failure are *green*. A run that is
-  not full is never green, as the tests it left out may have failed.
+  a failure). Full runs in which no test failed are *green*. A run in which
+  only tests outside the universe failed is neither a row nor green. A run
+  that is not full is never green, as the tests it left out may have failed.
 - **Rich.** Tests are picked one at a time, highest failure chance per
   second first: f / (f + p) / median, where f is the failures the test is
   expected to newly catch (its rows, each counted by the chance that the
