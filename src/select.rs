@@ -629,10 +629,11 @@ pub struct Thresholds {
 /// Decide the rich prefix of a cover from its per-pick `coverage` and
 /// `confidence` percentages, in pick order.
 ///
-/// For each threshold given, find the first pick at or over it. Rich ends
-/// at the pick `rich_len` chooses from those. If any threshold is never
-/// reached, the whole cover is rich and [`Split::unreached`] says which and
-/// how high it got. An empty cover has nothing to split.
+/// Rich ends at the first pick at or over every threshold given, all at
+/// once: a pick can lower the confidence, so one that reaches the last of
+/// them may have lost another. If any threshold is never reached, the whole
+/// cover is rich and [`Split::unreached`] says which and how high it got. An
+/// empty cover has nothing to split.
 pub fn split(coverage: &[f64], confidence: &[f64], thresholds: Thresholds) -> Split {
     if coverage.is_empty() {
         return Split::new(0, Vec::new());
@@ -647,7 +648,8 @@ pub fn split(coverage: &[f64], confidence: &[f64], thresholds: Thresholds) -> Sp
         },
         given => given,
     };
-    let mut firsts = Vec::new();
+    // For each pick, whether it is at or over every threshold.
+    let mut holds = vec![true; coverage.len()];
     let mut unreached = Vec::new();
     for (measure, values, threshold) in [
         (Measure::Coverage, coverage, wanted.coverage),
@@ -656,29 +658,22 @@ pub fn split(coverage: &[f64], confidence: &[f64], thresholds: Thresholds) -> Sp
         let Some(threshold) = threshold else {
             continue;
         };
-        match values.iter().position(|&v| v >= threshold) {
-            Some(i) => firsts.push(i),
-            None => unreached.push(Unreached::new(
+        if !values.iter().any(|&v| v >= threshold) {
+            unreached.push(Unreached::new(
                 measure,
                 threshold,
                 values.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            )),
+            ));
+        }
+        for (holds, &v) in holds.iter_mut().zip(values) {
+            *holds &= v >= threshold;
         }
     }
-    let rich = if unreached.is_empty() {
-        rich_len(&firsts)
-    } else {
-        coverage.len()
-    };
+    let rich = holds
+        .iter()
+        .position(|&holds| holds)
+        .map_or(coverage.len(), |last| last + 1);
     Split::new(rich, unreached)
-}
-
-/// The rich length when every threshold is reached and `firsts` are the
-/// indices of the first picks reaching each: rich must reach all of them,
-/// so the one reached last decides, and rich is never shorter than any
-/// threshold alone would make it.
-fn rich_len(firsts: &[usize]) -> usize {
-    firsts.iter().max().map_or(0, |&last| last + 1)
 }
 
 /// Whether a line's test is to run first or after.

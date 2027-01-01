@@ -187,6 +187,18 @@ fn rich_stops_at_the_first_pick_to_reach_the_confidence_though_the_next_lowers_i
     };
     let decided = split(&cover_coverages(&a), &scores, knob);
     assert_eq!((decided.rich(), decided.unreached()), (3, &[][..]));
+    // With a coverage that only Y reaches, neither stop will do: X is under
+    // the coverage and Y under the confidence. Only E has both.
+    let coverages = cover_coverages(&a);
+    let both = Thresholds {
+        coverage: Some((coverages[2] + coverages[3]) / 2.0),
+        ..knob
+    };
+    let decided_both = split(&coverages, &scores, both);
+    assert_eq!(
+        (decided_both.rich(), decided_both.unreached()),
+        (5, &[][..])
+    );
     // What is printed for the last rich test is the score of those three.
     let lines = lines(&a, &Wilson, decided.rich(), 1000);
     assert_eq!(lines.len(), 3);
