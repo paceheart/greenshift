@@ -483,7 +483,7 @@ fn an_unreached_threshold_is_named_on_stderr() {
     let err = stderr(&out);
     assert!(
         err.starts_with("greenshift: confidence 99.9% not reached; the highest is ")
-            && err.ends_with("%\n")
+            && err.contains(" it takes 3838 green full runs, ")
             && err.lines().count() == 1,
         "{err}"
     );

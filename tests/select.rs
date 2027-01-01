@@ -298,7 +298,8 @@ fn with_both_thresholds_rich_ends_where_the_later_is_reached() {
     assert_eq!(stdout(&out).lines().count(), 2);
     assert_eq!(
         stderr(&out),
-        "greenshift: confidence 50% not reached; the highest is 34.2%\n"
+        "greenshift: confidence 50% not reached; the highest is 34.2%: every failure on record \
+         is caught, and it takes 4 green full runs, of which there are 2\n"
     );
 }
 
@@ -427,4 +428,117 @@ fn a_run_ingested_as_partial_is_not_full_but_its_failures_count() {
         h.select(&["--min-runs", "2"]).success().get_output().stdout,
         out.as_bytes()
     );
+}
+
+/// 125 whole green runs of two tests of one speed, then a run in which only
+/// the first fails and one in which only the second does. The tests are new
+/// to the store in the order given, so that is their order in it.
+fn two_that_tie(tests: [(&str, &str); 2]) -> History {
+    let h = History::new();
+    let green = std::iter::repeat_n(None, 125);
+    record_two(&h, tests, green.chain([Some(0), Some(1)]));
+    h
+}
+
+/// Record a whole run of two tests for each of `reds`, which says which of
+/// them failed in it, if one did.
+fn record_two(h: &History, tests: [(&str, &str); 2], reds: impl Iterator<Item = Option<usize>>) {
+    use greenshift::junit::{Outcome, TestCase};
+    use greenshift::store::{NewRun, Store};
+    use greenshift::tainted::Tainted;
+
+    let mut store = Store::open(&h.db).unwrap();
+    for red in reds {
+        let cases: Vec<TestCase> = (0..2)
+            .map(|i| {
+                let (suite, name) = tests[i];
+                let outcome = match red == Some(i) {
+                    true => Outcome::Failed,
+                    false => Outcome::Passed,
+                };
+                TestCase::new(Tainted::raw(suite), Tainted::raw(name), outcome, Some(10))
+            })
+            .collect();
+        let run = NewRun {
+            commit: None,
+            source: "ci",
+            files: &[],
+            partial: false,
+            branch: None,
+            tag: None,
+            ci_run: None,
+            started_at: None,
+        };
+        store.record_run(&run, &cases).unwrap();
+    }
+}
+
+/// Ask for 95% and for 97% in two commands, which the first and the second
+/// of two tests that tie reach, and check that the two agree on the first.
+fn assert_the_tie_goes_to(h: &History, first: &str, second: &str) {
+    use greenshift::select::{Estimator, Wilson};
+
+    let scores = [2, 1, 0].map(|missed| format!("{:.2}", 100.0 * Wilson.p_green(125, missed)));
+    assert_eq!(scores, ["94.44", "95.64", "97.02"]);
+    let rich = |confidence: &str| -> Vec<String> {
+        // As many runs as no test has, so that only rich tests are listed.
+        let args = ["--confidence", confidence, "--min-runs", "1000"];
+        let out = h.select(&args).success();
+        assert_eq!(stderr(&out), "");
+        // Once more: the same history gives the same lines.
+        assert_eq!(stdout(&out), stdout(&h.select(&args).success()));
+        stdout(&out).lines().map(String::from).collect()
+    };
+    let (at_95, at_97) = (rich("95"), rich("97"));
+    for (i, pair) in at_95.iter().zip(&at_97).enumerate() {
+        assert_eq!(pair.0, pair.1, "the lists first differ at line {}", i + 1);
+    }
+    assert_eq!(at_95, [format!("rich\t50.0\t95.6\t{first}")]);
+    assert_eq!(
+        at_97,
+        [
+            format!("rich\t50.0\t95.6\t{first}"),
+            format!("rich\t100.0\t97.0\t{second}"),
+        ]
+    );
+}
+
+#[test]
+fn name_beats_insertion_order() {
+    let h = two_that_tie([("s", "B"), ("s", "A")]);
+    assert_the_tie_goes_to(&h, "s\tA", "s\tB");
+}
+
+#[test]
+fn suite_beats_name() {
+    let h = two_that_tie([("z", "A"), ("a", "B")]);
+    assert_the_tie_goes_to(&h, "a\tB", "z\tA");
+}
+
+#[test]
+fn a_confidence_out_of_reach_says_how_many_green_runs_it_takes() {
+    let tests = [("s", "A"), ("s", "B")];
+    let green = |n| std::iter::repeat_n(None, n);
+    let h = History::new();
+    let err = |args: &[&str]| stderr(&h.select(args).success());
+    record_two(&h, tests, [Some(0), Some(1)].into_iter().chain(green(10)));
+    assert_eq!(
+        err(&["--confidence", "100"]),
+        "greenshift: confidence 100% not reached; the highest is 72.2%: every failure on record \
+         is caught, and no number of green full runs is enough\n"
+    );
+    // The other estimators have no such count.
+    assert_eq!(
+        err(&["--confidence", "99", "--estimator", "smoothed"]),
+        "greenshift: confidence 99% not reached; the highest is 91.7%\n"
+    );
+    record_two(&h, tests, green(370));
+    // 380 green runs give 98.99917%, which is not shown as 99.00%.
+    assert_eq!(
+        err(&["--confidence", "99"]),
+        "greenshift: confidence 99% not reached; the highest is 98.999%: every failure on record \
+         is caught, and it takes 381 green full runs, of which there are 380\n"
+    );
+    record_two(&h, tests, green(1));
+    assert_eq!(err(&["--confidence", "99"]), "");
 }
