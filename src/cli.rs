@@ -478,6 +478,9 @@ pub enum Backend {
 #[command(mut_arg("db", |db| {
     db.help("History store to read and record the run in (created if missing)")
 }))]
+#[command(mut_arg("blindfold", |blindfold| {
+    blindfold.hide(true).value_parser(refuse_blindfold)
+}))]
 pub struct RunOptions {
     #[command(flatten)]
     pub select: SelectArgs,
@@ -646,6 +649,13 @@ pub struct SelectArgs {
     /// How confidence is estimated.
     #[arg(long, value_enum, default_value_t = EstimatorKind::Wilson)]
     pub estimator: EstimatorKind,
+
+    /// Read the history as if this run, by its id in the store, and every
+    /// run after it had never been recorded. Runs are in order of when they
+    /// started, then of id, whatever their source. The store must hold the
+    /// run.
+    #[arg(long, value_name = "RUN")]
+    pub blindfold: Option<i64>,
 }
 
 #[derive(Debug, Args)]
@@ -725,6 +735,15 @@ impl EstimatorKind {
             EstimatorKind::Smoothed => &Smoothed,
         }
     }
+}
+
+/// The value parser of `run`'s `--blindfold`, which takes no value.
+fn refuse_blindfold(_: &str) -> Result<i64, String> {
+    Err(
+        "`run` records the run it plans, so it cannot plan from a blindfolded history; \
+         use `select`, `plan` or `nextest-filter`"
+            .into(),
+    )
 }
 
 fn percentage(text: &str) -> Result<f64, String> {
@@ -1804,7 +1823,9 @@ pub fn nextest_filter(args: &NextestFilterArgs) -> anyhow::Result<ExitCode> {
 /// the cause as a warning (`greenshift: warning: ...`), and it still
 /// exits 0, so a broken store never stops the tests from running. The
 /// inventory is read first, so a bad one fails, with nothing printed,
-/// before the store is touched.
+/// before the store is touched. With `--blindfold` a missing store is not
+/// created, and one that is missing, cannot be read or does not hold the run
+/// is an error.
 pub fn plan(args: &PlanArgs) -> anyhow::Result<ExitCode> {
     let tests = read_inventory(&args.inventory, plan::parse_inventory)?;
     let (history, groups) = plan_groups(&args.select, &tests)?;
@@ -1821,13 +1842,17 @@ pub fn plan(args: &PlanArgs) -> anyhow::Result<ExitCode> {
 /// suite and name, and whether the store could be used. A missing store
 /// is created empty; an existing one is only read. With no history, or a
 /// store that cannot be created or read, every test is rich; stderr says
-/// which, naming the error as a warning.
+/// which, naming the error as a warning. With `--blindfold` a store that
+/// cannot be used is an error.
 pub fn plan_groups<'t>(
     args: &SelectArgs,
     tests: &'t [plan::InventoryTest],
 ) -> anyhow::Result<(plan::HistoryState, plan::Plan<'t>)> {
     let history = match plan_history(args) {
         Ok(history) => history,
+        // The fallback keeps a broken store from stopping the tests. Nothing
+        // waits to run on a blindfolded plan, so there it is an error.
+        Err(err) if args.blindfold.is_some() && !err.is::<NoRunFromSource>() => return Err(err),
         Err(err) => {
             show_warning(&err);
             return Ok((plan::HistoryState::Error, plan::plan(&[], tests)));
@@ -1897,29 +1922,27 @@ fn run_lein_with_control(
 
 /// The history `plan` reads. A missing store is created, and its history
 /// read through the same connection: none, unless another process wrote
-/// runs to it after the check found it missing. Otherwise as
-/// [`source_history`] reads it.
+/// runs to it after the check found it missing. Otherwise, and always with
+/// `--blindfold`, as [`read_history`] reads it.
 fn plan_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     // Only a store known to be missing is created; any other trouble
     // finding it is left to the read below to name.
-    let store = if matches!(args.db.try_exists(), Ok(false)) {
-        Some(Store::open(&args.db)?)
+    if args.blindfold.is_none() && matches!(args.db.try_exists(), Ok(false)) {
+        source_history(&Store::open(&args.db)?, args)
     } else {
-        Store::open_read_only(&args.db)?
-    };
-    match store {
-        Some(store) => source_history(&store, args),
-        None => Ok(Default::default()),
+        read_history(args)
     }
 }
 
-/// The history of the chosen sources in `store`. A store with runs but
+/// The history of the chosen sources in `store`, up to the blindfold if
+/// there is one: every reader gets its history here, so what is computed
+/// from it knows nothing of the runs left out. A store with runs but
 /// none from the chosen sources is a [`NoRunFromSource`] error, not no
 /// history, so a mistyped `--source` is not taken for a fresh store.
 fn source_history(store: &Store, args: &SelectArgs) -> anyhow::Result<store::History> {
-    let history = store.history(&args.source)?;
+    let history = store.history_before(&args.source, args.blindfold)?;
     if !args.source.is_empty() && history.runs().is_empty() {
-        let stored = store.run_sources()?;
+        let stored = store.run_sources(args.blindfold)?;
         // Counted after the history was read: a run from a chosen source
         // that another process recorded in between makes this no history
         // yet, not a mistyped source.
@@ -2030,13 +2053,19 @@ fn with_lines(
 }
 
 /// The history of the chosen sources in the store, read only: none if
-/// there is no store. Otherwise as [`source_history`] reads it, so a
-/// store with runs but none from the chosen sources is a
-/// [`NoRunFromSource`] error.
+/// there is no store, which with `--blindfold` is an error. Otherwise as
+/// [`source_history`] reads it, so a store with runs but none from the
+/// chosen sources is a [`NoRunFromSource`] error.
 fn read_history(args: &SelectArgs) -> anyhow::Result<store::History> {
     match Store::open_read_only(&args.db)? {
         Some(store) => source_history(&store, args),
-        None => Ok(Default::default()),
+        None => match args.blindfold {
+            Some(run) => Err(anyhow::anyhow!(
+                "no history in {}, so no run {run} to blindfold",
+                Tainted::from(args.db.as_path())
+            )),
+            None => Ok(Default::default()),
+        },
     }
 }
 
@@ -2391,6 +2420,7 @@ mod tests {
         assert_eq!(args.coverage, None);
         assert_eq!(args.confidence, None);
         assert_eq!(args.estimator, EstimatorKind::Wilson);
+        assert_eq!(args.blindfold, None);
     }
 
     #[test]
@@ -2410,8 +2440,11 @@ mod tests {
             "99.5",
             "--estimator",
             "smoothed",
+            "--blindfold",
+            "12",
         ])
         .unwrap();
+        assert_eq!(args.blindfold, Some(12));
         assert_eq!(args.db, PathBuf::from("h.sqlite"));
         assert_eq!(args.source, ["ci", "nightly"]);
         assert_eq!(args.min_runs, 7);
@@ -2581,5 +2614,6 @@ mod tests {
         assert!(select_args(&["--source", ""]).is_err());
         assert!(select_args(&["--min-runs", "-1"]).is_err());
         assert!(select_args(&["--estimator", "bayes"]).is_err());
+        assert!(select_args(&["--blindfold", "latest"]).is_err());
     }
 }
