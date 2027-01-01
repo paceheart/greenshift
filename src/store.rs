@@ -333,6 +333,8 @@ pub enum StoreError {
         "\"{path}\" is SQLite's special name for a private in-memory database, not a file; pass a real path"
     )]
     MemoryPath { path: Tainted },
+    #[error("history store {path} has no run {run}")]
+    NoSuchRun { path: Tainted, run: i64 },
 }
 
 /// A run about to be recorded.
@@ -836,24 +838,44 @@ impl Store {
     /// older than version 7, opened read-only, has no `started_at`: its runs
     /// are read as if migrated, by `ingested_at`.
     pub fn history(&self, sources: &[String]) -> Result<History, StoreError> {
+        self.history_before(sources, None)
+    }
+
+    /// [`Store::history`] as it would be had the run `before`, and every run
+    /// after it in that order, never been recorded; all of it with `None`.
+    /// `before` can be a run from any source, not only from `sources`. One
+    /// that is not in the store is a [`StoreError::NoSuchRun`].
+    pub fn history_before(
+        &self,
+        sources: &[String],
+        before: Option<i64>,
+    ) -> Result<History, StoreError> {
         let sqlite = sqlite_err(&self.path);
         let tx = self.conn.unchecked_transaction().map_err(&sqlite)?;
-        let filter = if sources.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "WHERE u.source IN ({})",
-                vec!["?"; sources.len()].join(", ")
-            )
-        };
+        if let Some(run) = before {
+            let stored: bool = tx
+                .query_row(
+                    "SELECT EXISTS (SELECT 1 FROM runs WHERE id = ?1)",
+                    [run],
+                    |row| row.get(0),
+                )
+                .map_err(&sqlite)?;
+            if !stored {
+                return Err(StoreError::NoSuchRun {
+                    path: self.path.clone(),
+                    run,
+                });
+            }
+        }
+        let mut filter = format!("WHERE {}", self.is_before(before));
+        if !sources.is_empty() {
+            let chosen = vec!["?"; sources.len()].join(", ");
+            filter.push_str(&format!(" AND u.source IN ({chosen})"));
+        }
         // A version 1 store, opened read-only, has no `partial` column:
         // its runs were all recorded as whole.
         let partial = if self.version >= 2 { "u.partial" } else { "0" };
-        let started = if self.version >= 7 {
-            "coalesce(u.started_at, u.ingested_at)"
-        } else {
-            "u.ingested_at"
-        };
+        let started = self.started();
         let mut runs: Vec<StoredRunBuilder> = tx
             .prepare(&format!(
                 "SELECT u.id, u.source, {partial} FROM runs u {filter} ORDER BY {started}, u.id"
@@ -926,10 +948,39 @@ impl Store {
 }
 
 impl Store {
-    /// How many runs the store holds from each source, by source.
-    pub fn run_sources(&self) -> Result<Vec<(String, i64)>, StoreError> {
+    /// When the run `u` started, in SQL: what [`Store::history`] orders
+    /// runs by, before their ids.
+    fn started(&self) -> &'static str {
+        if self.version >= 7 {
+            "coalesce(u.started_at, u.ingested_at)"
+        } else {
+            "u.ingested_at"
+        }
+    }
+
+    /// Whether the run `u` comes before the run `before` in
+    /// [`Store::history`]'s order, in SQL; every run does with `None`.
+    fn is_before(&self, before: Option<i64>) -> String {
+        let started = self.started();
+        match before {
+            Some(run) => {
+                format!(
+                    "({started}, u.id) < (SELECT {started}, u.id FROM runs u WHERE u.id = {run})"
+                )
+            }
+            None => "1".to_owned(),
+        }
+    }
+
+    /// How many runs the store holds from each source, by source, of those
+    /// [`Store::history_before`] reads.
+    pub fn run_sources(&self, before: Option<i64>) -> Result<Vec<(String, i64)>, StoreError> {
         self.conn
-            .prepare("SELECT source, count(*) FROM runs GROUP BY source ORDER BY source")
+            .prepare(&format!(
+                "SELECT u.source, count(*) FROM runs u WHERE {}
+                 GROUP BY u.source ORDER BY u.source",
+                self.is_before(before)
+            ))
             .and_then(|mut stmt| {
                 stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect()

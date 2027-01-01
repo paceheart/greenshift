@@ -1591,3 +1591,35 @@ fn a_version_7_store_read_only_holds_no_backfill_skip() {
         Some("none-ran")
     );
 }
+
+#[test]
+fn history_before_a_run_of_a_version_1_store_goes_by_when_runs_were_ingested() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("history.sqlite");
+    version_1_store(&path);
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "UPDATE runs SET ingested_at = '2026-01-02T00:00:00.000Z';
+             INSERT INTO runs (id, source, ingested_at)
+             VALUES (2, 'nextest', '2026-01-01T00:00:00.000Z'),
+                    (3, 'junit', '2026-01-03T00:00:00.000Z');",
+        )
+        .unwrap();
+    let store = Store::open_read_only(&path).unwrap().unwrap();
+    let before = |run| -> Vec<i64> {
+        let history = store.history_before(&[], Some(run)).unwrap();
+        history.runs().iter().map(|run| run.id()).collect()
+    };
+    assert_eq!(before(3), [2, 1]);
+    assert_eq!(before(1), [2]);
+    assert!(before(2).is_empty());
+    assert_eq!(
+        store.run_sources(Some(3)).unwrap(),
+        [("nextest".to_owned(), 2)]
+    );
+    assert!(matches!(
+        store.history_before(&[], Some(4)),
+        Err(StoreError::NoSuchRun { run: 4, .. })
+    ));
+}

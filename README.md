@@ -227,6 +227,7 @@ RTPTorrent is licensed CC BY 4.0. The few HikariCP jobs in
 greenshift select [--db PATH] [--source NAME]... [--min-runs N]
                   [--coverage N] [--confidence N]
                   [--estimator wilson|empirical|smoothed]
+                  [--blindfold RUN]
 ```
 
 `select` reads the store and writes nothing. It sorts the tests of your
@@ -341,12 +342,22 @@ reached. For a confidence by the default estimator it also says how many green
 full runs that would take: with no failing run missed, G of them give
 G / (G + 1.96²).
 
+`--blindfold RUN` reads the history as if that run and every run after it
+had never been recorded, to see what would have been selected before it.
+RUN is the run's id in the store (`runs.id`). Runs are in order of when they
+started, and those that started together in order of id. The run can be from
+any source: with `--source` too, the chosen sources' runs before it are
+read. With the oldest run there is no history. A run that is not in the
+store, or a store that is missing, is an error. `nextest-filter` and `plan`
+take it too; `run` refuses it, as it records the run it plans.
+
 Exit status:
 
 - 0: the selection was printed. That can be nothing at all: with no row
   there is no rich test, and until a test has `--min-runs` results it is
   new, so a young history lists nothing.
-- 1: an error, such as a `--db` file that is not a greenshift store.
+- 1: an error, such as a `--db` file that is not a greenshift store or a
+  `--blindfold` run that is not in it.
 - 2: no full run from the chosen sources, or no store at all. stderr says
   `no history: run the full suite` and nothing is printed to stdout.
   Runs from the source but none of them full, and a store with no runs,
@@ -363,6 +374,7 @@ greenshift nextest-filter --inventory FILE [--rich | --poor]
                           [--db PATH] [--source NAME]...
                           [--min-runs N] [--coverage N] [--confidence N]
                           [--estimator wilson|empirical|smoothed]
+                          [--blindfold RUN]
 ```
 
 `nextest-filter` takes `select`'s options, works out `select`'s lines
@@ -439,6 +451,7 @@ warning instead of `no history`, as `select` does.
 greenshift plan --inventory FILE [--db PATH] [--source NAME]...
                 [--min-runs N] [--coverage N] [--confidence N]
                 [--estimator wilson|empirical|smoothed]
+                [--blindfold RUN]
 ```
 
 `plan` is `nextest-filter` for any test runner. It takes `select`'s
@@ -478,7 +491,9 @@ It prints one line of JSON:
   be created; it exists but cannot be read, is corrupt, or is not a
   greenshift store; or it has runs but none from the `--source` given.
   Runs from that source but none of them full are no history yet, and
-  `ok`. An existing store is only read, never migrated or written.
+  `ok`. An existing store is only read, never migrated or written. With
+  `--blindfold` a missing store is not created, and a store that is
+  missing, cannot be read or does not hold the run is an error (exit 1).
 - **Tests.** A test is its `suite` and `name`, both required strings
   (the suite may be empty), compared exactly with the store's suite and
   name as ingested. Other members are ignored, blank lines are skipped,
@@ -526,7 +541,8 @@ Exit status:
 - 1: the inventory could not be used, and nothing is printed to stdout:
   it cannot be read, or a line of it is not a JSON object with string
   `suite` and `name` (stderr names the line). No line is skipped, as a
-  skipped test would be in neither group.
+  skipped test would be in neither group. Or `--blindfold` was given and
+  the store could not be used or does not hold the run.
 - 2: a usage error, such as no `--inventory`.
 
 In CI, run the plan's groups whatever its `status`, and turn `warning`
