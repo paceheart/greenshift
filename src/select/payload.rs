@@ -11,6 +11,7 @@ pub struct TestInfo {
     median_eighths: u128,
     passes: u64,
     results: u64,
+    reported: bool,
 }
 
 impl TestInfo {
@@ -35,6 +36,7 @@ pub struct Analysis {
     cover: Vec<Pick>,
     rows: u64,
     green: u64,
+    suite_under: Option<u64>,
 }
 
 /// A threshold no prefix of the cover reached.
@@ -116,6 +118,15 @@ impl TestInfo {
             median_eighths,
             passes,
             results,
+            reported: true,
+        }
+    }
+    /// A listed test that no run read has reported, not even as skipped: it
+    /// has no result, and `median_eighths` is what it is taken to last.
+    pub fn never_reported(suite: Tainted, name: Tainted, median_eighths: u128) -> Self {
+        Self {
+            reported: false,
+            ..Self::new(suite, name, median_eighths, 0, 0)
         }
     }
     pub fn suite(&self) -> &Tainted {
@@ -123,6 +134,10 @@ impl TestInfo {
     }
     pub fn name(&self) -> &Tainted {
         &self.name
+    }
+    /// Whether any run read has reported the test, if only as skipped.
+    pub fn is_reported(&self) -> bool {
+        self.reported
     }
     /// Median duration in eighths of a millisecond, so medians of medians
     /// stay exact; see [`TestInfo::median_ms`].
@@ -164,7 +179,21 @@ impl Analysis {
             cover,
             rows,
             green,
+            suite_under: None,
         }
+    }
+    /// The analysis of a history whose latest runs are taken for the whole
+    /// suite though each has fewer than `green_bar` results.
+    pub fn with_suite_under(self, green_bar: u64) -> Self {
+        Self {
+            suite_under: Some(green_bar),
+            ..self
+        }
+    }
+    /// The fewest results a run must have to count as green, when the runs
+    /// now taken for the whole suite have fewer, so that none of them does.
+    pub fn suite_under(&self) -> Option<u64> {
+        self.suite_under
     }
     /// The universe, by suite and then name.
     pub fn tests(&self) -> &[TestInfo] {
@@ -178,8 +207,7 @@ impl Analysis {
     pub fn rows(&self) -> u64 {
         self.rows
     }
-    /// Full runs in which no universe test failed, and no test that
-    /// [`super::analyse_among`]'s `eligible` left out failed either. An
+    /// Full runs in which no test failed, in the universe or not. An
     /// unfinished run is never one, as the tests it left out may have
     /// failed.
     pub fn green(&self) -> u64 {

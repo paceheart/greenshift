@@ -8,10 +8,11 @@
 //! nextest refuses a whole filterset when any `binary_id(=...)` in it
 //! matches no binary it knows, so terms are kept only for binaries in the
 //! current inventory: `cargo nextest list --message-format json`. The
-//! selection itself is made from the tests the inventory has (see
-//! [`Listing::has`]): a gone binary's tests, and a full listing's gone
-//! tests, are never rich. A binaries-only listing names no tests, so a
-//! test gone from a binary it lists can still be.
+//! selection itself is made for the tests the inventory has (see
+//! [`Listing::named`] and [`Listing::has`]): a gone binary's tests, and a
+//! full listing's gone tests, are never rich. A binaries-only listing names
+//! no tests, so the run `select` takes the suite from stands in for it, and a
+//! test gone from a binary it lists can still be rich.
 
 use std::fmt::Write;
 
@@ -94,7 +95,8 @@ pub use payload::{BinaryIds, Listing};
 
 /// A `cargo nextest list --message-format json` listing, full
 /// (`rust-suites`) or `--list-type binaries-only` (`rust-binaries`):
-/// each entry's `binary-id` and, when it has them, its `testcases`.
+/// each entry's `binary-id` and, when it has them, the `testcases` that can
+/// run.
 pub fn listing(json: &str) -> Result<Listing, InventoryError> {
     let value: serde_json::Value =
         serde_json::from_str(json).map_err(|err| InventoryError(err.to_string()))?;
@@ -117,9 +119,19 @@ pub fn listing(json: &str) -> Result<Listing, InventoryError> {
             let cases = cases
                 .as_object()
                 .ok_or_else(|| InventoryError("testcases are not an object".to_owned()))?;
-            listing
-                .tests
-                .insert(id.to_owned(), cases.keys().cloned().collect());
+            // A testcase that the listing's filters, or its being ignored,
+            // leave out is a `mismatch`: a run does not reach it.
+            let can_run = |case: &serde_json::Value| {
+                case.pointer("/filter-match/status")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("mismatch")
+            };
+            let names = cases
+                .iter()
+                .filter(|(_, case)| can_run(case))
+                .map(|(name, _)| name.clone())
+                .collect();
+            listing.tests.insert(id.to_owned(), names);
         }
         listing.binaries.insert(id.to_owned());
     }

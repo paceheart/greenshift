@@ -296,7 +296,8 @@ fn a_thousand_runs_of_two_tests_do_not_sink_the_confidence_for_one_odd_day() {
             let all = 100.0 * Wilson.p_green(green as u64, 0);
             // The whole suite is the two tests, or the thousand are among
             // runs of a larger one, marked partial or only too short to be
-            // full: the same every way.
+            // full: the same every way, but that so many short runs in a row
+            // that nothing marks are taken for the suite.
             for (others, partial) in [(0, false), (10, true), (10, false)] {
                 let a = history_with(green, others, partial, &thousand);
                 let (f, both) = f_then_e(&a);
@@ -304,7 +305,8 @@ fn a_thousand_runs_of_two_tests_do_not_sink_the_confidence_for_one_odd_day() {
                     others + 2, if partial { ", marked partial" } else { "" }, k as f64 / (n + 2) as f64);
                 assert!((f - want).abs() < 0.01, "{name} {green} {partial}: {f}");
                 assert_close(both, all);
-                assert_eq!((a.tests().len(), a.green()), (others + 2, green as u64));
+                let suite = if partial { others + 2 } else { 2 };
+                assert_eq!((a.tests().len(), a.green()), (suite, green as u64));
                 // The chance itself: one row, less what is certain.
                 let doubt = a.cover()[0].misses();
                 assert_close(
@@ -325,9 +327,7 @@ fn a_thousand_runs_of_one_test_say_nothing_of_another() {
     for green in [100, 1000] {
         let c = |rows| 100.0 * Wilson.p_green(green as u64, rows);
         let scored = |day: Day| {
-            let of = |partial| history_with(green, 10, partial, &a_thousand(day, None));
-            let a = of(true);
-            assert_eq!(of(false), a);
+            let a = history_with(green, 10, true, &a_thousand(day, None));
             assert_eq!((a.tests().len(), a.green()), (12, green as u64));
             let of_picks: Vec<String> = picks(&a).iter().map(|p| p.to_string()).collect();
             (of_picks, cover_confidences(&a, &Wilson))
@@ -344,6 +344,15 @@ fn a_thousand_runs_of_one_test_say_nothing_of_another() {
         assert_eq!(
             (picked, got),
             (vec!["F".into(), "E".into()], vec![c(1), c(0)])
+        );
+    }
+    // Marked by nothing, the thousand are taken for a suite of their one
+    // test. They are no more green for it.
+    for (day, only) in [((Some(F), None), "E"), ((None, Some(F)), "F")] {
+        let a = history_with(100, 10, false, &a_thousand(day, None));
+        assert_eq!(
+            (picks(&a), a.tests().len(), a.green()),
+            (vec![only], 1, 100)
         );
     }
     // The only history: a suite of the one test.

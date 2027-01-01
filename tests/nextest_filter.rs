@@ -589,6 +589,153 @@ fn a_full_listing_leaves_out_tests_gone_from_a_binary_it_lists() {
 }
 
 #[test]
+fn a_full_listing_adds_the_tests_the_newest_full_run_lacks() {
+    // No run after the first is full, and `later` is in none that is.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    let runs: [&[(&str, bool)]; 3] = [
+        &[("A", false), ("B", false), ("C", false), ("D", false)],
+        &[("A", false), ("later", false)],
+        &[("A", false), ("later", false)],
+    ];
+    for (i, run) in runs.iter().enumerate() {
+        let file = dir.path().join(format!("run{i}.xml"));
+        std::fs::write(&file, junit_of(run)).unwrap();
+        greenshift()
+            .arg("ingest")
+            .arg("--db")
+            .arg(&db)
+            .args(["--commit", &format!("{i:07x}")])
+            .arg(&file)
+            .assert()
+            .success();
+    }
+    let poor = |listing: &str| {
+        let out = greenshift()
+            .arg("nextest-filter")
+            .arg("--db")
+            .arg(&db)
+            .args(["--inventory", "-", "--min-runs", "2", "--poor"])
+            .write_stdin(listing)
+            .assert()
+            .success();
+        String::from_utf8(out.get_output().stdout.clone()).unwrap()
+    };
+    assert_eq!(
+        poor(
+            r#"{"rust-suites":{"s":{"binary-id":"s","status":"listed","testcases":{"A":{},"later":{}}}}}"#
+        ),
+        "(binary_id(=s) & test(=A)) | (binary_id(=s) & test(=later))\n"
+    );
+    // A binaries-only listing names no test, so the newest full run does.
+    assert_eq!(
+        poor(r#"{"rust-binaries":{"s":{"binary-id":"s"}}}"#),
+        "(binary_id(=s) & test(=A))\n"
+    );
+}
+
+/// A test's suite, name, whether it failed, and its seconds.
+type Case<'a> = (&'a str, &'a str, bool, &'a str);
+
+/// The filterset `class` gets from `listing` and a store of `runs`, each its
+/// cases and whether it is partial.
+fn filter_after(runs: &[(Vec<Case<'_>>, bool)], listing: &str, class: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("history.sqlite");
+    for (i, (cases, partial)) in runs.iter().enumerate() {
+        let cases: String = cases
+            .iter()
+            .map(|(suite, name, failed, time)| {
+                let suite = if suite.is_empty() {
+                    String::new()
+                } else {
+                    format!(" classname=\"{suite}\"")
+                };
+                let body = if *failed { "<failure/>" } else { "" };
+                format!("<testcase{suite} name=\"{name}\" time=\"{time}\">{body}</testcase>")
+            })
+            .collect();
+        let file = dir.path().join(format!("run{i}.xml"));
+        let xml = format!("<testsuites><testsuite name=\"\">{cases}</testsuite></testsuites>");
+        std::fs::write(&file, xml).unwrap();
+        let mut ingest = greenshift();
+        ingest.arg("ingest").arg("--db").arg(&db);
+        ingest.args(["--commit", &format!("{i:07x}")]);
+        if *partial {
+            ingest.arg("--partial");
+        }
+        ingest.arg(&file).assert().success();
+    }
+    let out = greenshift()
+        .arg("nextest-filter")
+        .arg("--db")
+        .arg(&db)
+        .args(["--inventory", "-", "--min-runs", "1", class])
+        .write_stdin(listing)
+        .assert()
+        .success();
+    String::from_utf8(out.get_output().stdout.clone()).unwrap()
+}
+
+#[test]
+fn a_listed_test_that_cannot_run_is_not_picked_for_one_that_can() {
+    // A and B failed together and B is the quicker, but B is ignored now.
+    let listing = |b: &str| {
+        format!(
+            r#"{{"rust-suites":{{"s":{{"binary-id":"s","status":"listed","testcases":{{
+            "A":{{"ignored":false,"filter-match":{{"status":"matches"}}}},
+            "B":{b}}}}}}}}}"#
+        )
+    };
+    let runs = [
+        (vec![("s", "A", false, "1.0")], false),
+        (
+            vec![("s", "A", true, "1.0"), ("s", "B", true, "0.001")],
+            true,
+        ),
+    ];
+    let ignored = r#"{"ignored":true,"filter-match":{"status":"mismatch","reason":"ignored"}}"#;
+    assert_eq!(filter_after(&runs, &listing(ignored), "--poor"), "none()\n");
+    // While B can run, it is the pick, and A can wait.
+    let runnable = r#"{"ignored":false,"filter-match":{"status":"matches"}}"#;
+    assert_eq!(
+        filter_after(&runs, &listing(runnable), "--poor"),
+        "(binary_id(=s) & test(=A))\n"
+    );
+}
+
+#[test]
+fn history_with_no_suite_does_not_make_a_test_with_its_own_poor() {
+    // b::x caught the one failure. Ten later runs of x say no suite, and a
+    // term for them would match b::x too.
+    let mut runs = vec![(
+        vec![("b", "x", true, "0.01"), ("b", "y", false, "0.01")],
+        false,
+    )];
+    runs.extend((0..10).map(|_| (vec![("", "x", false, "0.01")], false)));
+    let listing = |names: &[&str]| {
+        let cases: Vec<String> = names
+            .iter()
+            .map(|n| format!(r#""{n}":{{"ignored":false,"filter-match":{{"status":"matches"}}}}"#))
+            .collect();
+        format!(
+            r#"{{"rust-suites":{{"b":{{"binary-id":"b","status":"listed","testcases":{{{}}}}}}}}}"#,
+            cases.join(",")
+        )
+    };
+    assert_eq!(
+        filter_after(&runs, &listing(&["x", "y"]), "--poor"),
+        "(binary_id(=b) & test(=y))\n"
+    );
+    // A test that no run names with its suite still goes by its name alone.
+    let unnamed = [(vec![("", "x", false, "0.01")], false)];
+    assert_eq!(
+        filter_after(&unnamed, &listing(&["x"]), "--poor"),
+        "test(=x)\n"
+    );
+}
+
+#[test]
 fn the_inventory_can_come_from_stdin() {
     let mut p = Project::new();
     p.run(&[]);
