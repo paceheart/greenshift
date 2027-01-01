@@ -597,8 +597,9 @@ pub struct IngestArgs {
     pub source: String,
 
     /// The files hold only part of the suite (one pass of several, say,
-    /// when another wrote no JUnit). Such a run never counts as full, but
-    /// its results still count towards each test's results.
+    /// when another wrote no JUnit). Such a run never counts as full.
+    /// `select` counts its passes and failures as it counts a full run's,
+    /// and neither for a test it does not hold.
     #[arg(long)]
     pub partial: bool,
 
@@ -2056,7 +2057,27 @@ fn with_history(
     let lines = select::lines(&analysis, estimator, decided.rich(), args.min_runs);
     let code = written(write(Some(lines.as_slice())))?;
     for missed in decided.unreached() {
-        eprintln!("greenshift: {missed}");
+        // A threshold is out of reach only of the whole cover, which misses
+        // no row: what is wanting is green runs.
+        let why = match (missed.measure(), args.estimator) {
+            (select::Measure::Confidence, EstimatorKind::Wilson) => {
+                let takes = match Wilson::green_needed(missed.wanted()) {
+                    Some(green) => format!(
+                        "it takes {green} green full runs, of which there are {}",
+                        analysis.green()
+                    ),
+                    None if missed.wanted() >= 100.0 => {
+                        "no number of green full runs is enough".to_owned()
+                    }
+                    None => "it takes more than a billion green full runs".to_owned(),
+                };
+                format!(
+                    ": the picks caught every run where a currently listed test failed, and {takes}"
+                )
+            }
+            _ => String::new(),
+        };
+        eprintln!("greenshift: {missed}{why}");
     }
     Ok(code)
 }

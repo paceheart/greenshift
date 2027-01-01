@@ -1,5 +1,8 @@
 use super::*;
 
+mod cohorts;
+mod extremes;
+
 /// `p` as the percentage `select` prints.
 fn pct(p: f64) -> String {
     format!("{:.1}", 100.0 * p)
@@ -402,19 +405,20 @@ fn the_universe_is_the_newest_full_run() {
 }
 
 #[test]
-fn a_short_run_is_not_full() {
+fn a_short_run_is_not_full_but_its_results_count() {
     let store = store_of(&[
         with(fillers(10), &[t("a", P, 10)]),
         vec![t("a", F, 10), t("only_short", F, 10)],
     ]);
-    // Run 2 has 2 results, under 90% of 11: not a row, not the universe.
+    // Run 2 has 2 results, under 90% of 11: not the universe, but a's
+    // failure in it makes a row.
     let lines = out(&store, 0);
-    assert_eq!(rich(&lines), Vec::<&str>::new());
+    assert_eq!(rich(&lines), ["a"]);
     assert!(!lines.iter().any(|l| l.contains("only_short")), "{lines:?}");
     let a = analysis(&store, &[]).unwrap();
-    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 1, 11));
-    // Its results still count towards min-runs: a has 2, the fillers 1.
-    assert!(out(&store, 2).iter().all(|l| l.ends_with("\ts\ta")));
+    assert_eq!((a.rows(), a.green(), a.tests().len()), (1, 1, 11));
+    // Its results count towards min-runs: a has 2, the fillers 1.
+    assert_eq!(out(&store, 2), ["rich\t100.0\t100.0\ts\ta"]);
 }
 
 #[test]
@@ -519,7 +523,7 @@ fn every_test_eligible_still_counts_a_run_failing_only_gone_tests_green() {
 #[test]
 fn leaving_tests_out_never_makes_a_short_run_full() {
     // Run 2 was cut short: 2 of 12 results, so not full, though it has
-    // every eligible test. Run 3 is marked partial.
+    // every eligible test. Run 3 is marked partial. Each makes a row.
     let mut store = store_of(&[
         with(fillers(10), &[t("b", P, 10), t("c", P, 10)]),
         vec![t("b", F, 10), t("c", P, 10)],
@@ -527,10 +531,174 @@ fn leaving_tests_out_never_makes_a_short_run_full() {
     record_as(&mut store, "ci", true, &[t("b", P, 10), t("c", F, 10)]);
     let history = store.history(&[]).unwrap();
     let a = analyse_among(&history, among(&["b", "c"])).unwrap();
-    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 1, 2));
-    assert!(a.cover().is_empty(), "{a:?}");
-    // Their results still count towards min-runs.
+    assert_eq!((a.rows(), a.green(), a.tests().len()), (2, 1, 2));
+    assert_eq!(picks(&a), ["b", "c"]);
+    // Their results count towards min-runs.
     assert!(a.tests().iter().all(|t| t.results() == 3), "{a:?}");
+}
+
+#[test]
+fn a_failure_in_a_partial_run_is_a_row() {
+    // The newest run fails a, in a run recorded as partial.
+    for outcome in [F, E] {
+        let mut store = store_of(&[with(fillers(10), &[t("a", P, 10)])]);
+        record_as(&mut store, "ci", true, &[t("a", outcome, 10)]);
+        let a = analysis(&store, &[]).unwrap();
+        assert_eq!((a.rows(), a.green(), a.tests().len()), (1, 1, 11));
+        assert_eq!(out(&store, 120), ["rich\t100.0\t100.0\ts\ta"]);
+    }
+}
+
+#[test]
+fn a_partial_run_before_the_first_full_run_is_a_row_too() {
+    let mut store = Store::open_in_memory().unwrap();
+    record_as(&mut store, "ci", true, &[t("a", F, 10)]);
+    record(&mut store, "ci", &with(fillers(10), &[t("a", P, 10)]));
+    assert_eq!(picks(&analysis(&store, &[]).unwrap()), ["a"]);
+}
+
+/// What `analysis` says of the universe test `name`.
+fn info<'a>(analysis: &'a Analysis, name: &str) -> &'a TestInfo {
+    analysis
+        .tests()
+        .iter()
+        .find(|t| t.name().as_raw() == name)
+        .unwrap_or_else(|| panic!("{name} is not in the universe"))
+}
+
+/// A test's passes, and its failures and errors, in any run read.
+fn passed_and_failed(analysis: &Analysis, name: &str) -> (u64, u64) {
+    let test = info(analysis, name);
+    (test.passes(), test.results() - test.passes())
+}
+
+#[test]
+fn passes_in_a_partial_run_count_and_change_the_ranking() {
+    // a and b each fail once and pass twice in full runs, so a goes first
+    // by name. a's pass in the partial run lowers its failure rate to 1 in
+    // 4, under b's 1 in 3, so b goes first.
+    let mut store = store_of(&[
+        vec![t("a", F, 10), t("b", P, 10), t("c", P, 10)],
+        vec![t("a", P, 10), t("b", F, 10), t("c", P, 10)],
+        vec![t("a", P, 10), t("b", P, 10), t("c", P, 10)],
+    ]);
+    let passes = |a: &Analysis| a.tests().iter().map(|t| t.passes()).collect::<Vec<_>>();
+    let before = analysis(&store, &[]).unwrap();
+    assert_eq!(picks(&before), ["a", "b"]);
+    record_as(&mut store, "ci", true, &[t("a", P, 10), t("c", F, 10)]);
+    let after = analysis(&store, &[]).unwrap();
+    assert_eq!(picks(&after), ["b", "a", "c"]);
+    assert_eq!(passes(&before), [2, 2, 3]);
+    assert_eq!(passes(&after), [3, 2, 3]);
+    assert_eq!((after.rows(), after.green()), (3, 1));
+}
+
+#[test]
+fn a_short_runs_pass_and_failure_both_count() {
+    // As above, in a run too short to be full and not marked partial: 2
+    // results of 13.
+    let mut store = store_of(&[
+        with(fillers(10), &[t("a", F, 10), t("b", P, 10), t("c", P, 10)]),
+        with(fillers(10), &[t("a", P, 10), t("b", F, 10), t("c", P, 10)]),
+        with(fillers(10), &[t("a", P, 10), t("b", P, 10), t("c", P, 10)]),
+    ]);
+    assert_eq!(picks(&analysis(&store, &[]).unwrap()), ["a", "b"]);
+    record(&mut store, "ci", &[t("a", P, 10), t("c", F, 10)]);
+    let after = analysis(&store, &[]).unwrap();
+    assert_eq!(picks(&after), ["b", "a", "c"]);
+    assert_eq!(passed_and_failed(&after, "a"), (3, 1));
+    assert_eq!(passed_and_failed(&after, "c"), (3, 1));
+    assert_eq!((after.rows(), after.green()), (3, 1));
+}
+
+#[test]
+fn a_run_that_stops_counts_what_it_ran_and_nothing_for_what_it_did_not_reach() {
+    // One run passes c, fails a and stops before b, whether or not it is
+    // marked partial.
+    for partial in [true, false] {
+        let mut store = store_of(&[with(
+            fillers(10),
+            &[t("a", P, 10), t("b", P, 10), t("c", P, 10)],
+        )]);
+        let before = analysis(&store, &[]).unwrap();
+        for name in ["a", "b", "c"] {
+            assert_eq!(passed_and_failed(&before, name), (1, 0), "{name}");
+        }
+        record_as(&mut store, "ci", partial, &[t("c", P, 10), t("a", F, 10)]);
+        let after = analysis(&store, &[]).unwrap();
+        assert_eq!(passed_and_failed(&after, "c"), (2, 0), "{partial}");
+        assert_eq!(passed_and_failed(&after, "a"), (1, 1), "{partial}");
+        // b is still in the set of tests, with nothing added.
+        assert_eq!(info(&after, "b"), info(&before, "b"), "{partial}");
+        assert_eq!(picks(&after), ["a"], "{partial}");
+        assert_eq!((after.rows(), after.green()), (1, 1), "{partial}");
+    }
+}
+
+#[test]
+fn no_unfinished_run_changes_the_set_of_tests() {
+    let names = |a: &Analysis| {
+        a.tests()
+            .iter()
+            .map(|t| t.name().as_raw().to_string())
+            .collect::<Vec<_>>()
+    };
+    let suite = with(fillers(10), &[t("a", P, 10), t("b", P, 10)]);
+    let before = names(&analysis(&store_of(std::slice::from_ref(&suite)), &[]).unwrap());
+    // Each is the newest run, leaves tests out and holds one never seen.
+    for (partial, unfinished) in [
+        (true, vec![t("a", F, 10), t("unseen", F, 10)]),
+        (true, with(fillers(20), &[t("unseen", P, 10)])),
+        (false, vec![t("a", F, 10), t("unseen", F, 10)]),
+        (false, vec![t("a", P, 10), t("unseen", P, 10)]),
+    ] {
+        let mut store = store_of(std::slice::from_ref(&suite));
+        record_as(&mut store, "ci", partial, &unfinished);
+        assert_eq!(names(&analysis(&store, &[]).unwrap()), before, "{partial}");
+    }
+}
+
+#[test]
+fn a_skip_in_an_unfinished_run_is_neither_a_pass_nor_a_failure() {
+    for partial in [true, false] {
+        let mut store = store_of(&[with(fillers(10), &[t("a", F, 10), t("b", P, 10)])]);
+        let before = analysis(&store, &[]).unwrap();
+        record_as(&mut store, "ci", partial, &[t("a", S, 10), t("b", S, 10)]);
+        assert_eq!(analysis(&store, &[]).unwrap(), before, "{partial}");
+    }
+}
+
+#[test]
+fn an_unfinished_run_with_no_failure_adds_its_passes_but_is_not_green() {
+    for partial in [true, false] {
+        let mut store = store_of(&[
+            with(fillers(10), &[t("a", F, 10), t("b", P, 10)]),
+            with(fillers(10), &[t("a", P, 10), t("b", F, 10)]),
+            with(fillers(10), &[t("a", P, 10), t("b", P, 10)]),
+        ]);
+        let before = analysis(&store, &[]).unwrap();
+        assert_eq!(picks(&before), ["a", "b"]);
+        record_as(&mut store, "ci", partial, &[t("a", P, 10), t("b", S, 10)]);
+        let after = analysis(&store, &[]).unwrap();
+        // a's pass puts it behind b; b's skip is nothing.
+        assert_eq!(picks(&after), ["b", "a"], "{partial}");
+        assert_eq!(passed_and_failed(&after, "a"), (3, 1), "{partial}");
+        assert_eq!(info(&after, "b"), info(&before, "b"), "{partial}");
+        assert_eq!((after.rows(), after.green()), (2, 1), "{partial}");
+    }
+}
+
+#[test]
+fn a_partial_run_failing_no_universe_test_is_neither_a_row_nor_green() {
+    // `old` is not in the newest full run; `b` is, but is left out below.
+    let mut store = store_of(&[with(fillers(10), &[t("a", P, 10), t("b", P, 10)])]);
+    record_as(&mut store, "ci", true, &[t("a", P, 10), t("old", F, 10)]);
+    let a = analysis(&store, &[]).unwrap();
+    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 1, 12));
+    record_as(&mut store, "ci", true, &[t("a", P, 10), t("b", F, 10)]);
+    let history = store.history(&[]).unwrap();
+    let a = analyse_among(&history, among(&["a"])).unwrap();
+    assert_eq!((a.rows(), a.green(), a.tests().len()), (0, 1, 1));
 }
 
 #[test]
@@ -538,10 +706,13 @@ fn a_partial_run_alone_is_no_full_run() {
     let mut store = Store::open_in_memory().unwrap();
     record_as(&mut store, "ci", true, &fillers(10));
     assert_eq!(analysis(&store, &[]), None);
+    // Nor is one with a failure.
+    record_as(&mut store, "ci", true, &[t("a", F, 10)]);
+    assert_eq!(analysis(&store, &[]), None);
 }
 
 #[test]
-fn a_partial_run_still_counts_towards_min_runs() {
+fn a_partial_run_counts_towards_min_runs_and_passes() {
     let mut store = store_of(&[with(fillers(10), &[t("a", P, 10)])]);
     record_as(&mut store, "ci", true, &[t("a", P, 10)]);
     let a = analysis(&store, &[]).unwrap();
@@ -553,9 +724,7 @@ fn a_partial_run_still_counts_towards_min_runs() {
             .results()
     };
     assert_eq!((results("a"), results("f00")), (2, 1));
-    // Its passes are not passes in full runs.
-    let a_info = a.tests().iter().find(|t| t.name().as_raw() == "a").unwrap();
-    assert_eq!(a_info.passes(), 1);
+    assert_eq!((info(&a, "a").passes(), info(&a, "f00").passes()), (2, 1));
 }
 
 #[test]
@@ -831,6 +1000,38 @@ fn an_unreached_threshold_never_shows_its_highest_at_or_over_it() {
         missed(50.0, 49.999_999_9),
         "confidence 50% not reached; the highest is 49.9999999%"
     );
+}
+
+#[test]
+fn the_green_runs_a_confidence_takes_are_counted_before_rounding() {
+    // Both show as 99.00, but one is under 99 and the other is not.
+    let after = |green| 100.0 * Wilson.p_green(green, 0);
+    assert_eq!(
+        format!("{:.5} {:.5}", after(380), after(381)),
+        "98.99917 99.00177"
+    );
+    assert_eq!(Wilson::green_needed(99.0), Some(381));
+    for wanted in [
+        0.0, 1.0, 20.65, 20.66, 50.0, 95.0, 96.301, 99.9, 99.999, 99.999_999,
+    ] {
+        let green = Wilson::green_needed(wanted).unwrap();
+        assert!(after(green) >= wanted, "{wanted} {green}");
+        assert!(green == 0 || after(green - 1) < wanted, "{wanted} {green}");
+    }
+    assert_eq!(Wilson::green_needed(100.0), None);
+    // So near 100 that counting up in steps of one never gets there.
+    assert_eq!(Wilson::green_needed(100f64.next_down()), None);
+}
+
+#[test]
+fn one_more_green_run_never_lowers_the_estimate_when_no_row_is_missed() {
+    // Steps this small show any rounding that goes the wrong way.
+    for from in [1, 381, 999_998_000] {
+        for green in from..from + 2_000 {
+            let (now, next) = (Wilson.p_green(green, 0), Wilson.p_green(green + 1, 0));
+            assert!(next >= now, "{green}: {now} then {next}");
+        }
+    }
 }
 
 #[test]

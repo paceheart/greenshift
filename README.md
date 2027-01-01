@@ -68,8 +68,9 @@ greenshift ingest target/nextest/default/junit.xml \
   before greenshift kept it have none.
 - `--partial` records the run as holding only part of the suite: one pass
   of several when another wrote no JUnit, say. `select` never counts a
-  partial run as full, whatever its size; its results still count towards
-  `--min-runs`.
+  partial run as full, whatever its size, so it never decides which tests
+  there are. Its passes and failures count for their tests as a full run's
+  do; a test it does not hold gets neither.
 - Imports are idempotent per report: the key is SHA-256 of its exact bytes
   together with the normalized textual `--commit`. Paths and file order do
   not enter the key; repeated identical files in one invocation count once.
@@ -236,19 +237,35 @@ on record, and *poor* tests, which can run after them:
   `--partial` is never full. Of the rest, the first is full; after that
   a run is full when it has at least 90% as many results as the largest of
   the three full runs before it, so a short run (say, of only the selected
-  tests) is not full either. With `--source`, given once or more, only runs from
+  tests) is not full either. A result counts for its test whether or not
+  its run is full; a test that an unfinished run did not reach gets neither a
+  pass nor a failure from it. With `--source`, given once or more, only runs from
   those sources are read; by default all are.
 - **Universe.** The tests of the newest full run.
-- **Rows.** Every full run in which a universe test failed (`failed` and
-  `error` count alike; `skipped` counts as neither a pass nor a failure).
-  Full runs with no universe failure are *green*.
+- **Rows.** Every run, full or not, in which a universe test failed
+  (`failed` and `error` count alike; `skipped` counts as neither a pass nor
+  a failure). Full runs with no universe failure are *green*. A run that is
+  not full is never green, as the tests it left out may have failed.
 - **Rich.** Tests are picked one at a time, highest failure chance per
-  second first: f / (f + p) / median, where f is the test's failures in the
-  rows not yet covered and p its passes in every full run. Ties go to the
-  shorter median, then suite, then name, in byte order. Every row the pick
-  fails in is then covered. Picking stops when no row is left, so the rich
-  tests together fail in every failing full run; a test that fails in no
-  row left is never picked.
+  second first: f / (f + p) / median, where f is the failures the test is
+  expected to newly catch (its rows, each counted by the chance that the
+  picks so far miss it) and p its passes in any run read. Ties go to the
+  shorter median, then suite, then name, in byte order. Picking stops when
+  every row has a pick that failed in it, so the picked tests together fail
+  in every row; a test that fails in no row left is never picked. How much of
+  that order is rich is up to `--coverage` and `--confidence`, below.
+- **Missed rows.** A row in which a pick failed is caught, and a full run in
+  which none did is missed. An unfinished run may have stopped before a pick
+  that would have failed in it, so there it is a matter of chance. Say test e
+  failed in it and pick x did not run (or was skipped). Of the n runs in
+  which e failed and x ran, x failed in k: x would have failed here with a
+  chance of k / (n + 2), and with none when k is 0. Where several tests
+  failed, x has the mean of its chances. A test u that passed in the same
+  run speaks against x: its own chance of failing where x does is taken off,
+  as x × (1 - u), for the likeliest such u. The row is caught with the chance
+  of the best pick. So a slow test that fails only together with a fast one
+  adds little, and is rich only when nearly all there is to know is asked
+  for.
 - **Poor.** Every other universe test with at least `--min-runs` results
   (default 120) that passed, failed or errored, in any run read; skips do
   not count. The rest are *new* and not listed.
@@ -264,13 +281,17 @@ class	coverage	confidence	suite	name
 ```
 
 - `class`: `rich` or `poor`.
-- `coverage`: the percentage of rows covered once this test and every line
-  before it pass, to one decimal. It reads `100.0` only when no row is left,
-  and on every poor line.
+- `coverage`: the percentage of rows that this test and every line before it
+  are expected to catch, to one decimal. It reads `100.0` only when every row
+  has a test among them that failed in it, and on every poor line.
 - `confidence`: an estimate, as a percentage to one decimal, of how likely
   the whole suite is to be green once this test and every line before it
-  pass, from the number of green full runs G and the rows left R: of the
-  G + R full runs in which those tests passed, G were green. By default
+  pass, from the number of green full runs G and the rows they miss R: of the
+  G + R runs in which none of those tests failed, G were green. Where R is a
+  matter of chance, it is the average of the estimate over each R, by how
+  likely that R is. Unfinished runs in which the same one test failed, with the
+  same best pick, share one unknown chance, so they tend to be missed
+  together; other runs are taken to be independent. By default
   (`--estimator wilson`) the estimate is the lower end of the Wilson score
   interval for that share, with z = 1.96: a cautious figure that stays low
   while there are few runs to go on, and is 0 when none of them was green.
@@ -283,17 +304,21 @@ By default rich is every picked test. `--coverage N` and `--confidence N`
 (percentages from 0 to 100) end rich early, at the first picked test whose
 coverage or confidence is at least N; the rest of the picked tests are then
 treated like any other non-rich test: poor with enough results, otherwise
-new. With neither flag, rich behaves as with `--coverage 100`. With both,
+new. With neither flag, rich behaves as with `--coverage 100`, which leaves
+nothing to chance; a `--confidence` a little under the highest your history
+allows leaves out the tests that only repeat what a faster one says. With both,
 rich ends at the first test where both hold, so it is never shorter than
 either flag alone would make it. If a threshold is never reached, rich is
 all the picked tests and stderr names the threshold and the highest value
-reached.
+reached. For a confidence by the default estimator it also says how many green
+full runs that would take: with no failing run missed, G of them give
+G / (G + 1.96²).
 
 Exit status:
 
-- 0: the selection was printed. That can be nothing at all: with no
-  failing full run there is no rich test, and until a test has
-  `--min-runs` results it is new, so a young history lists nothing.
+- 0: the selection was printed. That can be nothing at all: with no row
+  there is no rich test, and until a test has `--min-runs` results it is
+  new, so a young history lists nothing.
 - 1: an error, such as a `--db` file that is not a greenshift store.
 - 2: no full run from the chosen sources, or no store at all. stderr says
   `no history: run the full suite` and nothing is printed to stdout.
