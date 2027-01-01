@@ -1024,6 +1024,17 @@ fn the_green_runs_a_confidence_takes_are_counted_before_rounding() {
 }
 
 #[test]
+fn one_more_green_run_never_lowers_the_estimate_when_no_row_is_missed() {
+    // Steps this small show any rounding that goes the wrong way.
+    for from in [1, 381, 999_998_000] {
+        for green in from..from + 2_000 {
+            let (now, next) = (Wilson.p_green(green, 0), Wilson.p_green(green + 1, 0));
+            assert!(next >= now, "{green}: {now} then {next}");
+        }
+    }
+}
+
+#[test]
 fn an_empty_cover_has_nothing_to_split() {
     for thresholds in [DEFAULT, coverage(50.0), confidence(99.0), both(1.0, 1.0)] {
         assert_eq!(split(&[], &[], thresholds), Split::new(0, vec![]));

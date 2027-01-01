@@ -94,9 +94,14 @@ impl Estimator for Wilson {
         if green == 0 {
             return 0.0;
         }
+        let z2 = Self::Z * Self::Z;
+        if rows_left == 0 {
+            // The same bound at p = 1. Each step rounds the same way for
+            // more green runs, so it never falls, as the long form can.
+            return 1.0 / (1.0 + z2 / green as f64);
+        }
         let n = (green + rows_left) as f64;
         let p = green as f64 / n;
-        let z2 = Self::Z * Self::Z;
         let spread = Self::Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
         (p + z2 / (2.0 * n) - spread) / (1.0 + z2 / n)
     }
