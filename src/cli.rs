@@ -2066,9 +2066,14 @@ fn with_history(
                         "it takes {green} green full runs, of which there are {}",
                         analysis.green()
                     ),
-                    None => "no number of green full runs is enough".to_owned(),
+                    None if missed.wanted() >= 100.0 => {
+                        "no number of green full runs is enough".to_owned()
+                    }
+                    None => "it takes more than a billion green full runs".to_owned(),
                 };
-                format!(": every failure on record is caught, and {takes}")
+                format!(
+                    ": the picks caught every run where a currently listed test failed, and {takes}"
+                )
             }
             _ => String::new(),
         };

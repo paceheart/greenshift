@@ -311,7 +311,7 @@ rich ends at the first test where both hold, so it is never shorter than
 either flag alone would make it. If a threshold is never reached, rich is
 all the picked tests and stderr names the threshold and the highest value
 reached. For a confidence by the default estimator it also says how many green
-full runs that would take: with every failure caught, G of them give
+full runs that would take: with no failing run missed, G of them give
 G / (G + 1.96²).
 
 Exit status:

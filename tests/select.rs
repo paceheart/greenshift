@@ -298,8 +298,8 @@ fn with_both_thresholds_rich_ends_where_the_later_is_reached() {
     assert_eq!(stdout(&out).lines().count(), 2);
     assert_eq!(
         stderr(&out),
-        "greenshift: confidence 50% not reached; the highest is 34.2%: every failure on record \
-         is caught, and it takes 4 green full runs, of which there are 2\n"
+        "greenshift: confidence 50% not reached; the highest is 34.2%: the picks caught every \
+         run where a currently listed test failed, and it takes 4 green full runs, of which there are 2\n"
     );
 }
 
@@ -524,8 +524,15 @@ fn a_confidence_out_of_reach_says_how_many_green_runs_it_takes() {
     record_two(&h, tests, [Some(0), Some(1)].into_iter().chain(green(10)));
     assert_eq!(
         err(&["--confidence", "100"]),
-        "greenshift: confidence 100% not reached; the highest is 72.2%: every failure on record \
-         is caught, and no number of green full runs is enough\n"
+        "greenshift: confidence 100% not reached; the highest is 72.2%: the picks caught every \
+         run where a currently listed test failed, and no number of green full runs is enough\n"
+    );
+    // The hint does not count up to a number that no history has.
+    assert_eq!(
+        err(&["--confidence", "99.99999999999999"]),
+        "greenshift: confidence 99.99999999999999% not reached; the highest is 72.2%: the picks \
+         caught every run where a currently listed test failed, and it takes more than a billion \
+         green full runs\n"
     );
     // The other estimators have no such count.
     assert_eq!(
@@ -536,8 +543,8 @@ fn a_confidence_out_of_reach_says_how_many_green_runs_it_takes() {
     // 380 green runs give 98.99917%, which is not shown as 99.00%.
     assert_eq!(
         err(&["--confidence", "99"]),
-        "greenshift: confidence 99% not reached; the highest is 98.999%: every failure on record \
-         is caught, and it takes 381 green full runs, of which there are 380\n"
+        "greenshift: confidence 99% not reached; the highest is 98.999%: the picks caught every \
+         run where a currently listed test failed, and it takes 381 green full runs, of which there are 380\n"
     );
     record_two(&h, tests, green(1));
     assert_eq!(err(&["--confidence", "99"]), "");
