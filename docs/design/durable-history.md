@@ -113,6 +113,8 @@ greenshift history publish --pending --remote URL [--db PATH]
 greenshift run nextest --history-remote URL --history-artifact PATH
                       [--history-artifact-mode full|delta]
                       [--history-cache-dir DIRECTORY] [other run options]
+greenshift run nextest --rich-to DIRECTORY | --poor-from DIRECTORY
+                      --commit SHA --history-artifact PATH [other run options]
 ```
 
 `--history-artifact-mode` says what the artifact holds. `full`, the default,
@@ -134,6 +136,19 @@ still free when it is written, so never over the history store, even one the
 run itself created at that path, and never at the path of one of the store's
 SQLite sidecars (`-journal`, `-wal`, `-shm`), which would later be read as part
 of its live state; either is a warning, and the run's exit status stands.
+
+`run --rich-to DIR` and `run --poor-from DIR` run one plan as two jobs. Each can
+write a delta artifact: the first job's holds the rich results as a partial run,
+the second's holds both groups as one run. Both runs have one history id, which
+the first job hands on in `DIR`, so a store, a canonical publish and a fold each
+hold one of them at most. A publisher takes the second job's artifact if there is
+one, else the first's. Should both be published, the first to arrive stays: the
+other has the same identity and other contents, which a canonical publish refuses
+with a warning and exit status 0, a fold skips with a warning, and
+`publish --pending` refuses with exit status 1 while the first is still pending.
+A full run published after its partial one is therefore not recorded. A local
+store that holds the full run cannot restore from, or publish to, a history that
+holds the partial one.
 
 `publish --pending` saves a delta artifact as pending history instead of
 publishing it: the artifact must hold exactly one run (a readable artifact

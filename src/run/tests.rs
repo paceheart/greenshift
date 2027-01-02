@@ -90,8 +90,8 @@ fn test_record_identical_execution_reports_create_distinct_unkeyed_observations(
     ]);
     // The real runner adapter must record executions, not import retries.
     // Keep the file bytes and commit identical across both calls.
-    record(&opts, "nextest", std::slice::from_ref(&file));
-    record(&opts, "nextest", std::slice::from_ref(&file));
+    record(&opts, "nextest", std::slice::from_ref(&file), Part::Whole);
+    record(&opts, "nextest", std::slice::from_ref(&file), Part::Whole);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), xml);
     let connection = rusqlite::Connection::open(database).unwrap();
     let counts: (i64, i64, i64, i64) = connection
@@ -177,6 +177,34 @@ fn run_takes_options_and_arguments_after_a_separator() {
         Some("topic")
     );
     assert_eq!(options(&["--tag", "v1.2.0"]).tag.as_deref(), Some("v1.2.0"));
+}
+
+#[test]
+fn one_group_needs_a_commit_and_the_poor_one_takes_no_history_to_plan_from() {
+    let refuses = |args: &[&str]| {
+        for runner in ["nextest", "lein"] {
+            let run = ["greenshift", "run", runner];
+            assert!(parse(run.iter().chain(args)).is_err(), "{runner} {args:?}");
+        }
+    };
+    refuses(&["--rich-to", "d"]);
+    refuses(&["--poor-from", "d"]);
+    let commit = ["--commit", "abcdef1"];
+    refuses(&[&commit[..], &["--rich-to", "d", "--poor-from", "d"]].concat());
+    for planning in [
+        ["--min-runs", "3"],
+        ["--coverage", "90"],
+        ["--confidence", "90"],
+        ["--estimator", "wilson"],
+        ["--history-remote", "r"],
+        ["--history-cache-dir", "c"],
+    ] {
+        refuses(&[&commit[..], &["--poor-from", "d"], &planning].concat());
+        let rich = options(&[&commit[..], &["--rich-to", "d"], &planning].concat());
+        assert_eq!(rich.rich_to.as_deref(), Some(Path::new("d")));
+    }
+    let poor = options(&[&commit[..], &["--poor-from", "d", "--source", "ci"]].concat());
+    assert_eq!(poor.poor_from.as_deref(), Some(Path::new("d")));
 }
 
 /// A backend that fails the test if the run gets as far as listing or
@@ -322,7 +350,7 @@ fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
     )
     .unwrap();
     let opts = options(&["--db", db.to_str().unwrap(), "--branch", "fixture"]);
-    let history_id = record(&opts, "nextest", std::slice::from_ref(&file)).unwrap();
+    let history_id = record(&opts, "nextest", std::slice::from_ref(&file), Part::Whole).unwrap();
     for suffix in ["-journal", "-wal", "-shm"] {
         let sidecar = sidecar(&db, suffix);
         let opts = options(&[
@@ -337,4 +365,50 @@ fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
         export_history_artifact(&opts, &sidecar, Some(history_id.clone()));
         assert!(!sidecar.exists(), "a delta was written at {suffix}");
     }
+}
+
+fn case(suite: &str, name: &str, outcome: crate::junit::Outcome) -> TestCase {
+    TestCase::new(Tainted::raw(suite), Tainted::raw(name), outcome, None)
+}
+
+#[test]
+fn a_planned_tests_result_is_its_own_suites_however_many_there_are() {
+    use crate::junit::Outcome::Passed;
+    let handed = Handoff {
+        backend: "nextest".into(),
+        source: "nextest".into(),
+        commit: "abcdef1".parse().unwrap(),
+        partial_run: None,
+        rich_junit: Vec::new(),
+        rich_stopped: false,
+        rich: vec![test("one", "turns"), test("one", "holds")],
+        poor: vec![test("two", "turns")],
+    };
+    let (one, holds) = (case("one", "turns", Passed), case("one", "holds", Passed));
+    // Three results of three planned tests, but two are of one test.
+    assert_eq!(
+        handed.without_result([&one, &holds, &one]),
+        [&test("two", "turns")]
+    );
+    let two = case("two", "turns", Passed);
+    assert!(handed.without_result([&one, &holds, &two]).is_empty());
+    assert_eq!(handed.without_result([]).len(), 3);
+}
+
+#[test]
+fn nextest_results_outside_the_group_are_told_from_what_else_it_reports() {
+    use crate::junit::Outcome::{Failed, Passed, Skipped};
+    let nextest = nextest::Nextest::new(&[], None, 1000).unwrap();
+    let group = [test("one", "turns"), test("two", "tab\there")];
+    let outside = |case: TestCase| nextest.outside_group(&case, &group);
+    assert!(outside(case("one", "holds", Passed)));
+    assert!(outside(case("one", "holds", Failed)));
+    assert!(outside(case("three", "turns", Passed)));
+    assert!(!outside(case("one", "holds", Skipped)));
+    assert!(!outside(case("@setup-script:prepare", "prepare", Passed)));
+    // How nextest writes the second test's name.
+    assert!(!outside(case("two", "tabhere", Passed)));
+    // That excuses no other name of the suite, nor the name in another suite.
+    assert!(outside(case("two", "zeta", Passed)));
+    assert!(outside(case("one", "tabhere", Passed)));
 }

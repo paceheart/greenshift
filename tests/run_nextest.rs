@@ -8,6 +8,9 @@ use std::process::Output;
 use assert_cmd::Command;
 use rusqlite::Connection;
 
+#[path = "run_nextest/two_jobs.rs"]
+mod two_jobs;
+
 const PACKAGE: &str = "run-me";
 
 /// The tests of the `one` binary, and of the `two` binary.
@@ -15,7 +18,8 @@ const ONE: &[&str] = &["alpha", "beta (b), c", "gamma"];
 const TWO: &[&str] = &["delta", "epsilon"];
 
 /// A test binary that lists `names` and fails a test when `FAIL` has a
-/// line naming it.
+/// line naming it. Each test run adds its name to the file `RAN` names, if
+/// set, and the test `HANG` names then sleeps for a minute.
 fn harness(names: &[&str]) -> String {
     format!(
         r#"const NAMES: &[&str] = &{names:?};
@@ -36,6 +40,14 @@ fn main() {{
         return;
     }}
     let name = args.iter().find(|a| !a.starts_with("--")).expect("a test name");
+    if let Some(ran) = std::env::var_os("RAN") {{
+        use std::io::Write;
+        let mut ran = std::fs::File::options().create(true).append(true).open(ran).unwrap();
+        ran.write_all(format!("{{name}}\n").as_bytes()).unwrap();
+    }}
+    if std::env::var("HANG").is_ok_and(|hang| hang == *name) {{
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }}
     let fail = std::env::var("FAIL").unwrap_or_default();
     if fail.lines().any(|line| line == name) {{
         eprintln!("failing {{name}} as asked");
@@ -109,7 +121,14 @@ impl Project {
     /// [`Project::run`], with `env` set too. No CI branch or tag variable is
     /// inherited: only those in `env` are set.
     fn run_in_env(&self, args: &[&str], fail: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut cmd = Command::cargo_bin("greenshift").expect("binary builds");
+        self.command(args, fail, env)
+            .output()
+            .expect("greenshift runs")
+    }
+
+    /// The command [`Project::run_in_env`] runs.
+    fn command(&self, args: &[&str], fail: &[&str], env: &[(&str, &str)]) -> std::process::Command {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("greenshift"));
         for (key, _) in std::env::vars_os() {
             let key = key.to_string_lossy().into_owned();
             let inherited = key.starts_with("NEXTEST_")
@@ -125,63 +144,67 @@ impl Project {
             .env("FAIL", fail)
             .args(["run", "nextest", "--db"])
             .arg(&self.db)
-            .args(args)
-            .output()
-            .expect("greenshift runs")
+            .args(args);
+        cmd
     }
 
     /// Every stored run, oldest first.
     fn runs(&self) -> Vec<Run> {
-        let conn = Connection::open(&self.db).unwrap();
-        let mut runs = conn
-            .prepare(
-                "SELECT id, source, commit_sha, partial, \
-                 (SELECT count(*) FROM run_files f WHERE f.run_id = runs.id) \
-                 FROM runs ORDER BY id",
-            )
-            .unwrap();
-        let runs: Vec<(i64, Run)> = runs
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    Run {
-                        source: row.get(1)?,
-                        commit: row.get(2)?,
-                        partial: row.get::<_, i64>(3)? == 1,
-                        files: row.get::<_, i64>(4)? as usize,
-                        results: Vec::new(),
-                    },
-                ))
-            })
-            .unwrap()
-            .collect::<Result<_, _>>()
-            .unwrap();
-        let prefix = format!("{PACKAGE}::");
-        runs.into_iter()
-            .map(|(id, mut run)| {
-                let mut results = conn
-                    .prepare(
-                        "SELECT t.suite, t.name, r.outcome FROM results r \
-                         JOIN tests t ON t.id = r.test_id WHERE r.run_id = ?1 \
-                         ORDER BY t.suite, t.name",
-                    )
-                    .unwrap();
-                run.results = results
-                    .query_map([id], |row| {
-                        let suite: String = row.get(0)?;
-                        Ok((
-                            suite.strip_prefix(&prefix).unwrap_or(&suite).to_owned(),
-                            row.get(1)?,
-                            row.get(2)?,
-                        ))
-                    })
-                    .unwrap()
-                    .collect::<Result<_, _>>()
-                    .unwrap();
-                run
-            })
-            .collect()
+        runs_in(&self.db)
     }
+}
+
+/// Every run in the store at `db`, oldest first.
+fn runs_in(db: &Path) -> Vec<Run> {
+    let conn = Connection::open(db).unwrap();
+    let mut runs = conn
+        .prepare(
+            "SELECT id, source, commit_sha, partial, \
+             (SELECT count(*) FROM run_files f WHERE f.run_id = runs.id) \
+             FROM runs ORDER BY id",
+        )
+        .unwrap();
+    let runs: Vec<(i64, Run)> = runs
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                Run {
+                    source: row.get(1)?,
+                    commit: row.get(2)?,
+                    partial: row.get::<_, i64>(3)? == 1,
+                    files: row.get::<_, i64>(4)? as usize,
+                    results: Vec::new(),
+                },
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let prefix = format!("{PACKAGE}::");
+    runs.into_iter()
+        .map(|(id, mut run)| {
+            let mut results = conn
+                .prepare(
+                    "SELECT t.suite, t.name, r.outcome FROM results r \
+                     JOIN tests t ON t.id = r.test_id WHERE r.run_id = ?1 \
+                     ORDER BY t.suite, t.name",
+                )
+                .unwrap();
+            run.results = results
+                .query_map([id], |row| {
+                    let suite: String = row.get(0)?;
+                    Ok((
+                        suite.strip_prefix(&prefix).unwrap_or(&suite).to_owned(),
+                        row.get(1)?,
+                        row.get(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            run
+        })
+        .collect()
 }
 
 /// Every test, as stored, with `failed` failed and the rest passed.

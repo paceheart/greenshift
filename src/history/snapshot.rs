@@ -91,7 +91,7 @@ impl RunMetadataBuilder {
     }
 
     fn check_history_id(&self) -> Result<(), SnapshotError> {
-        if lower_hex(&self.history_id, 32) {
+        if crate::store::is_history_id(self.history_id.as_str()) {
             Ok(())
         } else {
             Err(invalid("run history id must be 32 lowercase hex digits"))

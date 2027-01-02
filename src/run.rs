@@ -12,6 +12,13 @@
 //! The exit status is that of the first invocation that failed, or 0; a
 //! run the backend refuses ([`Backend::refused`]) exits 2.
 //!
+//! Two jobs can share one plan. With `--rich-to DIR` the rich group alone
+//! runs, is recorded as a partial run, and is written to `DIR` with the plan
+//! ([`handoff`]). With `--poor-from DIR` the plan is read from there, the
+//! poor group alone runs, and both groups are recorded as one run, which has
+//! the partial run's history id: a store holds one run of an id, and a merge
+//! refuses a second with other contents, so the two never count as two runs.
+//!
 //! Each backend lives in a module of its own, [`nextest`] and [`lein`]; this
 //! module knows nothing of any one runner.
 
@@ -22,12 +29,16 @@ use std::process::{ExitCode, ExitStatus};
 use anyhow::Context;
 
 use crate::cli::{self, HistoryArtifactMode, IngestArgs, RunOptions};
+use crate::junit::{self, TestCase};
 use crate::plan::{Inventory, InventoryTest};
 use crate::select::Class;
 use crate::tainted::Tainted;
 
+pub mod handoff;
 pub mod lein;
 pub mod nextest;
+
+use handoff::{Handoff, HandoffError};
 
 /// One run of a test runner's program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +97,19 @@ pub trait Backend {
     fn refused(&self, _invocation: &Invocation) -> Option<String> {
         None
     }
+
+    /// Whether `case`, from a run's JUnit, is a result of its test, and not
+    /// a note that the run left the test out. Every case by default.
+    fn is_result(&self, _case: &TestCase) -> bool {
+        true
+    }
+
+    /// Whether `case`, from the JUnit of a run of `group` and of none of its
+    /// tests, shows that the run was of another group. Never by default: a
+    /// runner can report more than the tests it was given.
+    fn outside_group(&self, _case: &TestCase, _group: &[InventoryTest]) -> bool {
+        false
+    }
 }
 
 /// Run the whole cycle with `backend`; see the module docs.
@@ -103,6 +127,19 @@ pub(crate) fn run_with_control(
     options: &RunOptions,
     control: &cli::TransportControl,
 ) -> anyhow::Result<ExitCode> {
+    if let Some(from) = &options.poor_from {
+        return run_poor(backend, options, from);
+    }
+    if let Some(to) = &options.rich_to {
+        match handoff::prepare(to) {
+            Ok(()) => {}
+            Err(err @ HandoffError::Occupied(_)) => {
+                eprintln!("greenshift: usage error: {err}");
+                return Ok(ExitCode::from(2));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
     let mut history_unavailable = false;
     if let Some(url) = &options.history_remote {
         let phase = control.phase();
@@ -134,13 +171,7 @@ pub(crate) fn run_with_control(
             }
         }
     }
-    // Removed when dropped, at the end of the run.
-    let scratch = tempfile::Builder::new()
-        .prefix("greenshift-run-")
-        .tempdir()
-        .context("could not create a scratch directory")?;
-    let dir =
-        std::path::absolute(scratch.path()).context("could not find the scratch directory")?;
+    let (_scratch, dir) = scratch()?;
     let tests = match backend.list(&dir)? {
         Listed::Tests(tests) => tests,
         Listed::Failed(code) => return Ok(ExitCode::from(code)),
@@ -158,16 +189,13 @@ pub(crate) fn run_with_control(
     }
     let mut invocations = Vec::new();
     for (class, group) in planned_groups(groups.rich(), groups.poor()) {
-        invocations.extend(backend.invocations(class, group, &dir)?);
-    }
-    let mut codes = Vec::new();
-    for invocation in &invocations {
-        codes.push(execute(invocation));
-        if let Some(why) = backend.refused(invocation) {
-            eprintln!("greenshift: {why}; nothing was recorded");
-            return Ok(ExitCode::from(2));
+        if options.rich_to.is_none() || class == Class::Rich {
+            invocations.extend(backend.invocations(class, group, &dir)?);
         }
     }
+    let Some(ended) = execute_all(backend, &invocations) else {
+        return Ok(ExitCode::from(2));
+    };
     let junit: Vec<PathBuf> = invocations.into_iter().map(|inv| inv.junit).collect();
     if let Some(keep) = &options.junit_dir {
         keep_junit(keep, &junit);
@@ -175,13 +203,180 @@ pub(crate) fn run_with_control(
     let recorded = if tests.is_empty() {
         eprintln!("greenshift: no tests to run, so nothing to record");
         None
+    } else if options.rich_to.is_none() {
+        record(options, backend.name(), &junit, Part::Whole)
+    } else if junit.is_empty() {
+        eprintln!("greenshift: no rich tests to run, so nothing to record yet");
+        None
     } else {
-        record(options, backend.name(), &junit)
+        record(options, backend.name(), &junit, Part::Rich)
+    };
+    if let Some(to) = &options.rich_to {
+        let handed = handoff::reports(&junit).map(|rich_junit| Handoff {
+            backend: backend.name().to_owned(),
+            source: record_source(options, backend.name()).to_owned(),
+            commit: given_commit(options).clone(),
+            partial_run: recorded.clone(),
+            rich_junit,
+            rich_stopped: ended.stopped,
+            rich: groups.rich().iter().map(|&test| test.clone()).collect(),
+            poor: groups.poor().iter().map(|&test| test.clone()).collect(),
+        });
+        hand_on(handed, to);
+    }
+    if let Some(path) = &options.history_artifact {
+        export_history_artifact(options, path, recorded);
+    }
+    Ok(ExitCode::from(combined(ended.codes)))
+}
+
+/// A scratch directory for the run, removed when the first value is
+/// dropped, and its absolute path.
+fn scratch() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
+    let scratch = tempfile::Builder::new()
+        .prefix("greenshift-run-")
+        .tempdir()
+        .context("could not create a scratch directory")?;
+    let dir =
+        std::path::absolute(scratch.path()).context("could not find the scratch directory")?;
+    Ok((scratch, dir))
+}
+
+/// How the invocations of a job ended.
+struct Ended {
+    /// Their exit statuses, in order, as [`exit_code`] gives them.
+    codes: Vec<u8>,
+    /// Whether a signal ended one of them. Its code alone does not say so: a
+    /// process can exit with 137 by itself.
+    stopped: bool,
+}
+
+/// Run each invocation in order, and say how they ended, or give `None`
+/// once the backend refuses the run, having said why on stderr.
+fn execute_all(backend: &dyn Backend, invocations: &[Invocation]) -> Option<Ended> {
+    let mut codes = Vec::new();
+    let mut stopped = false;
+    for invocation in invocations {
+        let status = execute(invocation);
+        // A process that exited has a code; one a signal ended has none.
+        stopped |= status.is_some_and(|status| status.code().is_none());
+        codes.push(status.map_or(1, exit_code));
+        if let Some(why) = backend.refused(invocation) {
+            eprintln!("greenshift: {why}; nothing was recorded");
+            return None;
+        }
+    }
+    Some(Ended { codes, stopped })
+}
+
+/// Write the plan and the rich group's results to `to`, for the poor job.
+/// A failure is named on stderr and does not change the exit status: the
+/// poor job finds no plan, and fails.
+fn hand_on(handed: Result<Handoff, HandoffError>, to: &Path) {
+    let written = handed.and_then(|handed| handed.write(to).map(|()| handed.poor.len()));
+    match written {
+        Ok(poor) => eprintln!(
+            "greenshift: handed on {poor} poor test{} in {}",
+            if poor == 1 { "" } else { "s" },
+            Tainted::from(to)
+        ),
+        Err(err) => eprintln!("greenshift: ⚠ {err}; the poor tests cannot run from it"),
+    }
+}
+
+/// `--commit`, which the command line requires with `--rich-to` and
+/// `--poor-from`.
+fn given_commit(options: &RunOptions) -> &crate::store::CommitId {
+    options
+        .commit
+        .as_ref()
+        .expect("--rich-to and --poor-from require --commit")
+}
+
+/// Run the poor group of the plan handed on in `from`, and record both
+/// groups as one run. A plan that cannot be used is refused, exit status 2,
+/// before any test runs.
+fn run_poor(backend: &dyn Backend, options: &RunOptions, from: &Path) -> anyhow::Result<ExitCode> {
+    let refuse = |err: &HandoffError| {
+        eprintln!("greenshift: error: {err}; no test was run and nothing was recorded");
+        Ok(ExitCode::from(2))
+    };
+    let source = record_source(options, backend.name());
+    let handed = match Handoff::read(from, backend.name(), source, given_commit(options)) {
+        Ok(handed) => handed,
+        Err(err) => return refuse(&err),
+    };
+    let (_scratch, dir) = scratch()?;
+    let tests = match backend.list(&dir)? {
+        Listed::Tests(tests) => tests,
+        Listed::Failed(code) => return Ok(ExitCode::from(code)),
+    };
+    if let Err(err) = handed.check_listing(from, &tests) {
+        return refuse(&err);
+    }
+    if let Err(err) = handed.check_reports(from, backend) {
+        return refuse(&err);
+    }
+    let mut junit = handed.unpack(&dir)?;
+    let poor: Vec<&InventoryTest> = handed.poor.iter().collect();
+    let invocations = if poor.is_empty() {
+        eprintln!("greenshift: no poor tests to run");
+        Vec::new()
+    } else {
+        backend.invocations(Class::Poor, &poor, &dir)?
+    };
+    let Some(ended) = execute_all(backend, &invocations) else {
+        return Ok(ExitCode::from(2));
+    };
+    let ran: Vec<PathBuf> = invocations.into_iter().map(|inv| inv.junit).collect();
+    if let Some(keep) = &options.junit_dir {
+        keep_junit(keep, &ran);
+    }
+    junit.extend(ran);
+    let recorded = if tests.is_empty() {
+        eprintln!("greenshift: no tests to run, so nothing to record");
+        None
+    } else {
+        // Asked first, so that it says what is missing whatever else is wrong.
+        let lacking = lacks_results(backend, &handed, &junit);
+        let part = Part::Both {
+            partial_run: handed.partial_run.as_deref(),
+            incomplete: lacking || handed.rich_stopped || ended.stopped,
+        };
+        record(options, backend.name(), &junit, part)
     };
     if let Some(path) = &options.history_artifact {
         export_history_artifact(options, path, recorded);
     }
-    Ok(ExitCode::from(combined(codes)))
+    Ok(ExitCode::from(combined(ended.codes)))
+}
+
+/// Whether a test planned in `handed` has no result in the files `junit`
+/// that exist, having said on stderr how many have none. A file that cannot
+/// be read is left for [`record`] to name.
+fn lacks_results(backend: &dyn Backend, handed: &Handoff, junit: &[PathBuf]) -> bool {
+    let cases: Vec<TestCase> = junit
+        .iter()
+        .filter_map(|file| junit::parse_file(file).ok())
+        .flat_map(junit::Report::into_cases)
+        .filter(|case| backend.is_result(case))
+        .collect();
+    let without = handed.without_result(&cases);
+    let Some(first) = without.first() else {
+        return false;
+    };
+    let (noun, verb) = if without.len() == 1 {
+        ("test", "has")
+    } else {
+        ("tests", "have")
+    };
+    eprintln!(
+        "greenshift: {} planned {noun} {verb} no result (first: {} {}), so the run is partial",
+        without.len(),
+        first.suite(),
+        first.name()
+    );
+    true
 }
 
 /// The groups to run, in order: rich, then poor, each only if it has a
@@ -210,9 +405,9 @@ pub fn planned_groups<'g, 't>(
 }
 
 /// Write the invocation's setup files and run it, its output going to
-/// greenshift's own, and return its exit status. One that cannot start
-/// is named on stderr and counts as exit status 1.
-fn execute(invocation: &Invocation) -> u8 {
+/// greenshift's own, and return how it ended. One that cannot start
+/// is named on stderr, and is `None`.
+fn execute(invocation: &Invocation) -> Option<ExitStatus> {
     let started = (|| -> anyhow::Result<ExitStatus> {
         for (path, content) in &invocation.setup {
             std::fs::write(path, content).with_context(|| Tainted::from(path.as_path()))?;
@@ -229,10 +424,10 @@ fn execute(invocation: &Invocation) -> u8 {
             })
     })();
     match started {
-        Ok(status) => exit_code(status),
+        Ok(status) => Some(status),
         Err(err) => {
             cli::show_error(&err);
-            1
+            None
         }
     }
 }
@@ -293,12 +488,35 @@ fn keep_junit(dir: &Path, junit: &[PathBuf]) {
     );
 }
 
+/// What the JUnit files to record hold of the plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Part<'a> {
+    /// Both groups, run by this process.
+    Whole,
+    /// The rich group alone: a partial run.
+    Rich,
+    /// Both groups, the rich one run by another job.
+    Both {
+        /// The partial run that job recorded, which this one replaces.
+        partial_run: Option<&'a str>,
+        /// A signal ended an invocation, or a planned test has no result: a
+        /// partial run.
+        incomplete: bool,
+    },
+}
+
 /// Record this execution's existing JUnit files as one distinct run:
-/// with some missing, as a partial run; with none, not at all. The branch
+/// with some missing, or `part` not the whole plan, as a partial run; with
+/// none, not at all. The branch
 /// or tag is `--branch` or `--tag`, or as `ingest` finds it in the CI
 /// environment. Any error is named on stderr and does not change the
 /// exit status: the tests have run.
-fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<String> {
+fn record(
+    options: &RunOptions,
+    backend: &str,
+    junit: &[PathBuf],
+    part: Part<'_>,
+) -> Option<String> {
     let mut files = Vec::new();
     for file in junit {
         if file.exists() {
@@ -311,8 +529,8 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<Stri
         eprintln!("greenshift: no JUnit to record");
         return None;
     }
-    let partial = files.len() < junit.len();
-    if partial {
+    let missing = files.len() < junit.len();
+    if missing {
         eprintln!(
             "greenshift: recording {} of {} JUnit files, as a partial run",
             files.len(),
@@ -324,11 +542,26 @@ fn record(options: &RunOptions, backend: &str, junit: &[PathBuf]) -> Option<Stri
         db: options.select.db.clone(),
         commit: options.commit.clone(),
         source: record_source(options, backend).to_owned(),
-        partial,
+        partial: missing
+            || matches!(
+                part,
+                Part::Rich
+                    | Part::Both {
+                        incomplete: true,
+                        ..
+                    }
+            ),
         branch: options.branch.clone(),
         tag: options.tag.clone(),
     };
-    match cli::record_execution(&args) {
+    let recorded = match part {
+        Part::Both {
+            partial_run: Some(history_id),
+            ..
+        } => cli::complete_execution(&args, history_id),
+        _ => cli::record_execution(&args),
+    };
+    match recorded {
         Ok(history_id) => Some(history_id),
         Err(err) => {
             cli::show_error(&err);

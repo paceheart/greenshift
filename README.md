@@ -567,7 +567,7 @@ greenshift run nextest [--db PATH] [--source NAME] [--commit SHA]
                        [--branch NAME | --tag NAME] [--min-runs N]
                        [--coverage N] [--confidence N]
                        [--estimator wilson|empirical|smoothed]
-                       [--junit-dir DIR]
+                       [--junit-dir DIR] [--rich-to DIR | --poor-from DIR]
                        [--max-filterset-bytes BYTES] [-- NEXTEST_ARGS...]
 ```
 
@@ -625,6 +625,8 @@ greenshift run nextest --commit "$(git rev-parse HEAD)" -- --no-fail-fast
   partial run, and stderr names each missing file. When none exist,
   nothing is recorded. A failure to record is named on stderr and does
   not change the exit status.
+- **`--rich-to DIR`** and **`--poor-from DIR`** run one group each, for
+  two CI jobs: see [Run the groups in two jobs](#run-the-groups-in-two-jobs).
 - **NEXTEST_ARGS**, after `--`, go to `cargo nextest run`, after
   greenshift's own arguments. They go to `cargo nextest list` as well,
   except runner and reporter options that only `run` takes (such as
@@ -651,7 +653,7 @@ greenshift run lein [--db PATH] [--source NAME] [--commit SHA]
                     [--branch NAME | --tag NAME] [--min-runs N]
                     [--coverage N] [--confidence N]
                     [--estimator wilson|empirical|smoothed]
-                    [--junit-dir DIR]
+                    [--junit-dir DIR] [--rich-to DIR | --poor-from DIR]
                     [--max-only-bytes BYTES] [-- LEIN_TEST_ARGS...]
 ```
 
@@ -709,6 +711,9 @@ greenshift run lein --commit "$(git rev-parse HEAD)"
 - **`--junit-dir DIR`** keeps a copy of each group's JUnit file, as for
   `run nextest`: `rich-1.xml`, `poor-1.xml`, and with `:only` batches,
   `rich-2.xml` and so on.
+- **`--rich-to DIR`** and **`--poor-from DIR`** run one group each, as
+  for `run nextest`: see
+  [Run the groups in two jobs](#run-the-groups-in-two-jobs).
 - **Record.** As `run nextest` records.
 - **LEIN_TEST_ARGS**, after `--`, go to the listing's `lein test` only:
   selectors such as `:slow` and namespaces. The runs get only
@@ -1050,6 +1055,65 @@ a conflict in any file means none is written.
 Exit status: 0 when the project is set up, 1 for a conflict, a computed
 `:test-selectors`, no project.clj, or a file that cannot be read or
 written, with nothing written, and 2 for a usage error.
+
+## Run the groups in two jobs
+
+Two CI jobs can run one plan, so that a merge waits only for the rich
+tests. The first runs the rich group and writes a directory; the second,
+with that directory, runs the poor group and records both as one run:
+
+```
+greenshift run nextest --commit "$SHA" --rich-to handoff -- --no-fail-fast
+greenshift run nextest --commit "$SHA" --poor-from handoff -- --no-fail-fast
+```
+
+`run lein` takes the same two options. Both need `--commit`. Give both jobs
+the same `--source` and the same arguments after `--`, so that both list the
+same tests.
+
+- **`--rich-to DIR`** lists and plans as usual, runs only the rich group and
+  records its results as a partial run. It then writes the plan
+  (`plan.json`) and the rich group's JUnit (`rich-1.xml` and so on) to
+  `DIR`, which is created if missing. A `DIR` that holds anything is a usage
+  error, and nothing runs. With no rich test, none runs, nothing is recorded
+  yet and the exit status is 0. The exit status is otherwise the rich
+  group's. If `DIR` cannot be written after the tests have run, stderr says
+  so, the exit status stands, and the second job fails for want of a plan.
+- **`--poor-from DIR`** runs the poor group of the plan in `DIR` and records
+  both groups as one run. It does not plan, and reads no history to choose
+  tests: `--min-runs`, `--coverage`, `--confidence`, `--estimator`,
+  `--history-remote` and `--history-cache-dir` are usage errors with it. With
+  no poor test, none runs and both groups are still recorded. The exit status
+  is the poor group's.
+- **Full or partial.** The run is full when every planned test, by suite and
+  name, has a result in the two groups' JUnit files. It is partial when one
+  has none, and stderr says how many have none and names the first: a runner
+  that stops at its first failure leaves tests out, so pass `--no-fail-fast`
+  to nextest in both jobs. It is also partial when a run of the test runner
+  left no JUnit file, or a signal ended one, in either job.
+  - nextest: a test reported as skipped (`junit.report-skipped`) has no
+    result. nextest leaves control characters out of the names in its JUnit,
+    so a test with one in its name never has a result.
+  - lein: a test that never ran, because a fixture threw, the JVM exited or
+    its namespace's `test-ns-hook` left it out, is in the JUnit file as
+    skipped, and that counts as its result. lein exits 1 when a signal ends
+    the project's JVM, so greenshift does not see that signal.
+- **Checks.** `--poor-from` lists the tests again. Before any test runs, it
+  refuses, with exit status 2 and nothing recorded, a plan that is missing or
+  damaged, whose JUnit files are not the ones it was written with or cannot
+  be read, that is of another commit, source or test runner, or that does not
+  name exactly the tests listed now. With nextest it also refuses a plan
+  whose rich JUnit files hold a result of a test that the plan does not list
+  as rich; lein can report such a test, when a rich test calls it. A plan
+  that lists as rich a test the first job did not run is not refused: the
+  poor tests run, and the run is recorded as partial.
+- **One run.** The run of both groups has the same history id as the partial
+  run. In one store it replaces the partial run. Published history keeps
+  whichever of the two is published first: publishing the other changes
+  nothing and warns `one run identity has conflicting contents`, and
+  `history publish --pending` exits 1 if the first is still pending. So
+  publish the second job's artifact when there is one, and the first job's
+  only when there is none.
 
 ## Run from Leiningen
 
