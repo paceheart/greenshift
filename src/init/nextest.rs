@@ -66,7 +66,7 @@ pub struct Settings<'a> {
     /// What every workflow is made from; its `test_args` are `cargo
     /// nextest run` arguments.
     pub common: Common<'a>,
-    /// The cargo-nextest the test job installs.
+    /// The cargo-nextest the test jobs install.
     pub nextest: &'a NextestVersion,
 }
 
@@ -90,19 +90,28 @@ pub fn wants(settings: &Settings<'_>) -> Vec<Want> {
 const RUNNER: Runner = Runner {
     tests: "the Rust tests",
     command: "cargo nextest run",
+    backend: "nextest",
+    run_args: " -- --no-fail-fast",
     pass_args: r#" "${args[@]}""#,
 };
 
 /// The CI workflow for `settings`. The scripts it splices in have no
 /// placeholders of their own.
 pub fn workflow(settings: &Settings<'_>) -> String {
-    let template = match settings.common.forge {
-        Forge::Github => include_str!("nextest/github.yml"),
-        Forge::Forgejo => include_str!("nextest/forgejo.yml"),
+    let (template, toolchain) = match settings.common.forge {
+        Forge::Github => (
+            include_str!("nextest/github.yml"),
+            include_str!("nextest/github-toolchain.yml"),
+        ),
+        Forge::Forgejo => (
+            include_str!("nextest/forgejo.yml"),
+            include_str!("nextest/forgejo-toolchain.yml"),
+        ),
     };
     let install_rust = indent(include_str!("nextest/install-rust.sh"), 10);
     settings.common.fill(
         template,
+        toolchain,
         &RUNNER,
         &ProjectDir::default(),
         &[
@@ -123,7 +132,10 @@ mod tests {
     fn every_placeholder_is_filled() {
         let release: Release = "v0.2.0".parse().unwrap();
         let sha256: Sha256 = "a".repeat(64).parse().unwrap();
-        for forge in [Forge::Github, Forge::Forgejo] {
+        for (forge, single_job) in [Forge::Github, Forge::Forgejo]
+            .into_iter()
+            .flat_map(|forge| [(forge, false), (forge, true)])
+        {
             let runs_on = forge.default_runner();
             let push = Push {
                 branches: vec!["main".into()],
@@ -148,6 +160,7 @@ mod tests {
                     test_args: Some(&test_args),
                     push: &push,
                     timeout_minutes: Some(30),
+                    single_job,
                 },
                 nextest: &NextestVersion::default(),
             };
@@ -166,7 +179,7 @@ mod tests {
                             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                 })
                 .collect();
-            assert!(left.is_empty(), "{forge:?}: {left:?}");
+            assert!(left.is_empty(), "{forge:?} {single_job}: {left:?}");
         }
     }
 

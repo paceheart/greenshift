@@ -1,16 +1,26 @@
 //! What the workflows `init nextest` and `init lein --ci` write have in
 //! common, made in one place: the options both take (`--setup`,
-//! `--test-args-file`, `--timeout-minutes`, `--default-branch` and
-//! `--branches`), the header that names them and says when the workflow
+//! `--test-args-file`, `--timeout-minutes`, `--single-job`,
+//! `--default-branch` and `--branches`), the jobs, the header that names them and says when the workflow
 //! runs, its triggers, the setup step, the reading of the arguments file,
 //! and the filling in of a template's `@NAME@` placeholders ([`fill`]).
-//! Each backend gives its own template and what only it has.
+//! Each backend gives its own header, its toolchain steps and what only it
+//! has; a forge has one template for each job, whatever the backend.
 
 use super::push::{Push, Source};
 use super::{Forge, Release, RunnerLabel, Sha256};
 
-/// How long the test job may run, in minutes, unless `--timeout-minutes`
-/// says otherwise: a whole-suite run in one job, but well short of the
+/// The job that runs the rich tests, unless `--single-job` is given.
+pub const RICH_JOB: &str = "rich";
+
+/// The job that runs the poor tests after them.
+pub const POOR_JOB: &str = "poor";
+
+/// The pushes the publish job runs for.
+const BRANCH_PUSH: &str = "github.event_name == 'push' && startsWith(github.ref, 'refs/heads/')";
+
+/// How long each test job may run, in minutes, unless `--timeout-minutes`
+/// says otherwise: room for a whole-suite run in one job, but well short of the
 /// forge's own limit (GitHub's is 360).
 pub const DEFAULT_TIMEOUT_MINUTES: u32 = 120;
 
@@ -198,6 +208,11 @@ pub struct Runner {
     /// The command `--test-args-file` gives its arguments to, such as
     /// `lein test`.
     pub command: &'static str,
+    /// The backend, as `greenshift run` takes it.
+    pub backend: &'static str,
+    /// What the test step gives the backend after `--commit`, before the
+    /// arguments file's arguments.
+    pub run_args: &'static str,
     /// What the test step's command line ends with to pass the arguments
     /// file's arguments, `args` in bash, on.
     pub pass_args: &'static str,
@@ -218,22 +233,120 @@ pub struct Common<'a> {
     pub test_args: Option<&'a TestArgsFile>,
     /// The branches the workflow runs on for pushes.
     pub push: &'a Push,
-    /// How long the test job may run, in minutes, if given; else
+    /// How long each test job may run, in minutes, if given; else
     /// [`DEFAULT_TIMEOUT_MINUTES`].
     pub timeout_minutes: Option<u32>,
+    /// Whether one job runs every test, rather than one the rich tests and
+    /// another the poor ones after it.
+    pub single_job: bool,
+}
+
+/// A forge's job templates, and the steps only the workflow with a rich and
+/// a poor job has.
+struct JobTemplates {
+    /// The job that plans: `test`, or `rich`.
+    test: &'static str,
+    poor: &'static str,
+    publish: &'static str,
+    /// The rich job's step that uploads the split.
+    hand_on: &'static str,
+    /// The publish job's steps that take the rich job's run.
+    rich_run: &'static str,
+}
+
+impl JobTemplates {
+    fn of(forge: Forge) -> JobTemplates {
+        match forge {
+            Forge::Github => JobTemplates {
+                test: include_str!("github/test-job.yml"),
+                poor: include_str!("github/poor-job.yml"),
+                publish: include_str!("github/publish-job.yml"),
+                hand_on: include_str!("github/hand-on.yml"),
+                rich_run: include_str!("github/rich-run.yml"),
+            },
+            Forge::Forgejo => JobTemplates {
+                test: include_str!("forgejo/test-job.yml"),
+                poor: include_str!("forgejo/poor-job.yml"),
+                publish: include_str!("forgejo/publish-job.yml"),
+                hand_on: include_str!("forgejo/hand-on.yml"),
+                rich_run: include_str!("forgejo/rich-run.yml"),
+            },
+        }
+    }
 }
 
 impl Common<'_> {
-    /// `template` with every placeholder the workflows share filled in,
-    /// for the tests `runner` runs in `project`, and `own`, the backend's
-    /// own, in one pass ([`fill`]).
+    /// The workflow's jobs, still with the placeholders [`Common::fill`]
+    /// fills in.
+    fn jobs(&self) -> String {
+        let of = JobTemplates::of(self.forge);
+        if self.single_job {
+            let after =
+                format!("    needs: test\n    if: ${{{{ !cancelled() && {BRANCH_PUSH} }}}}\n");
+            let test = fill(
+                of.test,
+                &[
+                    ("@JOB@", "test"),
+                    ("@RICH_TO@", ""),
+                    ("@RUN_ARTIFACT@", "greenshift-history"),
+                    ("@HAND_ON@\n", ""),
+                ],
+            );
+            let publish = fill(
+                of.publish,
+                &[
+                    ("@AFTER_TESTS@\n", &after),
+                    ("@RICH_RUN@\n", ""),
+                    ("@HAS_RUN@", "steps.artifact.outcome == 'success'"),
+                    ("@NO_RUN@", "steps.artifact.outcome == 'failure'"),
+                ],
+            );
+            return format!("{test}\n{publish}");
+        }
+        let after = format!(
+            "    needs: [{RICH_JOB}, {POOR_JOB}]\n    \
+             # always(): also when poor, or the run during it, was cancelled.\n    \
+             if: ${{{{ always() && (needs.{RICH_JOB}.result == 'success' || \
+             needs.{RICH_JOB}.result == 'failure') && {BRANCH_PUSH} }}}}\n"
+        );
+        let rich = fill(
+            of.test,
+            &[
+                ("@JOB@", RICH_JOB),
+                ("@RICH_TO@", " --rich-to @HANDOFF@"),
+                ("@RUN_ARTIFACT@", "greenshift-history-rich"),
+                ("@HAND_ON@\n", of.hand_on),
+            ],
+        );
+        let publish = fill(
+            of.publish,
+            &[
+                ("@AFTER_TESTS@\n", &after),
+                ("@RICH_RUN@\n", of.rich_run),
+                (
+                    "@HAS_RUN@",
+                    "steps.artifact.outcome == 'success' || steps.rich.outcome == 'success'",
+                ),
+                ("@NO_RUN@", "steps.rich.outcome == 'failure'"),
+            ],
+        );
+        format!("{rich}\n{}\n{publish}", of.poor)
+    }
+
+    /// `template` with its jobs, whose tests need the steps `toolchain`, put
+    /// in, and then every placeholder the workflows share filled in, for the
+    /// tests `runner` runs in `project`, and `own`, the backend's own, in one
+    /// pass ([`fill`]).
     pub fn fill(
         &self,
         template: &str,
+        toolchain: &str,
         runner: &Runner,
         project: &ProjectDir,
         own: &[(&str, &str)],
     ) -> String {
+        let template = fill(template, &[("@JOBS@\n", &self.jobs())]);
+        let template = fill(&template, &[("@TOOLCHAIN@\n", toolchain)]);
         let install = indent(include_str!("nextest/install.sh"), 10);
         let (selection, read_test_args, pass_args) = match self.test_args {
             None => (
@@ -278,6 +391,36 @@ impl Common<'_> {
                 indent(setup.as_str(), 10)
             )
         });
+        // greenshift's own files stay in the repository root, where the cache
+        // and artifact steps and the other jobs find them.
+        let (working_directory, root, next) = if project.is_root() {
+            (String::new(), None, " ")
+        } else {
+            (
+                format!("        working-directory: '{}'\n", project.as_str()),
+                Some("$GITHUB_WORKSPACE"),
+                " \\\n            ",
+            )
+        };
+        let own_file = |name: &str| match root {
+            None => format!(".greenshift/{name}"),
+            Some(root) => format!("\"{root}/.greenshift/{name}\""),
+        };
+        let run_file = own_file("publish.sqlite");
+        let handoff = own_file("handoff");
+        let history_files = format!(
+            "            --history-cache-dir {}{next}--history-artifact {run_file} \\\n",
+            own_file("cache")
+        );
+        let (test_jobs, concurrency) = if self.single_job {
+            (include_str!("github/test-job.txt"), "")
+        } else {
+            (
+                include_str!("github/rich-poor-jobs.txt"),
+                include_str!("forgejo/concurrency.yml"),
+            )
+        };
+        let required = comment(&self.required());
         let again = self.again(project);
         let triggers = self.triggers(&timeout);
         let push_branches = self.push.yaml();
@@ -286,10 +429,19 @@ impl Common<'_> {
             ("@FORGEJO_ACTIONS@\n", include_str!("forgejo/actions.txt")),
             ("@AGAIN@\n", &again),
             ("@SELECTION@\n", &selection),
+            ("@REQUIRED@\n", &required),
             ("@TRIGGERS@\n", &triggers),
+            ("@TEST_JOBS@\n", test_jobs),
+            ("@CONCURRENCY@\n", concurrency),
             ("@PUSH_BRANCHES@", &push_branches),
             ("@READ_TEST_ARGS@\n", &read_test_args),
+            ("@BACKEND@", runner.backend),
+            ("@RUN_ARGS@", runner.run_args),
             ("@TEST_ARGS@", pass_args),
+            ("@WORKING_DIRECTORY@\n", &working_directory),
+            ("@HISTORY_FILES@\n", &history_files),
+            ("@RUN_FILE@", &run_file),
+            ("@HANDOFF@", &handoff),
             ("@INSTALL@\n", &install),
             ("@RELEASE@", self.release.as_str()),
             ("@SHA256@", self.sha256.as_str()),
@@ -298,7 +450,24 @@ impl Common<'_> {
             ("@SETUP@\n", &setup),
         ];
         placeholders.extend_from_slice(own);
-        fill(template, &placeholders)
+        fill(&template, &placeholders)
+    }
+
+    /// The header's paragraph on which check to require.
+    fn required(&self) -> String {
+        if self.single_job {
+            return "Make it a required check only if you mean to.".to_owned();
+        }
+        format!(
+            "The job `{RICH_JOB}` runs the tests most likely to fail, and `{POOR_JOB}` the \
+             others once it has ended, passed or failed. Make the check `{}` a required one, and \
+             neither `{POOR_JOB}` nor `publish`: a merge then waits only for the rich tests. It \
+             still waits for any other required check, so a workflow of the repository's own \
+             that runs the whole suite must stop being one. The publisher records both groups as \
+             one run or, when `{POOR_JOB}` recorded none, cancelled say, the rich results alone \
+             as a partial run.",
+            self.forge.check(RICH_JOB, "push")
+        )
     }
 
     /// The header's lines asking for the options given again when init
@@ -318,6 +487,7 @@ impl Common<'_> {
             (!project.is_root(), "--project-dir"),
             (self.test_args.is_some(), "--test-args-file"),
             (self.timeout_minutes.is_some(), "--timeout-minutes"),
+            (self.single_job, "--single-job"),
         ]
         .into_iter()
         .filter_map(|(given, flag)| given.then_some(flag))
@@ -335,9 +505,27 @@ impl Common<'_> {
     }
 
     /// The header's paragraph on when the workflow runs, and how long,
-    /// for a test job that stops after `timeout` minutes.
+    /// for test jobs that stop after `timeout` minutes.
     fn triggers(&self, timeout: &str) -> String {
+        let (why_not, stops) = if self.single_job {
+            (
+                ", as a whole-suite run in one job can take a long time",
+                "test job stops",
+            )
+        } else {
+            ("", "rich and poor jobs each stop")
+        };
         let cancels = match self.forge {
+            Forge::Github if !self.single_job => {
+                "A push cancels its branch's rich job still going, but on the default branch; \
+                 there a newer push replaces only a rich job still waiting to start. Neither a \
+                 push nor a merge cancels a poor job."
+            }
+            Forge::Forgejo if !self.single_job => {
+                "A push cancels nothing: Forgejo follows `concurrency` only for a whole workflow, \
+                 so it would cancel the poor and publish jobs with the rich one, and the rich \
+                 results would be lost. They are lost when a run is cancelled by hand."
+            }
             Forge::Github => {
                 "A push cancels its branch's run still going, but on the default branch, where \
                  a run that has started goes on to publish; there a newer push replaces only a \
@@ -352,9 +540,9 @@ impl Common<'_> {
             }
         };
         comment(&format!(
-            "It runs on pushes to {} ({}), and by hand, not on pull requests, as a whole-suite \
-             run in one job can take a long time; add `pull_request` below to run it there too \
-             (pull requests never publish). The test job stops after {timeout} minutes \
+            "It runs on pushes to {} ({}), and by hand, not on pull requests{why_not}; add \
+             `pull_request` below to run it there too (pull requests never publish). The {stops} \
+             after {timeout} minutes \
              (--timeout-minutes). {cancels}",
             self.push.pushed_to(),
             why_these_branches(self.push)

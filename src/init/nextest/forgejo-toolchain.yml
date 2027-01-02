@@ -1,0 +1,7 @@
+      - name: Install Rust when the runner has none
+        shell: bash
+        run: |
+@INSTALL_RUST@
+      - name: Install cargo-nextest
+        run: cargo install --locked cargo-nextest --version @NEXTEST@
+@SETUP@

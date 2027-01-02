@@ -1,0 +1,3 @@
+      - name: Install cargo-nextest
+        run: cargo install --locked cargo-nextest --version @NEXTEST@
+@SETUP@

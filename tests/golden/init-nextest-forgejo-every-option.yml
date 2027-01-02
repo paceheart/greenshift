@@ -4,27 +4,32 @@
 # Give it the same --default-branch, --branches, --setup, --test-args-file and
 # --timeout-minutes too, or the new workflow goes without them.
 # Upgrade every writer and trusted publisher sharing this history together:
-# schema-8 stores need schema-8-capable binaries in both jobs. Tag/checksum
+# schema-8 stores need schema-8-capable binaries in every job. Tag/checksum
 # validation does not establish schema support. Never strip report memberships
-# or replace the publisher with a binary built by the test job.
+# or replace the publisher with a binary built by a test job.
 #
 # greenshift runs the Rust tests (those `cargo nextest run` selects with the
 # arguments in ci/nextest-args, one per line, from --test-args-file),
 # those most likely to fail first, ordered by the durable test history at
 # refs/greenshift/history (greenshift's docs/design/durable-history.md),
 # and records every test's result. This workflow is separate from the
-# repository's own test workflow and changes nothing in it: make it a
-# required check only if you mean to.
+# repository's own test workflow and changes nothing in it.
+#
+# The job `rich` runs the tests most likely to fail, and `poor` the others once
+# it has ended, passed or failed. Make the check `greenshift / rich (push)` a
+# required one, and neither `poor` nor `publish`: a merge then waits only for
+# the rich tests. It still waits for any other required check, so a workflow of
+# the repository's own that runs the whole suite must stop being one. The
+# publisher records both groups as one run or, when `poor` recorded none,
+# cancelled say, the rich results alone as a partial run.
 #
 # It runs on pushes to develop and trunk (from --branches), and by hand, not on
-# pull requests, as a whole-suite run in one job can take a long time; add
-# `pull_request` below to run it there too (pull requests never publish). The
-# test job stops after 45 minutes (--timeout-minutes). The test job's
-# concurrency group, which on GitHub keeps a push from cancelling the default
-# branch's run, has no effect on Forgejo, which follows `concurrency` only for
-# a whole workflow: a push there may cancel the run still going on its branch,
-# the default branch's too (current Forgejo does so by default), and a
-# cancelled run does not publish.
+# pull requests; add `pull_request` below to run it there too (pull requests
+# never publish). The rich and poor jobs each stop after 45 minutes
+# (--timeout-minutes). A push cancels nothing: Forgejo follows `concurrency`
+# only for a whole workflow, so it would cancel the poor and publish jobs with
+# the rich one, and the rich results would be lost. They are lost when a run is
+# cancelled by hand.
 #
 # THIS WORKFLOW IS NOT ISOLATED. greenshift's durable-history design
 # (docs/design/durable-history.md, "Forgejo capability gate") says:
@@ -62,10 +67,11 @@
 #
 # Forgejo's artifact and cache actions differ from GitHub's: the artifact
 # steps use Forgejo's own forks, as stock v4 refuses to run here. Check a
-# first run on your instance; missing history, cache or artifacts warn and
-# never fail the job. Actions are named by full URL, not resolved against
-# the instance's DEFAULT_ACTIONS_URL, so that each pinned commit is looked
-# up in the repository it was pinned from, whatever that setting names.
+# first run on your instance; a missing history, cache or recorded run
+# warns and never fails a job. Actions are named by full URL, not resolved
+# against the instance's DEFAULT_ACTIONS_URL, so that each pinned commit is
+# looked up in the repository it was pinned from, whatever that setting
+# names.
 name: greenshift
 
 on:
@@ -73,13 +79,18 @@ on:
     branches: ['develop', 'trunk']
   workflow_dispatch:
 
+# No push cancels a run: Forgejo would cancel the poor and publish jobs with
+# the rich one, and its results would be lost.
+concurrency:
+  cancel-in-progress: false
+
 env:
-  GREENSHIFT_RELEASE: 'v0.2.0'
+  GREENSHIFT_RELEASE: 'v0.15.0'
   GREENSHIFT_SHA256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
   HISTORY_REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
 
 jobs:
-  test:
+  rich:
     runs-on: 'self-hosted-x64'
     timeout-minutes: 45
     # On GitHub, one run a branch: a push cancels the one still going, but
@@ -189,7 +200,132 @@ jobs:
           fi
           "$RUNNER_TEMP/greenshift" run nextest --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
-            --history-artifact-mode delta \
+            --history-artifact-mode delta --rich-to .greenshift/handoff \
+            --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}"
+      - name: Upload SQLite data only
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
+        with:
+          name: greenshift-history-rich
+          path: .greenshift/publish.sqlite
+          if-no-files-found: warn
+          retention-days: 1
+      # Also when a rich test failed: the poor tests run all the same.
+      - name: Upload the split for the poor job
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+          if-no-files-found: warn
+          retention-days: 1
+      - name: Report cache degradation
+        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
+        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'
+
+  poor:
+    needs: rich
+    # Also when rich failed, but not when it was cancelled: it then handed
+    # on no split.
+    if: ${{ !cancelled() && (needs.rich.result == 'success' || needs.rich.result == 'failure') }}
+    runs-on: 'self-hosted-x64'
+    timeout-minutes: 45
+    steps:
+      # The tested commit by its hash: its branch may be deleted by now.
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Without the split, the job fails here.
+      - name: Download the split
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+      - name: Install pinned greenshift release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GREENSHIFT_RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            { echo "::error::GREENSHIFT_RELEASE is not a release tag (vX.Y.Z)"; exit 1; }
+          [[ "$GREENSHIFT_SHA256" =~ ^[0-9a-f]{64}$ ]] ||
+            { echo "::error::GREENSHIFT_SHA256 is not a SHA-256 checksum"; exit 1; }
+          bin="$RUNNER_TEMP/greenshift"
+          # Whatever fails, no download is left behind (curl --remove-on-error
+          # would need curl 7.83, newer than many runner images have).
+          trap 'rm -f "$bin.download"' EXIT
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/paceheart/greenshift/releases/download/$GREENSHIFT_RELEASE/greenshift-$GREENSHIFT_RELEASE-x86_64-unknown-linux-musl" \
+            --output "$bin.download"
+          # Fail closed: only a binary matching the pinned checksum is installed.
+          if ! printf '%s  %s\n' "$GREENSHIFT_SHA256" "$bin.download" | sha256sum --check --strict; then
+            echo "::error::greenshift $GREENSHIFT_RELEASE does not match the pinned SHA-256; not installed"
+            exit 1
+          fi
+          chmod +x "$bin.download"
+          mv "$bin.download" "$bin"
+      - name: Install Rust when the runner has none
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v cargo >/dev/null; then
+            cargo --version
+            exit 0
+          fi
+          # Forgejo's default runner image has no Rust: install it with rustup,
+          # pinned by version and checksum. rustup then follows the repository's
+          # rust-toolchain.toml, if it has one. The SHA-256 is of the
+          # x86_64-unknown-linux-gnu rustup-init, as static.rust-lang.org publishes it.
+          rustup_version=1.29.3
+          rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+          init="$RUNNER_TEMP/rustup-init"
+          # Whatever fails, rustup-init is not left behind.
+          trap 'rm -f "$init"' EXIT
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://static.rust-lang.org/rustup/archive/$rustup_version/x86_64-unknown-linux-gnu/rustup-init" \
+            --output "$init"
+          if ! printf '%s  %s\n' "$rustup_sha256" "$init" | sha256sum --check --strict; then
+            echo "::error::rustup-init $rustup_version does not match its pinned SHA-256; not installed"
+            exit 1
+          fi
+          chmod +x "$init"
+          "$init" -y --no-modify-path --profile minimal
+          echo "${CARGO_HOME:-$HOME/.cargo}/bin" >> "$GITHUB_PATH"
+      - name: Install cargo-nextest
+        run: cargo install --locked cargo-nextest --version 0.9.100
+      # From --setup: run in the repository root, before the tests.
+      - name: Set up the project
+        shell: bash
+        run: |
+          echo CARGO_BUILD_JOBS=2 >> "$GITHUB_ENV"
+          echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - name: Run tests and export data
+        shell: bash
+        run: |
+          # From --test-args-file: the arguments for cargo nextest run, one per line, blank
+          # (empty or whitespace-only) lines skipped, each given as it is.
+          args_file='ci/nextest-args'
+          if [[ ! -f $args_file ]]; then
+            echo "::error::ci/nextest-args (from --test-args-file) is missing or not a file; it must be there when the tests run"
+            exit 1
+          fi
+          if [[ $(tr -d '\000\r' < "$args_file" | wc -c) -ne $(wc -c < "$args_file") ]]; then
+            echo "::error::ci/nextest-args (from --test-args-file) has a NUL or carriage return; give one argument per line, with LF line endings"
+            exit 1
+          fi
+          mapfile -t lines < "$args_file"
+          args=()
+          for line in "${lines[@]}"; do
+            [[ $line =~ ^[[:space:]]*$ ]] || args+=("$line")
+          done
+          if [[ ${#args[@]} -eq 0 ]]; then
+            echo "::error::ci/nextest-args (from --test-args-file) has no arguments; give one per line, or leave out --test-args-file to run cargo nextest run's default selection"
+            exit 1
+          fi
+          "$RUNNER_TEMP/greenshift" run nextest --poor-from .greenshift/handoff \
+            --history-artifact .greenshift/publish.sqlite --history-artifact-mode delta \
             --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}"
       - name: Upload SQLite data only
         if: ${{ !cancelled() }}
@@ -200,13 +336,11 @@ jobs:
           path: .greenshift/publish.sqlite
           if-no-files-found: warn
           retention-days: 1
-      - name: Report cache degradation
-        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
-        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'
 
   publish:
-    needs: test
-    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
+    needs: [rich, poor]
+    # always(): also when poor, or the run during it, was cancelled.
+    if: ${{ always() && (needs.rich.result == 'success' || needs.rich.result == 'failure') && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
     runs-on: 'self-hosted-x64'
     # Default-branch publishes share one group for the whole repository,
     # where none cancels the one running. A pending save from any other
@@ -219,7 +353,7 @@ jobs:
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      # A job of its own: no repository checkout or code supplied by the
+      # A job of its own: no repository checkout or code supplied by a
       # test job. Not a token boundary on Forgejo (see the top).
       - name: Install pinned greenshift release
         shell: bash
@@ -250,9 +384,21 @@ jobs:
         with:
           name: greenshift-history
           path: data
+      # The poor job recorded no run: take the rich job's, a partial one.
+      - name: Download the rich tests' data alone
+        id: rich
+        if: ${{ steps.artifact.outcome == 'failure' }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-history-rich
+          path: data
+      - name: Report a partial run
+        if: ${{ steps.rich.outcome == 'success' }}
+        run: echo '::warning::⚠ The poor tests recorded no run; publishing the rich results alone, as a partial run'
       - name: Validate, merge and publish
         id: save
-        if: ${{ steps.artifact.outcome == 'success' }}
+        if: ${{ steps.artifact.outcome == 'success' || steps.rich.outcome == 'success' }}
         shell: bash
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
@@ -285,5 +431,5 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
         run: echo '::warning::⚠ History cache save failed; durable ref was published independently'
       - name: Report missing history artifact
-        if: ${{ !cancelled() && steps.artifact.outcome == 'failure' }}
+        if: ${{ !cancelled() && steps.rich.outcome == 'failure' }}
         run: echo '::warning::⚠ No history artifact available; keeping the canonical ref unchanged'

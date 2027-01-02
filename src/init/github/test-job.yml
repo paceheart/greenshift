@@ -1,0 +1,57 @@
+  @JOB@:
+    runs-on: '@RUNS_ON@'
+    timeout-minutes: @TIMEOUT@
+    # One run a branch: a push cancels the one still going, but on the
+    # default branch, where a run that has started publishes the history.
+    concurrency:
+      group: greenshift-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned greenshift release
+        shell: bash
+        run: |
+@INSTALL@
+      - name: Resolve canonical cache key
+        id: history
+        shell: bash
+        env:
+          GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
+        run: echo "key=$("$RUNNER_TEMP/greenshift" history cache-key --remote "$HISTORY_REMOTE")" >> "$GITHUB_OUTPUT"
+      - name: Restore fast copy
+        id: cache
+        continue-on-error: true
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .greenshift/cache
+          key: ${{ steps.history.outputs.key }}
+@TOOLCHAIN@
+      - name: Run tests and export data
+@WORKING_DIRECTORY@
+        shell: bash
+        env:
+          GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
+        run: |
+@READ_TEST_ARGS@
+          "$RUNNER_TEMP/greenshift" run @BACKEND@ --history-remote "$HISTORY_REMOTE" \
+@HISTORY_FILES@
+            --history-artifact-mode delta@RICH_TO@ \
+            --commit "$GITHUB_SHA"@RUN_ARGS@@TEST_ARGS@
+      - name: Upload SQLite data only
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: @RUN_ARTIFACT@
+          path: .greenshift/publish.sqlite
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 1
+@HAND_ON@
+      - name: Report cache degradation
+        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
+        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'

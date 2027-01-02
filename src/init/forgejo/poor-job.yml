@@ -1,0 +1,41 @@
+  poor:
+    needs: rich
+    # Also when rich failed, but not when it was cancelled: it then handed
+    # on no split.
+    if: ${{ !cancelled() && (needs.rich.result == 'success' || needs.rich.result == 'failure') }}
+    runs-on: '@RUNS_ON@'
+    timeout-minutes: @TIMEOUT@
+    steps:
+      # The tested commit by its hash: its branch may be deleted by now.
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Without the split, the job fails here.
+      - name: Download the split
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+      - name: Install pinned greenshift release
+        shell: bash
+        run: |
+@INSTALL@
+@TOOLCHAIN@
+      - name: Run tests and export data
+@WORKING_DIRECTORY@
+        shell: bash
+        run: |
+@READ_TEST_ARGS@
+          "$RUNNER_TEMP/greenshift" run @BACKEND@ --poor-from @HANDOFF@ \
+            --history-artifact @RUN_FILE@ --history-artifact-mode delta \
+            --commit "$GITHUB_SHA"@RUN_ARGS@@TEST_ARGS@
+      - name: Upload SQLite data only
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
+        with:
+          name: greenshift-history
+          path: .greenshift/publish.sqlite
+          if-no-files-found: warn
+          retention-days: 1

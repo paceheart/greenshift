@@ -4,28 +4,33 @@
 # Give it the same --setup and --project-dir too, or the new workflow goes
 # without them.
 # Upgrade every writer and trusted publisher sharing this history together:
-# schema-8 stores need schema-8-capable binaries in both jobs. Tag/checksum
+# schema-8 stores need schema-8-capable binaries in every job. Tag/checksum
 # validation does not establish schema support. Never strip report memberships
-# or replace the publisher with a binary built by the test job.
+# or replace the publisher with a binary built by a test job.
 #
 # greenshift runs the Leiningen tests (`lein test`'s default selection),
 # those most likely to fail first, ordered by the durable test history at
 # refs/greenshift/history (greenshift's docs/design/durable-history.md),
 # and records every deftest's result. This workflow is separate from the
-# repository's own test workflow and changes nothing in it: make it a
-# required check only if you mean to.
+# repository's own test workflow and changes nothing in it.
+#
+# The job `rich` runs the tests most likely to fail, and `poor` the others once
+# it has ended, passed or failed. Make the check `greenshift / rich (push)` a
+# required one, and neither `poor` nor `publish`: a merge then waits only for
+# the rich tests. It still waits for any other required check, so a workflow of
+# the repository's own that runs the whole suite must stop being one. The
+# publisher records both groups as one run or, when `poor` recorded none,
+# cancelled say, the rich results alone as a partial run.
 #
 # It runs on pushes to main (taken for the default branch, which git could not
 # name, as the repository's test workflows have no one push branch filter for
 # init to copy; init again with --default-branch NAME if main is not the
-# default branch), and by hand, not on pull requests, as a whole-suite run in
-# one job can take a long time; add `pull_request` below to run it there too
-# (pull requests never publish). The test job stops after 120 minutes
-# (--timeout-minutes). The test job's concurrency group, which on GitHub keeps
-# a push from cancelling the default branch's run, has no effect on Forgejo,
-# which follows `concurrency` only for a whole workflow: a push there may
-# cancel the run still going on its branch, the default branch's too (current
-# Forgejo does so by default), and a cancelled run does not publish.
+# default branch), and by hand, not on pull requests; add `pull_request` below
+# to run it there too (pull requests never publish). The rich and poor jobs
+# each stop after 120 minutes (--timeout-minutes). A push cancels nothing:
+# Forgejo follows `concurrency` only for a whole workflow, so it would cancel
+# the poor and publish jobs with the rich one, and the rich results would be
+# lost. They are lost when a run is cancelled by hand.
 #
 # THIS WORKFLOW IS NOT ISOLATED. greenshift's durable-history design
 # (docs/design/durable-history.md, "Forgejo capability gate") says:
@@ -63,10 +68,11 @@
 #
 # Forgejo's artifact and cache actions differ from GitHub's: the artifact
 # steps use Forgejo's own forks, as stock v4 refuses to run here. Check a
-# first run on your instance; missing history, cache or artifacts warn and
-# never fail the job. Actions are named by full URL, not resolved against
-# the instance's DEFAULT_ACTIONS_URL, so that each pinned commit is looked
-# up in the repository it was pinned from, whatever that setting names.
+# first run on your instance; a missing history, cache or recorded run
+# warns and never fails a job. Actions are named by full URL, not resolved
+# against the instance's DEFAULT_ACTIONS_URL, so that each pinned commit is
+# looked up in the repository it was pinned from, whatever that setting
+# names.
 # The JDK step is an action fetched from github.com, where it was pinned,
 # and Leiningen's script is downloaded from raw.githubusercontent.com by
 # its pinned checksum, so the runner needs to reach both.
@@ -77,13 +83,18 @@ on:
     branches: ['main']
   workflow_dispatch:
 
+# No push cancels a run: Forgejo would cancel the poor and publish jobs with
+# the rich one, and its results would be lost.
+concurrency:
+  cancel-in-progress: false
+
 env:
-  GREENSHIFT_RELEASE: 'v0.3.0'
+  GREENSHIFT_RELEASE: 'v0.15.0'
   GREENSHIFT_SHA256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
   HISTORY_REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
 
 jobs:
-  test:
+  rich:
     runs-on: 'docker'
     timeout-minutes: 120
     # On GitHub, one run a branch: a push cancels the one still going, but
@@ -188,7 +199,126 @@ jobs:
           "$RUNNER_TEMP/greenshift" run lein --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir "$GITHUB_WORKSPACE/.greenshift/cache" \
             --history-artifact "$GITHUB_WORKSPACE/.greenshift/publish.sqlite" \
-            --history-artifact-mode delta \
+            --history-artifact-mode delta --rich-to "$GITHUB_WORKSPACE/.greenshift/handoff" \
+            --commit "$GITHUB_SHA"
+      - name: Upload SQLite data only
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
+        with:
+          name: greenshift-history-rich
+          path: .greenshift/publish.sqlite
+          if-no-files-found: warn
+          retention-days: 1
+      # Also when a rich test failed: the poor tests run all the same.
+      - name: Upload the split for the poor job
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+          if-no-files-found: warn
+          retention-days: 1
+      - name: Report cache degradation
+        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
+        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'
+
+  poor:
+    needs: rich
+    # Also when rich failed, but not when it was cancelled: it then handed
+    # on no split.
+    if: ${{ !cancelled() && (needs.rich.result == 'success' || needs.rich.result == 'failure') }}
+    runs-on: 'docker'
+    timeout-minutes: 120
+    steps:
+      # The tested commit by its hash: its branch may be deleted by now.
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Without the split, the job fails here.
+      - name: Download the split
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+      - name: Install pinned greenshift release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GREENSHIFT_RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            { echo "::error::GREENSHIFT_RELEASE is not a release tag (vX.Y.Z)"; exit 1; }
+          [[ "$GREENSHIFT_SHA256" =~ ^[0-9a-f]{64}$ ]] ||
+            { echo "::error::GREENSHIFT_SHA256 is not a SHA-256 checksum"; exit 1; }
+          bin="$RUNNER_TEMP/greenshift"
+          # Whatever fails, no download is left behind (curl --remove-on-error
+          # would need curl 7.83, newer than many runner images have).
+          trap 'rm -f "$bin.download"' EXIT
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/paceheart/greenshift/releases/download/$GREENSHIFT_RELEASE/greenshift-$GREENSHIFT_RELEASE-x86_64-unknown-linux-musl" \
+            --output "$bin.download"
+          # Fail closed: only a binary matching the pinned checksum is installed.
+          if ! printf '%s  %s\n' "$GREENSHIFT_SHA256" "$bin.download" | sha256sum --check --strict; then
+            echo "::error::greenshift $GREENSHIFT_RELEASE does not match the pinned SHA-256; not installed"
+            exit 1
+          fi
+          chmod +x "$bin.download"
+          mv "$bin.download" "$bin"
+      - name: Set up JDK 25
+        uses: https://github.com/actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      # Installed directly: the Clojure setup action the GitHub workflow
+      # uses answers HTTP 404 on Forgejo runners.
+      - name: Set up Leiningen
+        shell: bash
+        run: |
+          set -euo pipefail
+          lein_version=2.12.0
+          lein_sha256=f8e1266c0c78c08bd4af6e111889ecc316c9dd56d1e8645bbee6c1703d351bc3
+          download="$RUNNER_TEMP/lein.download"
+          dir="$RUNNER_TEMP/lein-bin"
+          # Whatever fails, no download is left behind.
+          trap 'rm -f "$download"' EXIT
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://raw.githubusercontent.com/technomancy/leiningen/$lein_version/bin/lein" \
+            --output "$download"
+          # Fail closed: only a script matching the pinned checksum is installed.
+          if ! printf '%s  %s\n' "$lein_sha256" "$download" | sha256sum --check --strict; then
+            echo "::error::Leiningen $lein_version does not match its pinned SHA-256; not installed"
+            exit 1
+          fi
+          mkdir -p "$dir"
+          chmod +x "$download"
+          mv "$download" "$dir/lein"
+          echo "$dir" >> "$GITHUB_PATH"
+          # Also downloads Leiningen's standalone jar.
+          "$dir/lein" version
+      # From --setup: run in the repository root, before the tests.
+      - name: Set up the project
+        shell: bash
+        run: |
+          pin="$(sed -n 's/^PINNED_BASE_SHA="\([0-9a-f]\{40\}\)"$/\1/p' overlay.sh)"
+          [ "${#pin}" -eq 40 ] || { echo "no PINNED_BASE_SHA in overlay.sh" >&2; exit 1; }
+          git init -q vaelii
+          git -C vaelii fetch -q --depth 1 https://github.com/vaelii/vaelii.git "$pin"
+          git -C vaelii checkout -q --detach FETCH_HEAD
+          VAELII_UPSTREAM="$PWD/vaelii" ./overlay.sh
+      - name: Cache Maven dependencies
+        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository
+          key: greenshift-m2-${{ runner.os }}-jdk25-${{ hashFiles('vaelii/project.clj') }}
+          restore-keys: |
+            greenshift-m2-${{ runner.os }}-jdk25-
+      - name: Run tests and export data
+        working-directory: 'vaelii'
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/greenshift" run lein --poor-from "$GITHUB_WORKSPACE/.greenshift/handoff" \
+            --history-artifact "$GITHUB_WORKSPACE/.greenshift/publish.sqlite" --history-artifact-mode delta \
             --commit "$GITHUB_SHA"
       - name: Upload SQLite data only
         if: ${{ !cancelled() }}
@@ -199,13 +329,11 @@ jobs:
           path: .greenshift/publish.sqlite
           if-no-files-found: warn
           retention-days: 1
-      - name: Report cache degradation
-        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
-        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'
 
   publish:
-    needs: test
-    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
+    needs: [rich, poor]
+    # always(): also when poor, or the run during it, was cancelled.
+    if: ${{ always() && (needs.rich.result == 'success' || needs.rich.result == 'failure') && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
     runs-on: 'docker'
     # Default-branch publishes share one group for the whole repository,
     # where none cancels the one running. A pending save from any other
@@ -218,7 +346,7 @@ jobs:
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      # A job of its own: no repository checkout or code supplied by the
+      # A job of its own: no repository checkout or code supplied by a
       # test job. Not a token boundary on Forgejo (see the top).
       - name: Install pinned greenshift release
         shell: bash
@@ -249,9 +377,21 @@ jobs:
         with:
           name: greenshift-history
           path: data
+      # The poor job recorded no run: take the rich job's, a partial one.
+      - name: Download the rich tests' data alone
+        id: rich
+        if: ${{ steps.artifact.outcome == 'failure' }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-history-rich
+          path: data
+      - name: Report a partial run
+        if: ${{ steps.rich.outcome == 'success' }}
+        run: echo '::warning::⚠ The poor tests recorded no run; publishing the rich results alone, as a partial run'
       - name: Validate, merge and publish
         id: save
-        if: ${{ steps.artifact.outcome == 'success' }}
+        if: ${{ steps.artifact.outcome == 'success' || steps.rich.outcome == 'success' }}
         shell: bash
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
@@ -284,5 +424,5 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
         run: echo '::warning::⚠ History cache save failed; durable ref was published independently'
       - name: Report missing history artifact
-        if: ${{ !cancelled() && steps.artifact.outcome == 'failure' }}
+        if: ${{ !cancelled() && steps.rich.outcome == 'failure' }}
         run: echo '::warning::⚠ No history artifact available; keeping the canonical ref unchanged'

@@ -318,11 +318,15 @@ contains these commands and pin its independently verified SHA-256.
 with the release and SHA-256 given on its command line and a stricter install
 step (the download is moved into place only once `sha256sum --check --strict`
 passes), and a Forgejo variant that states the capability gate below instead
-of claiming isolation; `greenshift init lein` generates the same two jobs.
+of claiming isolation; `greenshift init lein` generates the same jobs.
+Where the reference has one test job, they have two, `rich` and `poor`, unless
+`--single-job` is given: `rich` plans and hands the split on, `poor` runs the
+rest of it, and the publisher takes the run `poor` recorded, or `rich`'s partial
+one when there is none.
 Both run on pushes and by hand, not on pull requests: pushes to the default
 branch, or to the branches the repository's own test workflows filter their
 pushes to, or that `--branches` names.
-In each, the test job exports only the run it recorded
+In each, a test job exports only the run it recorded
 (`--history-artifact-mode delta`) and the publish job runs for every branch
 push, never a tag push or pull request: on the default branch it runs
 `history publish --default-branch`, folding pending runs in, and saves the
@@ -537,7 +541,7 @@ snapshot carries), even for unkeyed
 executions. Published history has a format number of its own, in its manifest,
 and is always restored as the current schema. Read-only opens and export do not migrate their input. Upgrade all
 writers/importers/runners and trusted publishers sharing a store/ref together.
-Generated workflows use one release/checksum pin for both jobs; regenerating with
+Generated workflows use one release/checksum pin for every job; regenerating with
 `--force` updates them together. A stale or downgraded pin older than schema 8 can leave CI
 green while warning `unsupported snapshot schema version` and
 `History was not published`; its publisher emits no OID and that run's artifact

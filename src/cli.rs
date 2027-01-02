@@ -247,6 +247,7 @@ pub enum InitBackend {
          empty one fails the step"
     )),
     mut_arg("timeout_minutes", |arg| arg.requires("ci")),
+    mut_arg("single_job", |arg| arg.requires("ci")),
     mut_arg("default_branch", |arg| arg.requires("ci")),
     mut_arg("branches", |arg| arg.requires("ci")),
 )]
@@ -259,8 +260,9 @@ pub struct InitLeinArgs {
           default_missing_value = "github")]
     pub ci: Option<crate::init::Forge>,
 
-    /// The greenshift release the workflow installs, such as v0.3.0; with
-    /// --ci, required. It needs `run lein`.
+    /// The greenshift release the workflow installs, such as v1.2.3; with
+    /// --ci, required. It needs `run lein`, and without --single-job, to be
+    /// newer than v0.14.0.
     #[arg(long, value_name = "TAG", requires = "ci")]
     pub release: Option<crate::init::Release>,
 
@@ -313,11 +315,17 @@ pub struct InitWorkflowArgs {
     #[arg(long, value_name = "FILE")]
     pub test_args_file: Option<crate::init::workflow::TestArgsFile>,
 
-    /// How long the workflow's test job may run before the forge stops
-    /// it, in minutes. Default: 120.
+    /// How long each of the workflow's test jobs may run before the forge
+    /// stops it, in minutes. Default: 120.
     #[arg(long, value_name = "MINUTES",
           value_parser = clap::value_parser!(u32).range(1..))]
     pub timeout_minutes: Option<u32>,
+
+    /// Write one job that runs every test, rather than a `rich` job, whose
+    /// check can block a merge, and a `poor` job after it, whose check need
+    /// not.
+    #[arg(long)]
+    pub single_job: bool,
 
     /// The branch the workflow takes for the default branch, the one
     /// whose pushes publish the history. Default: the one a remote's HEAD
@@ -344,8 +352,9 @@ pub struct InitNextestArgs {
     #[arg(long, value_enum, value_name = "FORGE")]
     pub ci: Option<crate::init::Forge>,
 
-    /// The greenshift release the workflow installs, such as v0.2.0. It
-    /// needs `run nextest` and durable history, so it is newer than v0.1.0.
+    /// The greenshift release the workflow installs, such as v1.2.3. It
+    /// needs `run --rich-to`, so it is newer than v0.14.0, or with
+    /// --single-job, `run nextest` and durable history: newer than v0.1.0.
     /// All writers and trusted publishers sharing history must support its
     /// schema. Tag validation alone does not establish schema compatibility.
     #[arg(long, value_name = "TAG", required = true)]
@@ -883,6 +892,9 @@ pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::R
         );
         return Ok(ExitCode::from(2));
     };
+    if let Some(refused) = args.workflow.refuse_release(&args.release) {
+        return Ok(refused);
+    }
     let forge = match args.ci {
         Some(forge) => forge,
         None => match init::detect_forge(root) {
@@ -913,7 +925,11 @@ pub fn init_nextest(args: &InitNextestArgs, root: &std::path::Path) -> anyhow::R
     let wants = init::nextest::wants(&settings);
     let mut actions = init::decide(root, wants, args.force)?;
     actions.push(init::gitignore_action(root)?);
-    init::apply(root, &actions)
+    let status = init::apply(root, &actions)?;
+    if status == ExitCode::SUCCESS {
+        args.workflow.say_what_to_require(forge, &push);
+    }
+    Ok(status)
 }
 
 /// Say, on stdout, what writing a Forgejo workflow into the repository at
@@ -1025,7 +1041,53 @@ impl InitWorkflowArgs {
             test_args: self.test_args_file.as_ref(),
             push,
             timeout_minutes: self.timeout_minutes,
+            single_job: self.single_job,
         }
+    }
+
+    /// The exit status to stop with, having said why on stderr, when
+    /// `release` cannot run a rich and a poor job and these options ask for
+    /// them.
+    fn refuse_release(&self, release: &crate::init::Release) -> Option<ExitCode> {
+        let oldest = crate::init::LAST_RELEASE_WITHOUT_TWO_JOBS;
+        if self.single_job || release.version() > oldest {
+            return None;
+        }
+        let (major, minor, patch) = oldest;
+        eprintln!(
+            "greenshift: usage error: --release {}: v{major}.{minor}.{patch} and earlier have no \
+             `run --rich-to`, which the rich and poor jobs need; pin a later release, or give \
+             --single-job",
+            release.as_str()
+        );
+        Some(ExitCode::from(2))
+    }
+
+    /// Say, on stdout, which check of the workflow written for `forge` to
+    /// require, which not to, and that it reports only where the workflow
+    /// runs: on pushes to `push`'s branches. With one job, nothing: whether
+    /// to require a whole-suite run is the repository's choice.
+    fn say_what_to_require(&self, forge: crate::init::Forge, push: &crate::init::push::Push) {
+        use crate::init::workflow::{POOR_JOB, RICH_JOB};
+        if self.single_job {
+            return;
+        }
+        println!(
+            "greenshift: make `{}` a required check, and neither `{POOR_JOB}` nor `publish`: a \
+             merge then waits only for the rich tests",
+            forge.check(RICH_JOB, "push")
+        );
+        println!(
+            "greenshift: a workflow of your own that runs the whole suite must stop being a \
+             required check first: while it is one, a merge waits for it too"
+        );
+        println!(
+            "greenshift: note: the workflow runs on pushes to {} only; for a pull request from \
+             another branch, add `pull_request` under its `on`, or the required check `{}` never \
+             reports there",
+            Tainted::raw(push.pushed_to()),
+            forge.check(RICH_JOB, "pull_request")
+        );
     }
 }
 
@@ -1062,9 +1124,15 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             return Ok(ExitCode::from(2));
         }
     };
+    if let Some((_, release, _)) = workflow {
+        if let Some(refused) = args.workflow.refuse_release(release) {
+            return Ok(refused);
+        }
+    }
     let project = args.project_dir.clone().unwrap_or_default();
     let assembled = args.workflow.setup.is_some();
     let mut actions = Vec::new();
+    let mut required = None;
     match init::lein::project_action(root, &project, assembled, args.force)? {
         Some(action) => actions.push(action),
         None => println!(
@@ -1096,9 +1164,14 @@ pub fn init_lein(args: &InitLeinArgs, root: &std::path::Path) -> anyhow::Result<
             init::lein::wants(&settings),
             args.force,
         )?);
+        required = Some((forge, push));
     }
     actions.push(init::gitignore_action(root)?);
-    init::apply(root, &actions)
+    let status = init::apply(root, &actions)?;
+    if let Some((forge, push)) = required.filter(|_| status == ExitCode::SUCCESS) {
+        args.workflow.say_what_to_require(forge, &push);
+    }
+    Ok(status)
 }
 
 /// Backfill history from the repository's CI; see [`crate::backfill`].

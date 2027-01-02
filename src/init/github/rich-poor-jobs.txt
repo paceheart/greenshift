@@ -1,0 +1,11 @@
+# Three jobs, kept apart:
+#
+# - rich: a read-only token. It restores the history (from the actions
+#   cache when there is an authenticated copy, else from the ref), splits
+#   the tests by it into rich and poor, runs the rich ones, and uploads
+#   two data artifacts: the run they recorded, a partial one, and for the
+#   next job, the split with their results.
+# - poor: a read-only token. It runs the poor tests of that split, never
+#   one of its own, and uploads the run of both groups. With no history
+#   every test is rich: it then has none to run, and passes. With no
+#   split to download it fails.

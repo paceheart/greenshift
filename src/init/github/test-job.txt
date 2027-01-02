@@ -1,0 +1,5 @@
+# Two jobs, kept apart:
+#
+# - test: a read-only token. It restores the history (from the actions
+#   cache when there is an authenticated copy, else from the ref), runs
+#   the tests, and uploads the run they recorded as a data artifact.

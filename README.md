@@ -739,14 +739,15 @@ refused for a namespace outside `:test-paths`.
 greenshift init nextest --release TAG --sha256 HEX [--ci github|forgejo]
                         [--runs-on LABEL] [--nextest-version VERSION]
                         [--setup CMD] [--test-args-file FILE]
-                        [--timeout-minutes MINUTES] [--default-branch NAME]
-                        [--branches NAME]... [--force]
+                        [--timeout-minutes MINUTES] [--single-job]
+                        [--default-branch NAME] [--branches NAME]... [--force]
 ```
 
-For example, to pin v0.2.0 (its `.sha256` file gives this checksum):
+For example, to pin v0.2.0 (its `.sha256` file gives this checksum), which can
+run only one job:
 
 ```
-greenshift init nextest --release v0.2.0 \
+greenshift init nextest --single-job --release v0.2.0 \
   --sha256 36a30034902f29885c9763d868aae1ea773ca79ddc710465c025a9f4c524074b
 ```
 
@@ -754,8 +755,8 @@ That example pins a schema-4 release. Before writing or publishing schema-8
 history, upgrade all its writers and trusted publishers
 to a schema-8-capable release. Regenerate installed workflows with that
 release's independently checked checksum and `--force`. Init validates the
-tag and checksum format, not the downloaded binary's schema support. Both
-jobs use the same pin; do not substitute a publisher built by the test job
+tag and checksum format, not the downloaded binary's schema support. Every
+job uses the same pin; do not substitute a publisher built by a test job
 or strip report memberships to make an older publisher accept the database.
 
 `init nextest` sets a cargo-nextest repository up to run `greenshift run
@@ -763,20 +764,22 @@ nextest` in CI with [durable history](docs/design/durable-history.md), in
 one step. Commit what it writes as is:
 
 - **The workflow**, `.github/workflows/greenshift.yml` or
-  `.forgejo/workflows/greenshift.yml`: a test job that restores the
-  history, runs the tests and uploads the run it recorded as a data
-  artifact, and a separate publisher that runs for every push the
-  workflow runs on: on the default branch it publishes the run, folding
-  in the runs other branches saved, and on any other branch it saves the
-  run as pending history. It runs on pushes and by hand, not on pull
+  `.forgejo/workflows/greenshift.yml`: a `rich` job that restores the
+  history and runs the tests most likely to fail, a `poor` job that runs
+  the others after it (see [Block a merge on the rich tests
+  alone](#block-a-merge-on-the-rich-tests-alone)), each uploading the run
+  it recorded as a data artifact, and a separate publisher that runs for
+  every push the workflow runs on: on the default branch it publishes the
+  run, folding in the runs other branches saved, and on any other branch
+  it saves the run as pending history. It runs on pushes and by hand, not on pull
   requests, to the branches `init lein` would choose (see **Set up a lein
   project**): those the repository's test workflows filter their pushes
   to, with the default branch added, or else the default branch alone;
   `--default-branch NAME` names the default branch and `--branches NAME`,
   given once for each, the branches, and `init` says on stdout which
-  default branch it took and where from. The test job stops after
-  `--timeout-minutes` (default 120) and runs one at a time on each
-  branch, as for `init lein`. It installs cargo-nextest 0.9.143 with
+  default branch it took and where from. The rich and poor jobs each stop
+  after `--timeout-minutes` (default 120), and which runs a push cancels
+  is as for `init lein`. Both install cargo-nextest 0.9.143 with
   `cargo install --locked`, or the version `--nextest-version` names.
   `--ci` picks the forge; without it, the one of `.github` and
   `.forgejo` the repository has. `--runs-on` names the runner label
@@ -790,7 +793,8 @@ one step. Commit what it writes as is:
   workflow keeps checkout and cache at the v4 releases on Forgejo's
   mirror, and Forgejo's own forks of the artifact actions.
 - **The pin.** The workflow installs the release `--release` names (newer
-  than v0.1.0, which predates `run nextest`) and refuses it, failing the
+  than v0.14.0, which predates `run --rich-to`, or with `--single-job`, than
+  v0.1.0, which predates `run nextest`) and refuses it, failing the
   job, unless it matches `--sha256`. Neither has a default: take the
   checksum from the release's `.sha256` file (see **Install a release**)
   and check it independently. Without `--sha256`, `init` refuses (exit
@@ -837,9 +841,9 @@ one step. Commit what it writes as is:
   the feature, stays in the repository's own CI.
 
   Running `init` again to pin a new release needs the same
-  `--default-branch`, `--branches`, `--setup`, `--test-args-file` and
-  `--timeout-minutes`, as the workflow's header says; with them, an
-  unchanged release writes the same workflow.
+  `--default-branch`, `--branches`, `--setup`, `--test-args-file`,
+  `--timeout-minutes` and `--single-job`, as the workflow's header says;
+  with them, an unchanged release writes the same workflow.
 - **`.gitignore`.** It adds `.greenshift/`, greenshift's own directory
   (the history store `run` keeps by default, and the workflow's history
   cache and artifact), as a line at the end of the repository's
@@ -870,8 +874,8 @@ and never pruned, where anyone who can read the repository can read it:
 anyone at all, if the repository is public (see **Publication audience**
 below). The generated file says so too.
 
-It prints what it wrote. A second run with the same options changes
-nothing and says so. A generated file that exists and differs is left
+It prints what it wrote and which check to require. A second run with the
+same options changes nothing and says so. A generated file that exists and differs is left
 alone, and then nothing at all is written, unless `--force` is given.
 To pin a new release, run it again with the new `--release`, `--sha256`
 and `--force`.
@@ -882,6 +886,42 @@ reached through a symlink (never followed or replaced), or one that
 cannot be read or written, with nothing written, and 2 for a usage
 error, such as a missing or malformed `--release` or `--sha256`.
 
+### Block a merge on the rich tests alone
+
+The workflow of `init nextest`, and of `init lein --ci`, runs the tests in two
+jobs, so that a merge waits for the rich tests and not for the poor ones:
+
+1. Make the check of the `rich` job a required one: `rich` on GitHub,
+   `greenshift / rich (push)` on Forgejo. Do not require `poor` or `publish`.
+2. Stop requiring any workflow of your own that runs the whole suite. While it
+   is a required check, a merge waits for it, and greenshift shortens nothing.
+3. Have the workflow run where the check is needed. It runs on pushes to the
+   branches `init` chose, by default the default branch alone. For pull
+   requests from other branches, add `pull_request` under its `on`: a required
+   check that never reports blocks the merge. On Forgejo that check is
+   `greenshift / rich (pull_request)`. A pull request's run is not published.
+
+`init` prints the same advice.
+
+- **`rich`** plans, runs the rich tests, and uploads the split with their
+  results (see [Run the groups in two jobs](#run-the-groups-in-two-jobs)).
+- **`poor`** starts when `rich` has passed or failed. It runs the poor tests of
+  that split and never plans. With no history every test is rich, so it runs
+  none and passes. It fails when there is no split, as when `rich` failed
+  before it ran a test. It checks out the tested commit by its hash and no push
+  or merge cancels it, so it finishes after its branch is merged and deleted.
+- **`publish`** records both groups as one run. When `poor` recorded none
+  (cancelled, out of time, never started), it records the rich results alone,
+  as a partial run. Running `poor` again after that does not replace the run
+  already published; run all the jobs again to record a full one.
+- **On Forgejo**, cancelling a run cancels its `publish` job too, so the rich
+  results of a run cancelled by hand are lost. A push would cancel the whole run
+  in the same way, so the workflow tells Forgejo not to: every push's `rich` job
+  runs to its end, where on GitHub a newer push to a branch other than the
+  default one cancels it.
+- **`--single-job`** writes one job, `test`, that runs every test, and the
+  publisher. `init` then gives no advice on what to require.
+
 ## Set up a lein project
 
 ```
@@ -889,8 +929,8 @@ greenshift init lein [--force] [--project-dir DIR]
                      [--ci [github|forgejo] --release TAG --sha256 HEX
                       [--runs-on LABEL] [--java-version VERSION]
                       [--setup CMD] [--test-args-file FILE]
-                      [--timeout-minutes MINUTES] [--default-branch NAME]
-                      [--branches NAME]...]
+                      [--timeout-minutes MINUTES] [--single-job]
+                      [--default-branch NAME] [--branches NAME]...]
 ```
 
 `init lein` sets a Leiningen project up for `greenshift run lein`. Run it
@@ -912,8 +952,10 @@ and commit what it changes:
   `.forgejo/workflows/greenshift.yml` for `--ci forgejo`, a workflow of
   its own that runs `greenshift run lein` with
   [durable history](docs/design/durable-history.md), in the shape
-  `init nextest` writes for that forge, with Temurin (`--java-version`,
-  default 25, by actions/setup-java v6.3.0), lein 2.12.0 and a cache of
+  `init nextest` writes for that forge (a `rich` and a `poor` job, or with
+  `--single-job` one: see [Block a merge on the rich tests
+  alone](#block-a-merge-on-the-rich-tests-alone)), with Temurin
+  (`--java-version`, default 25, by actions/setup-java v6.3.0), lein 2.12.0 and a cache of
   `~/.m2`, its other actions pinned as for `init nextest`. It is separate from
   the project's own test workflow, which it leaves alone, and runs on
   pushes and by hand, not on pull requests: pushes to the branches the
@@ -966,19 +1008,21 @@ and commit what it changes:
   `--default-branch` and `--branches` when init runs again; to change the
   branches, run init again with `--branches` and `--force` rather than
   editing `branches`, which the next run would replace.
-  The test job stops after `--timeout-minutes` (default 120), not the
-  forge's own limit, and on GitHub runs one at a time on each branch: a push
-  cancels the run still going on its branch, but on the default branch,
-  where each run goes on to publish the history (there, as the forge
-  keeps one run waiting, a newer push replaces a run that has not
-  started yet). Forgejo follows `concurrency` only for a whole
-  workflow, not for the job, so there a
-  push may cancel the run still going on its branch, the default
-  branch's too (current Forgejo does so by default), and a cancelled run
-  does not publish; the Forgejo workflow's header says so. `--release`
+  The rich and poor jobs each stop after `--timeout-minutes` (default 120),
+  not the forge's own limit. On GitHub the rich job runs one at a time on
+  each branch: a push cancels the one still going on its branch, but on the
+  default branch (there, as the forge keeps one job waiting, a newer push
+  replaces one that has not started yet). Nothing cancels a poor job.
+  Forgejo follows `concurrency` only for a whole workflow, not for a job, so
+  there the workflow has pushes cancel nothing. With `--single-job`, the
+  test job is as the rich one on GitHub, and on Forgejo a push may cancel
+  the run still going on its branch, the default branch's too (current
+  Forgejo does so by default), and a cancelled run does not publish. The
+  workflow's header says which holds. `--release`
   and `--sha256`
   pin the greenshift release as for `init nextest`, and are required with
-  `--ci`; the release must be one with `run lein`, later than v0.2.0.
+  `--ci`; the release must be later than v0.14.0, or with `--single-job`,
+  one with `run lein`, later than v0.2.0.
   Without `--sha256`, `init` prints the command that fetches it, as
   `init nextest` does.
   `--runs-on` names the runner label (default `ubuntu-latest` on GitHub,
@@ -1039,8 +1083,9 @@ and commit what it changes:
 
   Running `init` again to pin a new release needs the same
   `--default-branch`, `--branches`, `--setup`, `--project-dir`,
-  `--test-args-file` and `--timeout-minutes`, as the workflow's header
-  says; with them, an unchanged release writes the same workflow.
+  `--test-args-file`, `--timeout-minutes` and `--single-job`, as the
+  workflow's header says; with them, an unchanged release writes the same
+  workflow.
 
 - **`.gitignore`**, with or without `--ci`: it adds `.greenshift/` as
   `init nextest` does (see **Set up a repo**), in the repository's root,
@@ -1067,6 +1112,7 @@ greenshift run nextest --commit "$SHA" --rich-to handoff -- --no-fail-fast
 greenshift run nextest --commit "$SHA" --poor-from handoff -- --no-fail-fast
 ```
 
+[The workflow `init` writes](#block-a-merge-on-the-rich-tests-alone) does this.
 `run lein` takes the same two options. Both need `--commit`. Give both jobs
 the same `--source` and the same arguments after `--`, so that both list the
 same tests.

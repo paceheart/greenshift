@@ -1,0 +1,55 @@
+  @JOB@:
+    runs-on: '@RUNS_ON@'
+    timeout-minutes: @TIMEOUT@
+    # On GitHub, one run a branch: a push cancels the one still going, but
+    # on the default branch. Forgejo follows `concurrency` only for a whole
+    # workflow, so not this (see the top of the file).
+    concurrency:
+      group: greenshift-test-${{ github.ref }}
+      cancel-in-progress: ${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}
+    steps:
+      - uses: https://data.forgejo.org/actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install pinned greenshift release
+        shell: bash
+        run: |
+@INSTALL@
+      - name: Resolve canonical cache key
+        id: history
+        shell: bash
+        env:
+          GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
+        run: echo "key=$("$RUNNER_TEMP/greenshift" history cache-key --remote "$HISTORY_REMOTE")" >> "$GITHUB_OUTPUT"
+      - name: Restore fast copy
+        id: cache
+        continue-on-error: true
+        uses: https://data.forgejo.org/actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: .greenshift/cache
+          key: ${{ steps.history.outputs.key }}
+@TOOLCHAIN@
+      - name: Run tests and export data
+@WORKING_DIRECTORY@
+        shell: bash
+        env:
+          GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
+        run: |
+@READ_TEST_ARGS@
+          "$RUNNER_TEMP/greenshift" run @BACKEND@ --history-remote "$HISTORY_REMOTE" \
+@HISTORY_FILES@
+            --history-artifact-mode delta@RICH_TO@ \
+            --commit "$GITHUB_SHA"@RUN_ARGS@@TEST_ARGS@
+      - name: Upload SQLite data only
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
+        with:
+          name: @RUN_ARTIFACT@
+          path: .greenshift/publish.sqlite
+          if-no-files-found: warn
+          retention-days: 1
+@HAND_ON@
+      - name: Report cache degradation
+        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
+        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'

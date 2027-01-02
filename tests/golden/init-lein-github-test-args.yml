@@ -3,33 +3,46 @@
 # --release and --sha256, and --force.
 # Give it the same --test-args-file too, or the new workflow goes without it.
 # Upgrade every writer and trusted publisher sharing this history together:
-# schema-8 stores need schema-8-capable binaries in both jobs. Tag/checksum
+# schema-8 stores need schema-8-capable binaries in every job. Tag/checksum
 # validation does not establish schema support. Never strip report memberships
-# or replace the publisher with a binary built by the test job.
+# or replace the publisher with a binary built by a test job.
 #
 # greenshift runs the Leiningen tests (those `lein test` selects with the
 # arguments in test-selection, one per line, from --test-args-file),
 # those most likely to fail first, ordered by the durable test history at
 # refs/greenshift/history (greenshift's docs/design/durable-history.md),
 # and records every deftest's result. This workflow is separate from the
-# repository's own test workflow and changes nothing in it: make it a
-# required check only if you mean to.
+# repository's own test workflow and changes nothing in it.
+#
+# The job `rich` runs the tests most likely to fail, and `poor` the others once
+# it has ended, passed or failed. Make the check `rich` a required one, and
+# neither `poor` nor `publish`: a merge then waits only for the rich tests. It
+# still waits for any other required check, so a workflow of the repository's
+# own that runs the whole suite must stop being one. The publisher records both
+# groups as one run or, when `poor` recorded none, cancelled say, the rich
+# results alone as a partial run.
 #
 # It runs on pushes to main (taken for the default branch, which git could not
 # name, as the repository's test workflows have no one push branch filter for
 # init to copy; init again with --default-branch NAME if main is not the
-# default branch), and by hand, not on pull requests, as a whole-suite run in
-# one job can take a long time; add `pull_request` below to run it there too
-# (pull requests never publish). The test job stops after 120 minutes
-# (--timeout-minutes). A push cancels its branch's run still going, but on the
-# default branch, where a run that has started goes on to publish; there a
-# newer push replaces only a run still waiting to start.
+# default branch), and by hand, not on pull requests; add `pull_request` below
+# to run it there too (pull requests never publish). The rich and poor jobs
+# each stop after 120 minutes (--timeout-minutes). A push cancels its branch's
+# rich job still going, but on the default branch; there a newer push replaces
+# only a rich job still waiting to start. Neither a push nor a merge cancels a
+# poor job.
 #
-# Two jobs, kept apart:
+# Three jobs, kept apart:
 #
-# - test: a read-only token. It restores the history (from the actions
-#   cache when there is an authenticated copy, else from the ref), runs
-#   the tests, and uploads the run they recorded as a data artifact.
+# - rich: a read-only token. It restores the history (from the actions
+#   cache when there is an authenticated copy, else from the ref), splits
+#   the tests by it into rich and poor, runs the rich ones, and uploads
+#   two data artifacts: the run they recorded, a partial one, and for the
+#   next job, the split with their results.
+# - poor: a read-only token. It runs the poor tests of that split, never
+#   one of its own, and uploads the run of both groups. With no history
+#   every test is rich: it then has none to run, and passes. With no
+#   split to download it fails.
 # - publish: pushes to a branch only, never tags or pull requests. A job
 #   of its own with the only write token: it checks nothing out and runs
 #   no test code, only the pinned, checksummed greenshift, which
@@ -41,7 +54,7 @@
 #   ones; on a self-hosted runner that is kept between jobs, what the
 #   tests leave on it is there when the publisher runs.
 #
-# A missing history, cache or artifact warns and never fails the job;
+# A missing history, cache or recorded run warns and never fails a job;
 # only the tests decide that. A default-branch publish that loses the
 # race to update the history every time fails the publish job: re-run
 # it to publish that run.
@@ -66,12 +79,12 @@ permissions:
   contents: read
 
 env:
-  GREENSHIFT_RELEASE: 'v0.3.0'
+  GREENSHIFT_RELEASE: 'v0.15.0'
   GREENSHIFT_SHA256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
   HISTORY_REMOTE: ${{ github.server_url }}/${{ github.repository }}.git
 
 jobs:
-  test:
+  rich:
     runs-on: 'ubuntu-latest'
     timeout-minutes: 120
     # One run a branch: a push cancels the one still going, but on the
@@ -163,7 +176,119 @@ jobs:
           fi
           "$RUNNER_TEMP/greenshift" run lein --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
-            --history-artifact-mode delta \
+            --history-artifact-mode delta --rich-to .greenshift/handoff \
+            --commit "$GITHUB_SHA" -- "${args[@]}"
+      - name: Upload SQLite data only
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: greenshift-history-rich
+          path: .greenshift/publish.sqlite
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 1
+      # Also when a rich test failed: the poor tests run all the same.
+      - name: Upload the split for the poor job
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 1
+      - name: Report cache degradation
+        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
+        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'
+
+  poor:
+    needs: rich
+    # Also when rich failed, but not when it was cancelled: it then handed
+    # on no split.
+    if: ${{ !cancelled() && (needs.rich.result == 'success' || needs.rich.result == 'failure') }}
+    runs-on: 'ubuntu-latest'
+    timeout-minutes: 120
+    # No concurrency group: a push or merge never cancels the poor tests of
+    # a commit that may be merged by now.
+    permissions:
+      contents: read
+    steps:
+      # The tested commit by its hash: its branch may be deleted by now.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      # Without the split, the job fails here.
+      - name: Download the split
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+      - name: Install pinned greenshift release
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GREENSHIFT_RELEASE" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+            { echo "::error::GREENSHIFT_RELEASE is not a release tag (vX.Y.Z)"; exit 1; }
+          [[ "$GREENSHIFT_SHA256" =~ ^[0-9a-f]{64}$ ]] ||
+            { echo "::error::GREENSHIFT_SHA256 is not a SHA-256 checksum"; exit 1; }
+          bin="$RUNNER_TEMP/greenshift"
+          # Whatever fails, no download is left behind (curl --remove-on-error
+          # would need curl 7.83, newer than many runner images have).
+          trap 'rm -f "$bin.download"' EXIT
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://github.com/paceheart/greenshift/releases/download/$GREENSHIFT_RELEASE/greenshift-$GREENSHIFT_RELEASE-x86_64-unknown-linux-musl" \
+            --output "$bin.download"
+          # Fail closed: only a binary matching the pinned checksum is installed.
+          if ! printf '%s  %s\n' "$GREENSHIFT_SHA256" "$bin.download" | sha256sum --check --strict; then
+            echo "::error::greenshift $GREENSHIFT_RELEASE does not match the pinned SHA-256; not installed"
+            exit 1
+          fi
+          chmod +x "$bin.download"
+          mv "$bin.download" "$bin"
+      - name: Set up JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Set up Leiningen
+        uses: DeLaGuardo/setup-clojure@6d46099eae24853c33c0482f2bb54edf4f1a4c74 # 13.7.0
+        with:
+          lein: 2.12.0
+      - name: Cache Maven dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: greenshift-m2-${{ runner.os }}-jdk25-${{ hashFiles('project.clj') }}
+          restore-keys: |
+            greenshift-m2-${{ runner.os }}-jdk25-
+      - name: Run tests and export data
+        shell: bash
+        run: |
+          # From --test-args-file: the arguments for lein test, one per line, blank
+          # (empty or whitespace-only) lines skipped, each given as it is.
+          args_file='test-selection'
+          if [[ ! -f $args_file ]]; then
+            echo "::error::test-selection (from --test-args-file) is missing or not a file; it must be there when the tests run"
+            exit 1
+          fi
+          if [[ $(tr -d '\000\r' < "$args_file" | wc -c) -ne $(wc -c < "$args_file") ]]; then
+            echo "::error::test-selection (from --test-args-file) has a NUL or carriage return; give one argument per line, with LF line endings"
+            exit 1
+          fi
+          mapfile -t lines < "$args_file"
+          args=()
+          for line in "${lines[@]}"; do
+            [[ $line =~ ^[[:space:]]*$ ]] || args+=("$line")
+          done
+          if [[ ${#args[@]} -eq 0 ]]; then
+            echo "::error::test-selection (from --test-args-file) has no arguments; give one per line, or leave out --test-args-file to run lein test's default selection"
+            exit 1
+          fi
+          "$RUNNER_TEMP/greenshift" run lein --poor-from .greenshift/handoff \
+            --history-artifact .greenshift/publish.sqlite --history-artifact-mode delta \
             --commit "$GITHUB_SHA" -- "${args[@]}"
       - name: Upload SQLite data only
         if: ${{ !cancelled() }}
@@ -175,13 +300,11 @@ jobs:
           include-hidden-files: true
           if-no-files-found: warn
           retention-days: 1
-      - name: Report cache degradation
-        if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
-        run: echo '::warning::⚠ History cache unavailable; canonical git history remains the source'
 
   publish:
-    needs: test
-    if: ${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
+    needs: [rich, poor]
+    # always(): also when poor, or the run during it, was cancelled.
+    if: ${{ always() && (needs.rich.result == 'success' || needs.rich.result == 'failure') && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}
     runs-on: 'ubuntu-latest'
     permissions:
       contents: write
@@ -196,7 +319,7 @@ jobs:
     env:
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
-      # No repository checkout or code supplied by the test job.
+      # No repository checkout or code supplied by a test job.
       - name: Install pinned greenshift release
         shell: bash
         run: |
@@ -226,9 +349,21 @@ jobs:
         with:
           name: greenshift-history
           path: data
+      # The poor job recorded no run: take the rich job's, a partial one.
+      - name: Download the rich tests' data alone
+        id: rich
+        if: ${{ steps.artifact.outcome == 'failure' }}
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: greenshift-history-rich
+          path: data
+      - name: Report a partial run
+        if: ${{ steps.rich.outcome == 'success' }}
+        run: echo '::warning::⚠ The poor tests recorded no run; publishing the rich results alone, as a partial run'
       - name: Validate, merge and publish
         id: save
-        if: ${{ steps.artifact.outcome == 'success' }}
+        if: ${{ steps.artifact.outcome == 'success' || steps.rich.outcome == 'success' }}
         shell: bash
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
@@ -261,5 +396,5 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
         run: echo '::warning::⚠ History cache save failed; durable ref was published independently'
       - name: Report missing history artifact
-        if: ${{ !cancelled() && steps.artifact.outcome == 'failure' }}
+        if: ${{ !cancelled() && steps.rich.outcome == 'failure' }}
         run: echo '::warning::⚠ No history artifact available; keeping the canonical ref unchanged'

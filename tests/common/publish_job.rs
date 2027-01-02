@@ -78,9 +78,16 @@ pub fn save(workflow: &Value, git_ref: &str, status: u8) -> Save {
 /// keeps a cache copy; every other branch saves its run as pending.
 pub fn assert_publishes_every_branch_push(workflow: &Value) {
     let job = &workflow["jobs"]["publish"];
+    // After one job, unless the run was cancelled; after a rich and a poor
+    // one, whenever the rich one ran to its end.
+    let when = if job["needs"] == "test" {
+        "!cancelled()"
+    } else {
+        "always() && (needs.rich.result == 'success' || needs.rich.result == 'failure')"
+    };
     assert_eq!(
         job["if"],
-        "${{ !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}"
+        format!("${{{{ {when} && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/') }}}}")
     );
     assert_eq!(
         job["concurrency"],
@@ -135,16 +142,19 @@ pub fn assert_publishes_every_branch_push(workflow: &Value) {
     assert!(!save(workflow, "refs/heads/feature", 1).ok);
 }
 
-/// The test job exports only the run it recorded: what a pending save
-/// needs, and all a default-branch publish adds.
+/// Each job that runs tests exports only the run it recorded: what a pending
+/// save needs, and all a default-branch publish adds.
 pub fn assert_exports_a_delta(workflow: &Value) {
-    let run = workflow["jobs"]["test"]["steps"]
-        .as_array()
+    let runs: Vec<&str> = workflow["jobs"]
+        .as_object()
         .unwrap()
-        .iter()
-        .find(|step| step["name"] == "Run tests and export data")
-        .unwrap()["run"]
-        .as_str()
-        .unwrap();
-    assert!(run.contains("--history-artifact-mode delta"), "{run}");
+        .values()
+        .flat_map(|job| job["steps"].as_array().unwrap())
+        .filter(|step| step["name"] == "Run tests and export data")
+        .map(|step| step["run"].as_str().unwrap())
+        .collect();
+    assert!(!runs.is_empty());
+    for run in runs {
+        assert!(run.contains("--history-artifact-mode delta"), "{run}");
+    }
 }
