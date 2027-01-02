@@ -27,9 +27,9 @@ mod action_pins;
 mod publish_job;
 #[path = "common/test_step.rs"]
 mod test_step;
-use test_step::run_test_step;
+use test_step::{assert_runs_its_group, run_test_step, TEST_JOBS};
 
-const RELEASE: &str = "v0.3.0";
+const RELEASE: &str = "v0.15.0";
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const WORKFLOW: &str = ".github/workflows/greenshift.yml";
 const FORGEJO_WORKFLOW: &str = ".forgejo/workflows/greenshift.yml";
@@ -301,7 +301,7 @@ fn the_java_version_and_runner_reach_the_workflow() {
     let written = read(dir.path(), WORKFLOW);
     assert!(written.contains("java-version: '21'"));
     assert!(written.contains("jdk21-"));
-    assert_eq!(written.matches("runs-on: 'self-hosted'").count(), 2);
+    assert_eq!(written.matches("runs-on: 'self-hosted'").count(), 3);
     for bad in ["", "2 1", "'21'", "x\ny"] {
         let mut args = ci_args().to_vec();
         args.extend(["--java-version", bad]);
@@ -328,6 +328,16 @@ fn ci_options_need_ci_and_ci_needs_its_pin() {
         &["--ci", "--release", "v0.2.0", "--sha256", SHA256],
         &["--ci", "--release", "v0.1.1", "--sha256", SHA256],
         &["--ci", "forgejo", "--release", "v0.2.0", "--sha256", SHA256],
+        // With one job too.
+        &[
+            "--ci",
+            "--release",
+            "v0.2.0",
+            "--sha256",
+            SHA256,
+            "--single-job",
+        ],
+        &["--single-job"],
     ] {
         init(dir.path(), args).assert().code(2);
     }
@@ -357,12 +367,14 @@ fn a_conflicting_workflow_means_project_clj_is_not_written_either() {
 }
 
 #[test]
-fn the_workflow_is_yaml_with_the_two_job_shape() {
+fn the_workflow_is_yaml_with_the_three_job_shape() {
     let dir = project(VAELII);
     init(dir.path(), &ci_args()).assert().success();
     let workflow = yaml(&dir.path().join(WORKFLOW));
-    assert_two_jobs(&workflow);
-    assert_eq!(workflow["jobs"]["test"]["permissions"]["contents"], "read");
+    assert_three_jobs(&workflow);
+    for job in TEST_JOBS {
+        assert_eq!(workflow["jobs"][job]["permissions"]["contents"], "read");
+    }
     assert_eq!(
         workflow["jobs"]["publish"]["permissions"]["contents"],
         "write"
@@ -370,10 +382,13 @@ fn the_workflow_is_yaml_with_the_two_job_shape() {
 }
 
 /// What every lein workflow has, whatever the forge: on pushes and by
-/// hand only, a publisher that needs the test job and runs no lein, and
+/// hand only, a publisher that needs both test jobs and runs no lein, and
 /// every action pinned to a commit.
-fn assert_two_jobs(workflow: &serde_json::Value) {
-    assert_eq!(workflow["jobs"]["publish"]["needs"], "test");
+fn assert_three_jobs(workflow: &serde_json::Value) {
+    assert_eq!(
+        workflow["jobs"]["publish"]["needs"],
+        serde_json::json!(["rich", "poor"])
+    );
     // Pushes to the branches init chose (the default branch, in a
     // scratch repository with no git), and by hand.
     assert_eq!(
@@ -384,7 +399,7 @@ fn assert_two_jobs(workflow: &serde_json::Value) {
         assert!(!step["uses"].as_str().unwrap_or("").contains("checkout"));
         assert!(!step["run"].as_str().unwrap_or("").contains("lein"));
     }
-    for job in ["test", "publish"] {
+    for job in ["rich", "poor", "publish"] {
         for step in workflow["jobs"][job]["steps"].as_array().unwrap() {
             if let Some(uses) = step["uses"].as_str() {
                 let (_, rev) = uses.rsplit_once('@').unwrap();
@@ -429,7 +444,7 @@ fn forgejo_writes_the_golden_workflow_and_says_it_is_not_isolated() {
     assert!(written.contains("run lein --history-remote"));
     assert!(written.contains("java-version: '25'"));
     assert!(written.contains("lein_version=2.12.0"));
-    assert_eq!(written.matches("runs-on: 'docker'").count(), 2);
+    assert_eq!(written.matches("runs-on: 'docker'").count(), 3);
     for name in [
         "RELEASE",
         "SHA256",
@@ -450,10 +465,10 @@ fn forgejo_names_every_action_by_url_and_claims_no_permissions() {
     let dir = project(VAELII);
     init(dir.path(), &forgejo_args()).assert().success();
     let workflow = yaml(&dir.path().join(FORGEJO_WORKFLOW));
-    assert_two_jobs(&workflow);
+    assert_three_jobs(&workflow);
     assert!(workflow["permissions"].is_null());
     let mut seen = Vec::new();
-    for job in ["test", "publish"] {
+    for job in ["rich", "poor", "publish"] {
         assert!(workflow["jobs"][job]["permissions"].is_null(), "{job}");
         assert_eq!(workflow["jobs"][job]["runs-on"], "docker", "{job}");
         for step in workflow["jobs"][job]["steps"].as_array().unwrap() {
@@ -482,7 +497,7 @@ fn forgejo_takes_the_runner_and_java_version_and_is_idempotent() {
     let written = read(dir.path(), FORGEJO_WORKFLOW);
     assert!(written.contains("java-version: '21'"));
     assert!(written.contains("jdk21-"));
-    assert_eq!(written.matches("runs-on: 'self-hosted'").count(), 2);
+    assert_eq!(written.matches("runs-on: 'self-hosted'").count(), 3);
     let before = snapshot(dir.path());
     init(dir.path(), &args)
         .assert()
@@ -554,10 +569,11 @@ fn assert_forges_agree(extra: &[&str], repo: impl Fn() -> tempfile::TempDir) {
     let [github, forgejo] = both_forges(extra, repo);
     let (github, forgejo) = (&github, &forgejo);
     // Everything but the jobs is the same; `permissions` are GitHub's
-    // alone, as Forgejo ignores them.
+    // alone, as Forgejo ignores them, and the whole workflow's `concurrency`
+    // is Forgejo's, which follows no job's.
     assert_eq!(
         without(github, &["jobs", "permissions"]),
-        without(forgejo, &["jobs", "permissions"])
+        without(forgejo, &["jobs", "permissions", "concurrency"])
     );
     assert_eq!(
         github["jobs"]
@@ -571,7 +587,7 @@ fn assert_forges_agree(extra: &[&str], repo: impl Fn() -> tempfile::TempDir) {
             .keys()
             .collect::<Vec<_>>()
     );
-    for job in ["test", "publish"] {
+    for job in ["rich", "poor", "publish"] {
         let (github, forgejo) = (&github["jobs"][job], &forgejo["jobs"][job]);
         // `if`, `needs`, `concurrency`, `env` and the rest; `runs-on` is
         // each forge's default runner.
@@ -786,38 +802,57 @@ fn project_dir_dot_is_the_root_and_writes_the_golden_workflows() {
 fn project_dir_runs_lein_there_on_both_forges() {
     let workflows = both_forges(&["--project-dir", "vaelii"], || nested("vaelii", VAELII));
     for workflow in &workflows {
-        assert_two_jobs(workflow);
-        let run = step(workflow, "test", "Run tests and export data");
-        assert_eq!(run["working-directory"], "vaelii");
-        // greenshift's own files stay at the repository root, where the
-        // cache steps and the publisher look for them.
-        let command = run["run"].as_str().unwrap();
-        assert!(
-            command.contains(r#"--history-cache-dir "$GITHUB_WORKSPACE/.greenshift/cache""#),
-            "{command}"
-        );
-        assert!(
-            command
-                .contains(r#"--history-artifact "$GITHUB_WORKSPACE/.greenshift/publish.sqlite""#),
-            "{command}"
-        );
-        assert_eq!(
-            step(workflow, "test", "Restore fast copy")["with"]["path"],
-            ".greenshift/cache"
-        );
-        assert_eq!(
-            step(workflow, "test", "Upload SQLite data only")["with"]["path"],
-            ".greenshift/publish.sqlite"
-        );
-        let key = step(workflow, "test", "Cache Maven dependencies")["with"]["key"]
-            .as_str()
-            .unwrap();
-        assert!(
-            key.ends_with("${{ hashFiles('vaelii/project.clj') }}"),
-            "{key}"
-        );
+        assert_three_jobs(workflow);
+        for job in TEST_JOBS {
+            let run = step(workflow, job, "Run tests and export data");
+            assert_eq!(run["working-directory"], "vaelii");
+            // greenshift's own files stay at the repository root, where the
+            // other steps and the publisher look for them.
+            let command = run["run"].as_str().unwrap();
+            assert!(
+                command.contains(
+                    r#"--history-artifact "$GITHUB_WORKSPACE/.greenshift/publish.sqlite""#
+                ),
+                "{command}"
+            );
+            let (flag, at) = if job == "rich" {
+                assert!(
+                    command
+                        .contains(r#"--history-cache-dir "$GITHUB_WORKSPACE/.greenshift/cache""#),
+                    "{command}"
+                );
+                assert_eq!(
+                    step(workflow, job, "Restore fast copy")["with"]["path"],
+                    ".greenshift/cache"
+                );
+                ("--rich-to", "Upload the split for the poor job")
+            } else {
+                ("--poor-from", "Download the split")
+            };
+            assert!(
+                command.contains(&format!(
+                    r#"{flag} "$GITHUB_WORKSPACE/.greenshift/handoff""#
+                )),
+                "{command}"
+            );
+            assert_eq!(
+                step(workflow, job, at)["with"]["path"],
+                ".greenshift/handoff"
+            );
+            assert_eq!(
+                step(workflow, job, "Upload SQLite data only")["with"]["path"],
+                ".greenshift/publish.sqlite"
+            );
+            let key = step(workflow, job, "Cache Maven dependencies")["with"]["key"]
+                .as_str()
+                .unwrap();
+            assert!(
+                key.ends_with("${{ hashFiles('vaelii/project.clj') }}"),
+                "{key}"
+            );
+        }
         // Only the step that runs lein runs elsewhere.
-        for job in ["test", "publish"] {
+        for job in ["rich", "poor", "publish"] {
             for other in workflow["jobs"][job]["steps"].as_array().unwrap() {
                 if other["name"] != "Run tests and export data" {
                     assert!(other["working-directory"].is_null(), "{other}");
@@ -843,22 +878,24 @@ fn setup_runs_in_the_root_after_the_toolchain_and_before_the_tests_on_both_forge
     let without = both_forges(&[], || project(VAELII));
     let workflows = both_forges(&["--setup", "make assemble"], || project(VAELII));
     for (workflow, without) in workflows.iter().zip(&without) {
-        assert_two_jobs(workflow);
-        let names = step_names(workflow, "test");
-        let at = |name: &str| names.iter().position(|n| n == name).unwrap();
-        let setup = at("Set up the project");
-        assert!(at("Set up Leiningen") < setup, "{names:?}");
-        assert!(setup < at("Cache Maven dependencies"), "{names:?}");
-        assert!(setup < at("Run tests and export data"), "{names:?}");
-        // One step more, and nothing else changed.
-        let mut names_without = step_names(without, "test");
-        names_without.insert(setup, "Set up the project".to_owned());
-        assert_eq!(names, names_without);
-        let step = step(workflow, "test", "Set up the project");
-        assert_eq!(step["run"], "make assemble\n");
-        assert_eq!(step["shell"], "bash");
-        assert!(step["working-directory"].is_null());
-        assert!(step["uses"].is_null() && step["if"].is_null());
+        assert_three_jobs(workflow);
+        for job in TEST_JOBS {
+            let names = step_names(workflow, job);
+            let at = |name: &str| names.iter().position(|n| n == name).unwrap();
+            let setup = at("Set up the project");
+            assert!(at("Set up Leiningen") < setup, "{names:?}");
+            assert!(setup < at("Cache Maven dependencies"), "{names:?}");
+            assert!(setup < at("Run tests and export data"), "{names:?}");
+            // One step more, and nothing else changed.
+            let mut names_without = step_names(without, job);
+            names_without.insert(setup, "Set up the project".to_owned());
+            assert_eq!(names, names_without);
+            let step = step(workflow, job, "Set up the project");
+            assert_eq!(step["run"], "make assemble\n");
+            assert_eq!(step["shell"], "bash");
+            assert!(step["working-directory"].is_null());
+            assert!(step["uses"].is_null() && step["if"].is_null());
+        }
         assert_eq!(
             step_names(workflow, "publish"),
             step_names(without, "publish")
@@ -886,10 +923,12 @@ fn the_setup_command_reaches_the_workflow_as_given() {
         .assert()
         .success();
         let workflow = yaml(&dir.path().join(path));
-        assert_eq!(
-            step(&workflow, "test", "Set up the project")["run"],
-            format!("{command}\n")
-        );
+        for job in TEST_JOBS {
+            assert_eq!(
+                step(&workflow, job, "Set up the project")["run"],
+                format!("{command}\n")
+            );
+        }
         // The command's own `@RELEASE@` is its own, not a placeholder.
         assert_eq!(read(dir.path(), path).matches(RELEASE).count(), 1);
     }
@@ -945,14 +984,16 @@ fn an_overlay_repository_assembles_its_project_in_setup() {
     assert_golden(&written, "init-lein-forgejo-overlay.yml");
     assert!(!dir.path().join("vaelii").exists());
     let workflow = yaml(&dir.path().join(FORGEJO_WORKFLOW));
-    assert_eq!(
-        step(&workflow, "test", "Set up the project")["run"],
-        format!("{LACUNA_SETUP}\n")
-    );
-    assert_eq!(
-        step(&workflow, "test", "Run tests and export data")["working-directory"],
-        "vaelii"
-    );
+    for job in TEST_JOBS {
+        assert_eq!(
+            step(&workflow, job, "Set up the project")["run"],
+            format!("{LACUNA_SETUP}\n")
+        );
+        assert_eq!(
+            step(&workflow, job, "Run tests and export data")["working-directory"],
+            "vaelii"
+        );
+    }
     let before = snapshot(dir.path());
     init(dir.path(), &args)
         .assert()
@@ -1122,9 +1163,11 @@ fn test_args_file_changes_only_the_test_step_on_both_forges() {
         let with_args = [extra, &["--test-args-file", "./ci//args"]].concat();
         let workflows = both_forges(&with_args, repo);
         for (workflow, without) in workflows.iter().zip(&without) {
-            assert_two_jobs(workflow);
-            assert_eq!(step_names(workflow, "test"), step_names(without, "test"));
-            for job in ["test", "publish"] {
+            assert_three_jobs(workflow);
+            for job in TEST_JOBS {
+                assert_eq!(step_names(workflow, job), step_names(without, job));
+            }
+            for job in ["rich", "poor", "publish"] {
                 for (step, other) in workflow["jobs"][job]["steps"]
                     .as_array()
                     .unwrap()
@@ -1138,18 +1181,20 @@ fn test_args_file_changes_only_the_test_step_on_both_forges() {
                     }
                 }
             }
-            let run = step(workflow, "test", "Run tests and export data")["run"]
-                .as_str()
-                .unwrap();
-            assert!(run.contains("mapfile -t"), "{run}");
-            assert!(run.contains("args_file='ci/args'"), "{run}");
-            assert!(
-                run.trim_end()
-                    .ends_with(r#"--commit "$GITHUB_SHA" -- "${args[@]}""#),
-                "{run}"
-            );
-            for unsafe_ in ["eval", "$(cat", "`"] {
-                assert!(!run.contains(unsafe_), "{unsafe_}: {run}");
+            for job in TEST_JOBS {
+                let run = step(workflow, job, "Run tests and export data")["run"]
+                    .as_str()
+                    .unwrap();
+                assert!(run.contains("mapfile -t"), "{run}");
+                assert!(run.contains("args_file='ci/args'"), "{run}");
+                assert!(
+                    run.trim_end()
+                        .ends_with(r#"--commit "$GITHUB_SHA" -- "${args[@]}""#),
+                    "{run}"
+                );
+                for unsafe_ in ["eval", "$(cat", "`"] {
+                    assert!(!run.contains(unsafe_), "{unsafe_}: {run}");
+                }
             }
         }
         assert_forges_agree(&with_args, repo);
@@ -1231,15 +1276,23 @@ fn words(text: &str) -> String {
 }
 
 /// The arguments greenshift was given after `--`, which it gives `lein
-/// test`, checking that what comes before is the workflow's own.
-fn lein_args(argv: &[String]) -> Vec<String> {
+/// test`, checking that what comes before is `job`'s own.
+fn lein_args(argv: &[String], job: &str) -> Vec<String> {
     let at = argv
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or_else(|| panic!("no -- in {argv:?}"));
-    assert_eq!(&argv[..3], ["run", "lein", "--history-remote"], "{argv:?}");
+    assert_runs_its_group(argv, "lein", job);
     assert_eq!(argv[at - 2..at], ["--commit".to_owned(), "f".repeat(40)]);
     argv[at + 1..].to_vec()
+}
+
+/// Each of `workflows` with each of its test jobs.
+fn each_test_job(workflows: [serde_json::Value; 2]) -> Vec<(serde_json::Value, &'static str)> {
+    workflows
+        .into_iter()
+        .flat_map(|workflow| TEST_JOBS.map(|job| (workflow.clone(), job)))
+        .collect()
 }
 
 #[test]
@@ -1254,11 +1307,12 @@ fn the_test_step_passes_each_line_of_the_file_as_one_argument() {
             || nested("vaelii", VAELII),
         ),
     ] {
-        for workflow in &both_forges(extra, repo) {
+        for (workflow, job) in &each_test_job(both_forges(extra, repo)) {
             // Three arguments, blank lines between (one empty, one only
             // whitespace), and no newline at the end.
             let ran = run_test_step(
                 workflow,
+                job,
                 &[(
                     "ci/args",
                     b":integration\n\nvaelii.core-test\n \t \n:only vaelii.x/y",
@@ -1266,7 +1320,7 @@ fn the_test_step_passes_each_line_of_the_file_as_one_argument() {
             );
             assert!(ran.ok, "{}", ran.stdout);
             assert_eq!(
-                lein_args(&ran.argv.unwrap()),
+                lein_args(&ran.argv.unwrap(), job),
                 [":integration", "vaelii.core-test", ":only vaelii.x/y"]
             );
             // Nothing in a line is the shell's: each is one literal argument.
@@ -1279,9 +1333,9 @@ fn the_test_step_passes_each_line_of_the_file_as_one_argument() {
                 "  padded  ",
                 "a\\nb;touch z",
             ];
-            let ran = run_test_step(workflow, &[("ci/args", lines.join("\n").as_bytes())]);
+            let ran = run_test_step(workflow, job, &[("ci/args", lines.join("\n").as_bytes())]);
             assert!(ran.ok, "{}", ran.stdout);
-            assert_eq!(lein_args(&ran.argv.unwrap()), lines);
+            assert_eq!(lein_args(&ran.argv.unwrap(), job), lines);
             for made in ["x", "y", "z"] {
                 assert!(!ran.project.join(made).exists(), "{made}");
             }
@@ -1303,7 +1357,7 @@ fn a_missing_or_empty_arguments_file_fails_the_test_step() {
             "vaelii/ci/args",
         ),
     ] {
-        for workflow in &both_forges(extra, repo) {
+        for (workflow, job) in &each_test_job(both_forges(extra, repo)) {
             for (files, why) in [
                 (&[][..], "is missing"),
                 // Elsewhere than where the step looks is missing too.
@@ -1315,7 +1369,7 @@ fn a_missing_or_empty_arguments_file_fails_the_test_step() {
                 (&[("ci/args", &b"a\r\nb\r\n"[..])][..], "carriage return"),
                 (&[("ci/args", &b"a\0b\n"[..])][..], "NUL"),
             ] {
-                let ran = run_test_step(workflow, files);
+                let ran = run_test_step(workflow, job, files);
                 assert!(!ran.ok, "{files:?}: {}", ran.stdout);
                 assert!(ran.argv.is_none(), "greenshift ran: {files:?}");
                 assert!(
@@ -1332,10 +1386,11 @@ fn a_missing_or_empty_arguments_file_fails_the_test_step() {
 
 #[test]
 fn without_test_args_file_the_test_step_passes_no_lein_arguments() {
-    for workflow in &both_forges(&[], || project(VAELII)) {
-        let ran = run_test_step(workflow, &[]);
+    for (workflow, job) in &each_test_job(both_forges(&[], || project(VAELII))) {
+        let ran = run_test_step(workflow, job, &[]);
         assert!(ran.ok, "{}", ran.stdout);
         let argv = ran.argv.unwrap();
+        assert_runs_its_group(&argv, "lein", job);
         assert!(!argv.contains(&"--".to_owned()), "{argv:?}");
         assert_eq!(argv.last().unwrap(), &"f".repeat(40));
     }
@@ -1380,7 +1435,8 @@ struct LeinStep {
 }
 
 fn lein_step_script(workflow: &serde_json::Value) -> String {
-    let lein = step(workflow, "test", "Set up Leiningen");
+    let lein = step(workflow, "rich", "Set up Leiningen");
+    assert_eq!(step(workflow, "poor", "Set up Leiningen"), lein);
     assert_eq!(lein["shell"], "bash");
     assert!(lein["uses"].is_null(), "{lein}");
     lein["run"].as_str().unwrap().to_owned()
@@ -1605,7 +1661,7 @@ fn the_github_workflow_pins_the_current_releases() {
             .assert()
             .success();
         let written = read(dir.path(), WORKFLOW);
-        assert_eq!(action_pins::assert_current("init lein", &written), 8);
+        assert_eq!(action_pins::assert_current("init lein", &written), 16);
     }
 }
 
@@ -2533,14 +2589,18 @@ fn test_workflows_whose_filters_differ_run_on_the_default_branch_and_say_why() {
 }
 
 #[test]
-fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_branch() {
+fn the_test_jobs_time_out_and_a_push_cancels_its_branchs_rich_job_but_on_the_default_branch() {
     for forge in ["github", "forgejo"] {
         let dir = project(VAELII);
         let (workflow, text) = written(dir.path(), forge);
-        let test = &workflow["jobs"]["test"];
-        assert_eq!(test["timeout-minutes"], 120, "{forge}");
+        for job in TEST_JOBS {
+            assert_eq!(
+                workflow["jobs"][job]["timeout-minutes"], 120,
+                "{forge} {job}"
+            );
+        }
         assert_eq!(
-            test["concurrency"],
+            workflow["jobs"]["rich"]["concurrency"],
             serde_json::json!({
                 "group": "greenshift-test-${{ github.ref }}",
                 "cancel-in-progress": "${{ github.ref != format('refs/heads/{0}', github.event.repository.default_branch) }}"
@@ -2548,19 +2608,18 @@ fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_
             "{forge}"
         );
         assert!(
-            text.contains("The test job stops after 120 minutes"),
+            text.contains("The rich and poor jobs each stop after 120 minutes"),
             "{forge}: {text}"
         );
         // GitHub follows the job's group; Forgejo follows one only for a
-        // whole workflow, and the header says what holds there.
-        // On GitHub, the group keeps one run waiting: a newer push there
-        // replaces it, so not every default-branch run publishes.
-        let github_claim = "A push cancels its branch's run still going, but on the default \
-                            branch, where a run that has started goes on to publish; there a \
-                            newer push replaces only a run still waiting to start.";
-        let forgejo_says = "has no effect on Forgejo, which follows `concurrency` only for a \
-                            whole workflow: a push there may cancel the run still going on its \
-                            branch, the default branch's too";
+        // whole workflow, which would take the poor and publish jobs too, so
+        // there nothing is cancelled. The header says what holds where.
+        let github_claim = "A push cancels its branch's rich job still going, but on the \
+                            default branch; there a newer push replaces only a rich job still \
+                            waiting to start. Neither a push nor a merge cancels a poor job.";
+        let forgejo_says = "A push cancels nothing: Forgejo follows `concurrency` only for a \
+                            whole workflow, so it would cancel the poor and publish jobs with \
+                            the rich one";
         if forge == "forgejo" {
             assert!(!text.contains(github_claim), "{text}");
             assert!(text.contains(forgejo_says), "{text}");
@@ -2594,17 +2653,20 @@ fn the_test_job_times_out_and_a_push_cancels_its_branchs_run_but_on_the_default_
         } else {
             WORKFLOW
         };
-        assert_eq!(
-            yaml(&dir.path().join(path))["jobs"]["test"]["timeout-minutes"],
-            45
-        );
+        let workflow = yaml(&dir.path().join(path));
+        for job in TEST_JOBS {
+            assert_eq!(
+                workflow["jobs"][job]["timeout-minutes"], 45,
+                "{forge} {job}"
+            );
+        }
         let text = words(&read(dir.path(), path));
         assert!(
             text.contains("Give it the same --timeout-minutes too"),
             "{text}"
         );
         assert!(
-            text.contains("The test job stops after 45 minutes"),
+            text.contains("The rich and poor jobs each stop after 45 minutes"),
             "{text}"
         );
     }

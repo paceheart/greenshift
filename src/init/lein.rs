@@ -97,41 +97,31 @@ pub fn wants(settings: &Settings<'_>) -> Vec<Want> {
 const RUNNER: Runner = Runner {
     tests: "the Leiningen tests",
     command: "lein test",
+    backend: "lein",
+    run_args: "",
     pass_args: r#" -- "${args[@]}""#,
 };
 
 /// The CI workflow for `settings`.
 pub fn workflow(settings: &Settings<'_>) -> String {
-    let template = match settings.common.forge {
-        Forge::Github => include_str!("lein/github.yml"),
-        Forge::Forgejo => include_str!("lein/forgejo.yml"),
+    let (template, toolchain) = match settings.common.forge {
+        Forge::Github => (
+            include_str!("lein/github.yml"),
+            include_str!("lein/github-toolchain.yml"),
+        ),
+        Forge::Forgejo => (
+            include_str!("lein/forgejo.yml"),
+            include_str!("lein/forgejo-toolchain.yml"),
+        ),
     };
     let project = settings.project;
-    let (working_directory, history_files) = if project.is_root() {
-        (
-            String::new(),
-            "            --history-cache-dir .greenshift/cache \
-             --history-artifact .greenshift/publish.sqlite \\\n",
-        )
-    } else {
-        (
-            format!("        working-directory: '{}'\n", project.as_str()),
-            // greenshift's own files stay in the repository root, where
-            // the cache and artifact steps and the publisher find them.
-            concat!(
-                "            --history-cache-dir \"$GITHUB_WORKSPACE/.greenshift/cache\" \\\n",
-                "            --history-artifact \"$GITHUB_WORKSPACE/.greenshift/publish.sqlite\" \\\n",
-            ),
-        )
-    };
     let project_clj = project.join(PROJECT_CLJ);
     settings.common.fill(
         template,
+        toolchain,
         &RUNNER,
         project,
         &[
-            ("@WORKING_DIRECTORY@\n", &working_directory),
-            ("@HISTORY_FILES@\n", history_files),
             ("@PROJECT_CLJ@", &project_clj),
             ("@JAVA@", settings.java.as_str()),
             ("@LEIN_SHA256@", LEIN_SHA256),
@@ -205,9 +195,10 @@ mod tests {
         let nested: ProjectDir = "upstream/app".parse().unwrap();
         let setup: SetupCommand = "./assemble".parse().unwrap();
         let test_args: TestArgsFile = "ci/args".parse().unwrap();
-        for (forge, project) in [Forge::Github, Forge::Forgejo]
+        for (forge, project, single_job) in [Forge::Github, Forge::Forgejo]
             .into_iter()
             .flat_map(|forge| [(forge, ProjectDir::default()), (forge, nested.clone())])
+            .flat_map(|(forge, project)| [(forge, project.clone(), false), (forge, project, true)])
         {
             let project = &project;
             let runs_on = forge.default_runner();
@@ -231,6 +222,7 @@ mod tests {
                         },
                     },
                     timeout_minutes: Some(30),
+                    single_job,
                 },
                 java: &java,
                 project,
@@ -249,7 +241,7 @@ mod tests {
                             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
                 })
                 .collect();
-            assert!(left.is_empty(), "{forge:?}: {left:?}");
+            assert!(left.is_empty(), "{forge:?} {single_job}: {left:?}");
         }
     }
 

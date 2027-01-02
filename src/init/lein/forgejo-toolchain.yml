@@ -1,0 +1,39 @@
+      - name: Set up JDK @JAVA@
+        uses: https://github.com/actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '@JAVA@'
+      # Installed directly: the Clojure setup action the GitHub workflow
+      # uses answers HTTP 404 on Forgejo runners.
+      - name: Set up Leiningen
+        shell: bash
+        run: |
+          set -euo pipefail
+          lein_version=@LEIN@
+          lein_sha256=@LEIN_SHA256@
+          download="$RUNNER_TEMP/lein.download"
+          dir="$RUNNER_TEMP/lein-bin"
+          # Whatever fails, no download is left behind.
+          trap 'rm -f "$download"' EXIT
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            "https://raw.githubusercontent.com/technomancy/leiningen/$lein_version/bin/lein" \
+            --output "$download"
+          # Fail closed: only a script matching the pinned checksum is installed.
+          if ! printf '%s  %s\n' "$lein_sha256" "$download" | sha256sum --check --strict; then
+            echo "::error::Leiningen $lein_version does not match its pinned SHA-256; not installed"
+            exit 1
+          fi
+          mkdir -p "$dir"
+          chmod +x "$download"
+          mv "$download" "$dir/lein"
+          echo "$dir" >> "$GITHUB_PATH"
+          # Also downloads Leiningen's standalone jar.
+          "$dir/lein" version
+@SETUP@
+      - name: Cache Maven dependencies
+        uses: https://data.forgejo.org/actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.m2/repository
+          key: greenshift-m2-${{ runner.os }}-jdk@JAVA@-${{ hashFiles('@PROJECT_CLJ@') }}
+          restore-keys: |
+            greenshift-m2-${{ runner.os }}-jdk@JAVA@-

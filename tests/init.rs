@@ -13,7 +13,7 @@ use predicates::prelude::*;
 
 /// A release and checksum for tests only: the checksum is made up and
 /// matches no real binary.
-const RELEASE: &str = "v0.2.0";
+const RELEASE: &str = "v0.15.0";
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 const GITHUB_WORKFLOW: &str = ".github/workflows/greenshift.yml";
@@ -321,14 +321,14 @@ fn a_new_pin_needs_force_and_then_replaces_the_old_one() {
         "--ci",
         "github",
         "--release",
-        "v0.3.1",
+        "v0.16.0",
         "--sha256",
         &other,
     ]);
     repin.assert().code(1);
     repin.arg("--force").assert().success();
     let text = std::fs::read_to_string(dir.path().join(GITHUB_WORKFLOW)).unwrap();
-    assert!(text.contains("v0.3.1") && text.contains(&other));
+    assert!(text.contains("v0.16.0") && text.contains(&other));
     assert!(!text.contains(SHA256) && !text.contains(RELEASE));
 }
 
@@ -404,7 +404,7 @@ fn runs_on_names_the_runner() {
         .assert()
         .success();
     let text = std::fs::read_to_string(dir.path().join(GITHUB_WORKFLOW)).unwrap();
-    assert_eq!(text.matches("runs-on: 'ubuntu-24.04'").count(), 2, "{text}");
+    assert_eq!(text.matches("runs-on: 'ubuntu-24.04'").count(), 3, "{text}");
     assert!(!text.contains("ubuntu-latest"));
 }
 

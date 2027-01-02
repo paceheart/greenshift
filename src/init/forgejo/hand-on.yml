@@ -1,0 +1,10 @@
+      # Also when a rich test failed: the poor tests run all the same.
+      - name: Upload the split for the poor job
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+          if-no-files-found: warn
+          retention-days: 1

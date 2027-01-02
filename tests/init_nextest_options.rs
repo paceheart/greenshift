@@ -20,9 +20,9 @@ use serde_json::{json, Value};
 
 #[path = "common/test_step.rs"]
 mod test_step;
-use test_step::run_test_step;
+use test_step::{assert_runs_its_group, run_test_step, TEST_JOBS};
 
-const RELEASE: &str = "v0.2.0";
+const RELEASE: &str = "v0.15.0";
 const SHA256: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 /// Each forge, as `--ci` names it, with where its workflow goes.
@@ -199,18 +199,19 @@ fn a_branch_name_with_filter_syntax_is_a_usage_error_and_nothing_is_written() {
 }
 
 #[test]
-fn the_test_job_stops_after_timeout_minutes_and_runs_one_at_a_time_a_branch() {
+fn each_test_job_stops_after_timeout_minutes_and_rich_runs_one_at_a_time_a_branch() {
     for (args, minutes) in [(&[][..], 120), (&["--timeout-minutes", "45"][..], 45)] {
         for (workflow, text, _) in written(args, scratch) {
-            let test = &workflow["jobs"]["test"];
-            assert_eq!(test["timeout-minutes"], minutes, "{text}");
+            for job in TEST_JOBS {
+                assert_eq!(workflow["jobs"][job]["timeout-minutes"], minutes, "{text}");
+            }
             assert_eq!(
-                test["concurrency"]["group"],
+                workflow["jobs"]["rich"]["concurrency"]["group"],
                 "greenshift-test-${{ github.ref }}"
             );
             assert!(
                 header(&text).contains(&format!(
-                    "The test job stops after {minutes} minutes (--timeout-minutes)."
+                    "The rich and poor jobs each stop after {minutes} minutes (--timeout-minutes)."
                 )),
                 "{text}"
             );
@@ -238,19 +239,21 @@ fn setup_runs_in_the_root_after_installing_nextest_and_before_the_tests() {
     let without = written(&[], scratch);
     let with = written(&["--setup", SETUP], scratch);
     for ((workflow, text, _), (without, _, _)) in with.iter().zip(&without) {
-        let names = step_names(workflow, "test");
-        let at = |name: &str| names.iter().position(|n| n == name).unwrap();
-        let setup = at("Set up the project");
-        assert!(at("Install cargo-nextest") < setup, "{names:?}");
-        assert!(setup < at("Run tests and export data"), "{names:?}");
-        // One step more, and nothing else changed.
-        let mut names_without = step_names(without, "test");
-        names_without.insert(setup, "Set up the project".to_owned());
-        assert_eq!(names, names_without);
-        let step = step(workflow, "test", "Set up the project");
-        assert_eq!(step["run"], format!("{SETUP}\n"));
-        assert_eq!(step["shell"], "bash");
-        assert!(step["working-directory"].is_null());
+        for job in TEST_JOBS {
+            let names = step_names(workflow, job);
+            let at = |name: &str| names.iter().position(|n| n == name).unwrap();
+            let setup = at("Set up the project");
+            assert!(at("Install cargo-nextest") < setup, "{names:?}");
+            assert!(setup < at("Run tests and export data"), "{names:?}");
+            // One step more, and nothing else changed.
+            let mut names_without = step_names(without, job);
+            names_without.insert(setup, "Set up the project".to_owned());
+            assert_eq!(names, names_without);
+            let step = step(workflow, job, "Set up the project");
+            assert_eq!(step["run"], format!("{SETUP}\n"));
+            assert_eq!(step["shell"], "bash");
+            assert!(step["working-directory"].is_null());
+        }
         assert_eq!(
             step_names(workflow, "publish"),
             step_names(without, "publish")
@@ -266,10 +269,12 @@ fn setup_runs_in_the_root_after_installing_nextest_and_before_the_tests() {
 fn the_setup_command_reaches_the_workflow_as_given() {
     let command = "set -x\n# 'quotes' and \"more\"\n\techo @RELEASE@ @NEXTEST@ ${{ 1 }}";
     for (workflow, text, _) in written(&["--setup", &format!("\n  {command}  \n")], scratch) {
-        assert_eq!(
-            step(&workflow, "test", "Set up the project")["run"],
-            format!("{command}\n")
-        );
+        for job in TEST_JOBS {
+            assert_eq!(
+                step(&workflow, job, "Set up the project")["run"],
+                format!("{command}\n")
+            );
+        }
         // The command's own `@RELEASE@` is its own, not a placeholder.
         assert_eq!(text.matches(RELEASE).count(), 1, "{text}");
     }
@@ -301,18 +306,14 @@ fn a_bad_setup_or_test_args_file_is_a_usage_error_and_nothing_is_written() {
 }
 
 /// The arguments `run nextest` was given after `--`, which it gives
-/// `cargo nextest run`, checking that what comes before is the
-/// workflow's own.
-fn nextest_args(argv: &[String]) -> Vec<String> {
+/// `cargo nextest run`, checking that what comes before is
+/// `job`'s own.
+fn nextest_args(argv: &[String], job: &str) -> Vec<String> {
     let at = argv
         .iter()
         .position(|arg| arg == "--")
         .unwrap_or_else(|| panic!("no -- in {argv:?}"));
-    assert_eq!(
-        &argv[..3],
-        ["run", "nextest", "--history-remote"],
-        "{argv:?}"
-    );
+    assert_runs_its_group(argv, "nextest", job);
     assert_eq!(argv[at - 2..at], ["--commit".to_owned(), "f".repeat(40)]);
     argv[at + 1..].to_vec()
 }
@@ -320,9 +321,11 @@ fn nextest_args(argv: &[String]) -> Vec<String> {
 #[test]
 fn without_test_args_file_cargo_nextest_run_gets_only_no_fail_fast() {
     for (workflow, text, _) in written(&[], scratch) {
-        let ran = run_test_step(&workflow, &[]);
-        assert!(ran.ok, "{}", ran.stdout);
-        assert_eq!(nextest_args(&ran.argv.unwrap()), ["--no-fail-fast"]);
+        for job in TEST_JOBS {
+            let ran = run_test_step(&workflow, job, &[]);
+            assert!(ran.ok, "{job}: {}", ran.stdout);
+            assert_eq!(nextest_args(&ran.argv.unwrap(), job), ["--no-fail-fast"]);
+        }
         assert!(
             header(&text).contains(
                 "greenshift runs the Rust tests (`cargo nextest run`'s default \
@@ -336,47 +339,51 @@ fn without_test_args_file_cargo_nextest_run_gets_only_no_fail_fast() {
 #[test]
 fn test_args_file_passes_each_line_to_cargo_nextest_run_after_no_fail_fast() {
     for (workflow, text, _) in written(&["--test-args-file", "ci/nextest-args"], scratch) {
-        let lines = ["--workspace", "--locked", "--features", "fake-clock"];
-        let ran = run_test_step(
-            &workflow,
-            &[(
-                "ci/nextest-args",
-                b"--workspace\n--locked\n\n--features\nfake-clock\n",
-            )],
-        );
-        assert!(ran.ok, "{}", ran.stdout);
-        let argv = nextest_args(&ran.argv.unwrap());
-        assert_eq!(argv[0], "--no-fail-fast");
-        assert_eq!(argv[1..], lines);
-        // Nothing in a line is the shell's: each is one literal argument.
-        let literal = ["$(touch x) `touch y`", "*", "-E 'test(=a b)'"];
-        let ran = run_test_step(
-            &workflow,
-            &[("ci/nextest-args", literal.join("\n").as_bytes())],
-        );
-        assert!(ran.ok, "{}", ran.stdout);
-        assert_eq!(nextest_args(&ran.argv.unwrap())[1..], literal);
-        for made in ["x", "y"] {
-            assert!(!ran.project.join(made).exists(), "{made}");
-        }
-        for (files, why) in [
-            (&[][..], "is missing"),
-            (
-                &[("ci/nextest-args", &b"\n \n"[..])][..],
-                "has no arguments",
-            ),
-            (&[("ci/nextest-args", &b"a\r\n"[..])][..], "carriage return"),
-        ] {
-            let ran = run_test_step(&workflow, files);
-            assert!(!ran.ok, "{files:?}: {}", ran.stdout);
-            assert!(ran.argv.is_none(), "greenshift ran: {files:?}");
-            assert!(
-                ran.stdout
-                    .contains("::error::ci/nextest-args (from --test-args-file)"),
-                "{}",
-                ran.stdout
+        for job in TEST_JOBS {
+            let lines = ["--workspace", "--locked", "--features", "fake-clock"];
+            let ran = run_test_step(
+                &workflow,
+                job,
+                &[(
+                    "ci/nextest-args",
+                    b"--workspace\n--locked\n\n--features\nfake-clock\n",
+                )],
             );
-            assert!(ran.stdout.contains(why), "{}", ran.stdout);
+            assert!(ran.ok, "{}", ran.stdout);
+            let argv = nextest_args(&ran.argv.unwrap(), job);
+            assert_eq!(argv[0], "--no-fail-fast");
+            assert_eq!(argv[1..], lines);
+            // Nothing in a line is the shell's: each is one literal argument.
+            let literal = ["$(touch x) `touch y`", "*", "-E 'test(=a b)'"];
+            let ran = run_test_step(
+                &workflow,
+                job,
+                &[("ci/nextest-args", literal.join("\n").as_bytes())],
+            );
+            assert!(ran.ok, "{}", ran.stdout);
+            assert_eq!(nextest_args(&ran.argv.unwrap(), job)[1..], literal);
+            for made in ["x", "y"] {
+                assert!(!ran.project.join(made).exists(), "{made}");
+            }
+            for (files, why) in [
+                (&[][..], "is missing"),
+                (
+                    &[("ci/nextest-args", &b"\n \n"[..])][..],
+                    "has no arguments",
+                ),
+                (&[("ci/nextest-args", &b"a\r\n"[..])][..], "carriage return"),
+            ] {
+                let ran = run_test_step(&workflow, job, files);
+                assert!(!ran.ok, "{files:?}: {}", ran.stdout);
+                assert!(ran.argv.is_none(), "greenshift ran: {files:?}");
+                assert!(
+                    ran.stdout
+                        .contains("::error::ci/nextest-args (from --test-args-file)"),
+                    "{}",
+                    ran.stdout
+                );
+                assert!(ran.stdout.contains(why), "{}", ran.stdout);
+            }
         }
         let header = header(&text);
         assert!(
@@ -407,10 +414,12 @@ fn nextest_version_names_the_cargo_nextest_installed() {
         (&["--nextest-version", "0.9.100"][..], "0.9.100"),
     ] {
         for (workflow, _, _) in written(args, scratch) {
-            assert_eq!(
-                step(&workflow, "test", "Install cargo-nextest")["run"],
-                format!("cargo install --locked cargo-nextest --version {version}")
-            );
+            for job in TEST_JOBS {
+                assert_eq!(
+                    step(&workflow, job, "Install cargo-nextest")["run"],
+                    format!("cargo install --locked cargo-nextest --version {version}")
+                );
+            }
         }
     }
     for (forge, _) in FORGES {

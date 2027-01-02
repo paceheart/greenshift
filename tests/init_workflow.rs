@@ -1,5 +1,5 @@
 //! What the workflows `greenshift init nextest` writes do: the trust
-//! boundary between the test job and the publisher, as the durable-history
+//! boundary between the test jobs and the publisher, as the durable-history
 //! reference workflow draws it, and the install step refusing a binary
 //! that does not match the pinned checksum. Needs bash, sha256sum and
 //! mikefarah's yq v4, as the other workflow tests do.
@@ -13,7 +13,7 @@ mod action_pins;
 #[path = "common/publish_job.rs"]
 mod publish_job;
 
-const RELEASE: &str = "v0.2.0";
+const RELEASE: &str = "v0.15.0";
 
 /// The workflow `init nextest --ci <forge>` writes, as JSON, with `sha256`
 /// pinned, and `extra` arguments.
@@ -60,11 +60,12 @@ fn step<'w>(workflow: &'w Value, job: &str, name: &str) -> &'w Value {
 }
 
 /// The jobs and steps that make the reference's boundary, whatever the
-/// forge: the publisher needs the test job, runs only for pushes, never checks out or builds test code, and only
+/// forge: the publisher needs the test jobs, runs only for pushes, never
+/// checks out or builds test code, and only
 /// greenshift steps see the history token.
 fn assert_publisher_separation(workflow: &Value) {
     let publisher = &workflow["jobs"]["publish"];
-    assert_eq!(publisher["needs"], "test");
+    assert_eq!(publisher["needs"], serde_json::json!(["rich", "poor"]));
     let condition = publisher["if"].as_str().unwrap();
     assert!(condition.contains("github.event_name == 'push'"));
     for step in steps(workflow, "publish") {
@@ -76,9 +77,11 @@ fn assert_publisher_separation(workflow: &Value) {
     // the token.
     for (job, with_token) in [
         (
-            "test",
+            "rich",
             &["Resolve canonical cache key", "Run tests and export data"][..],
         ),
+        // It plans nothing, so it reads no history.
+        ("poor", &[]),
         ("publish", &["Validate, merge and publish"]),
     ] {
         assert!(workflow["jobs"][job]["env"]["GREENSHIFT_HISTORY_TOKEN"].is_null());
@@ -96,11 +99,13 @@ fn assert_publisher_separation(workflow: &Value) {
             .collect();
         assert_eq!(given, with_token, "{job}");
     }
-    let checkout = steps(workflow, "test")
-        .iter()
-        .find(|step| step["uses"].as_str().unwrap_or("").contains("checkout@"))
-        .unwrap();
-    assert_eq!(checkout["with"]["persist-credentials"], false);
+    for job in ["rich", "poor"] {
+        let checkout = steps(workflow, job)
+            .iter()
+            .find(|step| step["uses"].as_str().unwrap_or("").contains("checkout@"))
+            .unwrap();
+        assert_eq!(checkout["with"]["persist-credentials"], false, "{job}");
+    }
     let save = steps(workflow, "publish")
         .iter()
         .find(|step| step["id"] == "save")
@@ -108,29 +113,25 @@ fn assert_publisher_separation(workflow: &Value) {
     assert!(save["if"]
         .as_str()
         .unwrap()
-        .contains("steps.artifact.outcome == 'success'"));
+        .contains("steps.both.outputs.run != ''"));
     assert!(save["run"]
         .as_str()
         .unwrap()
         .contains("--default-branch \"$DEFAULT_BRANCH\""));
-    for (job, id) in [
-        ("test", "cache"),
-        ("publish", "artifact"),
-        ("publish", "cache"),
-    ] {
+    for (job, id) in [("rich", "cache"), ("publish", "cache")] {
         let step = steps(workflow, job)
             .iter()
             .find(|step| step["id"] == id)
             .unwrap();
         assert_eq!(step["continue-on-error"], true, "{job}.{id}");
     }
-    let run = step(workflow, "test", "Run tests and export data")["run"]
+    let run = step(workflow, "rich", "Run tests and export data")["run"]
         .as_str()
         .unwrap();
     assert!(run.contains("run nextest --history-remote"));
     assert!(run.contains("--history-artifact .greenshift/publish.sqlite"));
     // Every action is pinned to a commit.
-    for job in ["test", "publish"] {
+    for job in ["rich", "poor", "publish"] {
         for step in steps(workflow, job) {
             if let Some(uses) = step["uses"].as_str() {
                 let (_, rev) = uses.rsplit_once('@').unwrap();
@@ -148,11 +149,14 @@ fn github_keeps_the_reference_trust_boundary() {
     let workflow = generated("github", &"a".repeat(64), &[]);
     assert_publisher_separation(&workflow);
     assert_eq!(workflow["permissions"]["contents"], "read");
-    assert_eq!(workflow["jobs"]["test"]["permissions"]["contents"], "read");
-    assert_eq!(
-        workflow["jobs"]["publish"]["permissions"]["contents"],
-        "write"
-    );
+    // All each job's token may do.
+    for (job, contents) in [("rich", "read"), ("poor", "read"), ("publish", "write")] {
+        assert_eq!(
+            workflow["jobs"][job]["permissions"],
+            serde_json::json!({ "contents": contents }),
+            "{job}"
+        );
+    }
 }
 
 /// How the stand-in `curl` downloads.
@@ -289,13 +293,13 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 #[test]
-fn both_jobs_inherit_one_release_and_checksum_pin_without_overrides() {
+fn every_job_inherits_one_release_and_checksum_pin_without_overrides() {
     let checksum = "a".repeat(64);
     for forge in forges() {
         let workflow = generated(forge, &checksum, &[]);
         assert_eq!(workflow["env"]["GREENSHIFT_RELEASE"], RELEASE);
         assert_eq!(workflow["env"]["GREENSHIFT_SHA256"], checksum);
-        for job in ["test", "publish"] {
+        for job in ["rich", "poor", "publish"] {
             for key in ["GREENSHIFT_RELEASE", "GREENSHIFT_SHA256"] {
                 assert!(workflow["jobs"][job]["env"][key].is_null());
                 for step in steps(&workflow, job) {
@@ -303,10 +307,13 @@ fn both_jobs_inherit_one_release_and_checksum_pin_without_overrides() {
                 }
             }
         }
-        assert_eq!(
-            step(&workflow, "test", "Install pinned greenshift release")["run"],
-            step(&workflow, "publish", "Install pinned greenshift release")["run"]
-        );
+        for job in ["rich", "poor"] {
+            assert_eq!(
+                step(&workflow, job, "Install pinned greenshift release")["run"],
+                step(&workflow, "publish", "Install pinned greenshift release")["run"],
+                "{forge} {job}"
+            );
+        }
     }
 }
 
@@ -317,7 +324,7 @@ fn the_install_step_fails_closed_on_a_checksum_mismatch() {
     let pinned = sha256_hex(binary);
     for forge in forges() {
         let workflow = generated(forge, &pinned, &[]);
-        for job in ["test", "publish"] {
+        for job in ["rich", "poor", "publish"] {
             let good = install(&workflow, job, binary, Curl::Works);
             assert!(
                 good.ok && good.fetched,
@@ -338,7 +345,7 @@ fn a_broken_download_fails_the_install_step_and_leaves_nothing() {
     let binary = b"#!/bin/sh\necho pretend greenshift\n";
     for forge in forges() {
         let workflow = generated(forge, &sha256_hex(binary), &[]);
-        for job in ["test", "publish"] {
+        for job in ["rich", "poor", "publish"] {
             // install() asserts that nothing but an installed binary is left.
             let broken = install(&workflow, job, binary, Curl::Breaks);
             assert!(
@@ -369,7 +376,7 @@ fn the_install_step_refuses_a_hand_edited_pin_before_downloading() {
         ] {
             let mut workflow = generated(forge, &sha256, &[]);
             workflow["env"][name] = Value::String(bad.into());
-            for job in ["test", "publish"] {
+            for job in ["rich", "poor", "publish"] {
                 let refused = install(&workflow, job, binary, Curl::Works);
                 assert!(!refused.ok, "{forge} {job}: {name}={bad} fails the step");
                 assert!(
@@ -415,9 +422,9 @@ fn forgejo_keeps_the_publisher_apart_but_claims_no_permissions() {
     let workflow = generated("forgejo", &"a".repeat(64), &[]);
     assert_publisher_separation(&workflow);
     // Forgejo ignores `permissions`; writing them would claim an
-    // isolation the test job does not have.
+    // isolation the test jobs do not have.
     assert!(workflow["permissions"].is_null());
-    for job in ["test", "publish"] {
+    for job in ["rich", "poor", "publish"] {
         assert!(workflow["jobs"][job]["permissions"].is_null(), "{job}");
         for step in steps(&workflow, job) {
             if let Some(uses) = step["uses"].as_str() {
@@ -430,8 +437,10 @@ fn forgejo_keeps_the_publisher_apart_but_claims_no_permissions() {
             }
         }
     }
-    let rust = step(&workflow, "test", "Install Rust when the runner has none");
-    assert!(rust["run"].as_str().unwrap().contains("sha256sum --check"));
+    for job in ["rich", "poor"] {
+        let rust = step(&workflow, job, "Install Rust when the runner has none");
+        assert!(rust["run"].as_str().unwrap().contains("sha256sum --check"));
+    }
 }
 
 #[test]
@@ -449,7 +458,7 @@ fn every_runner_label_reaches_the_workflow_as_that_string() {
     ] {
         for forge in forges() {
             let workflow = generated(forge, &"a".repeat(64), &["--runs-on", label]);
-            for job in ["test", "publish"] {
+            for job in ["rich", "poor", "publish"] {
                 assert_eq!(
                     workflow["jobs"][job]["runs-on"],
                     Value::String(label.into()),
@@ -475,9 +484,8 @@ fn the_forgejo_header_quotes_the_capability_gate_as_the_design_says_it() {
         .expect("the design has the section");
     let gate = gate.split("\n## ").next().unwrap();
     let doc = words(&gate.replace('`', "").replace("**", ""));
-    // `init lein` writes the same header; it needs a project and a
-    // release with `run lein`.
-    for (backend, release) in [("nextest", RELEASE), ("lein", "v0.3.0")] {
+    // `init lein` writes the same header; it needs a project.
+    for backend in ["nextest", "lein"] {
         let dir = tempfile::tempdir().unwrap();
         if backend == "lein" {
             std::fs::write(
@@ -490,7 +498,7 @@ fn the_forgejo_header_quotes_the_capability_gate_as_the_design_says_it() {
             .unwrap()
             .current_dir(dir.path())
             .args(["init", backend, "--ci", "forgejo"])
-            .args(["--release", release, "--sha256", &"a".repeat(64)])
+            .args(["--release", RELEASE, "--sha256", &"a".repeat(64)])
             .assert()
             .success();
         let text =
@@ -558,13 +566,13 @@ fn pins(workflow: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The `cargo install ... cargo-nextest` command of `workflow`'s test job.
-fn nextest_install(workflow: &Value) -> String {
-    steps(workflow, "test")
+/// The `cargo install ... cargo-nextest` command of `workflow`'s `job`.
+fn nextest_install(workflow: &Value, job: &str) -> String {
+    steps(workflow, job)
         .iter()
         .filter_map(|step| step["run"].as_str())
         .find(|run| run.contains("cargo-nextest"))
-        .expect("the test job installs cargo-nextest")
+        .expect("the job installs cargo-nextest")
         .trim()
         .to_owned()
 }
@@ -578,11 +586,13 @@ fn the_pins_are_the_reference_workflows() {
     let reference_pins = pins(&reference);
     for forge in forges() {
         let workflow = generated(forge, &"a".repeat(64), &[]);
-        assert_eq!(
-            nextest_install(&workflow),
-            nextest_install(&reference),
-            "{forge}"
-        );
+        for job in ["rich", "poor"] {
+            assert_eq!(
+                nextest_install(&workflow, job),
+                nextest_install(&reference, "test"),
+                "{forge} {job}"
+            );
+        }
         let mut compared = 0;
         for (action, rev) in pins(&workflow) {
             // Forgejo's mirror of GitHub's actions is the same repository,
@@ -624,7 +634,7 @@ fn the_pins_are_the_reference_workflows() {
             );
             compared += 1;
         }
-        let want = if *forge == "github" { 5 } else { 3 };
+        let want = if *forge == "github" { 10 } else { 4 };
         assert_eq!(
             compared, want,
             "{forge}: every corresponding action compared"
@@ -632,7 +642,7 @@ fn the_pins_are_the_reference_workflows() {
     }
 }
 
-/// What running the Forgejo test job's Rust step did.
+/// What running the Forgejo rich job's Rust step did.
 #[cfg(unix)]
 struct RustStep {
     ok: bool,
@@ -666,7 +676,7 @@ enum Pin {
     Payload,
 }
 
-/// Run the Forgejo test job's Rust step with a PATH that has only the
+/// Run the Forgejo rich job's Rust step with a PATH that has only the
 /// tools it needs, `cargo` among them as `cargo` says, and a `curl` that
 /// downloads `payload` as `curl` says, with the rustup-init checksum
 /// `pin`; `cargo_home` is `$CARGO_HOME`, if any.
@@ -679,7 +689,7 @@ fn install_rust(
     curl: Curl,
 ) -> RustStep {
     let workflow = generated("forgejo", &"a".repeat(64), &[]);
-    let mut script = step(&workflow, "test", "Install Rust when the runner has none")["run"]
+    let mut script = step(&workflow, "rich", "Install Rust when the runner has none")["run"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -829,7 +839,7 @@ fn the_github_workflow_and_the_reference_pin_the_current_releases() {
         .success();
     let written =
         std::fs::read_to_string(dir.path().join(".github/workflows/greenshift.yml")).unwrap();
-    assert_eq!(action_pins::assert_current("init nextest", &written), 5);
+    assert_eq!(action_pins::assert_current("init nextest", &written), 10);
     let reference = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/examples/durable-history.github.yml"

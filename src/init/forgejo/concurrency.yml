@@ -1,0 +1,5 @@
+# No push cancels a run: Forgejo would cancel the poor and publish jobs with
+# the rich one, and its results would be lost.
+concurrency:
+  cancel-in-progress: false
+

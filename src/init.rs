@@ -41,10 +41,15 @@ pub const LAST_RELEASE_WITHOUT_HISTORY: (u64, u64, u64) = (0, 1, 0);
 /// to it, or to anything older, could not work.
 pub const LAST_RELEASE_WITHOUT_LEIN: (u64, u64, u64) = (0, 2, 0);
 
+/// The last published release without `run --rich-to` and `--poor-from`: a
+/// workflow with a rich and a poor job pinned to it, or to anything older,
+/// could not work.
+pub const LAST_RELEASE_WITHOUT_TWO_JOBS: (u64, u64, u64) = (0, 14, 0);
+
 /// The forges `init` writes a CI workflow for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Forge {
-    /// GitHub Actions: a read-only test job and a separate publisher.
+    /// GitHub Actions: read-only test jobs and a separate publisher.
     Github,
     /// Forgejo Actions. Not isolated: the workflow says so at its top.
     Forgejo,
@@ -64,6 +69,16 @@ impl Forge {
     /// repository root.
     pub fn workflow_path(self) -> PathBuf {
         Path::new(self.dir()).join("workflows/greenshift.yml")
+    }
+
+    /// The name a branch protection rule takes for the check of the
+    /// workflow's job `job`, run for `event`: on GitHub the job's own, and on
+    /// Forgejo the workflow's, the job's and the event's.
+    pub fn check(self, job: &str, event: &str) -> String {
+        match self {
+            Forge::Github => job.to_owned(),
+            Forge::Forgejo => format!("greenshift / {job} ({event})"),
+        }
     }
 
     /// The runner label jobs use unless `--runs-on` is given: GitHub's

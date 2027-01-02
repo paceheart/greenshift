@@ -1,0 +1,11 @@
+      # Also when a rich test failed: the poor tests run all the same.
+      - name: Upload the split for the poor job
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 1

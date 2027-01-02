@@ -1,0 +1,45 @@
+      # A runner kept between jobs may still have an earlier run's.
+      - name: Clear old data
+        shell: bash
+        run: rm -rf data
+      # By pattern, not by name: then an artifact that was never uploaded is no
+      # error, and one that was but cannot be read fails the job, so that a
+      # re-run can publish it. Whether the poor job passed says neither.
+      - name: Download SQLite data
+        id: artifact
+        # An artifact server that never answers fails the step too.
+        timeout-minutes: 10
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: greenshift-history
+          path: data
+          merge-multiple: true
+      - name: Look for the run of both groups
+        id: both
+        shell: bash
+        run: |
+          if [[ -f data/publish.sqlite ]]; then
+            echo 'run=both' >> "$GITHUB_OUTPUT"
+          fi
+      # The poor job uploaded none: take the rich job's, a partial one.
+      - name: Download the rich tests' data alone
+        id: alone
+        if: ${{ steps.both.outputs.run == '' }}
+        timeout-minutes: 10
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: greenshift-history-rich
+          path: data
+          merge-multiple: true
+      - name: Look for the rich tests' run
+        id: rich
+        if: ${{ steps.both.outputs.run == '' }}
+        shell: bash
+        run: |
+          if [[ -f data/publish.sqlite ]]; then
+            echo '::warning::⚠ The poor job uploaded no run; publishing the rich results alone, as a partial run'
+            echo 'run=rich' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report unreadable artifacts
+        if: ${{ failure() && (steps.artifact.outcome == 'failure' || steps.alone.outcome == 'failure') }}
+        run: echo '::error::Artifacts could not be listed or read, so nothing was published; if a test job uploaded a run, re-run this job while it is kept (one day)'

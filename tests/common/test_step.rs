@@ -1,9 +1,9 @@
-//! What a workflow's test step does, whatever wrote the workflow:
+//! What a test job's test step does, whatever wrote the workflow:
 //! `init nextest` or `init lein`. Needs bash.
 
 use std::path::PathBuf;
 
-/// What the workflow's test step does, run in bash as the forge runs it
+/// What the test step of a job does, run in bash as the forge runs it
 /// (`bash --noprofile --norc -eo pipefail`), in a scratch workspace with
 /// `files` in the project directory and a stub greenshift that records
 /// its arguments.
@@ -17,8 +17,11 @@ pub struct TestStep {
     pub project: PathBuf,
 }
 
-pub fn run_test_step(workflow: &serde_json::Value, files: &[(&str, &[u8])]) -> TestStep {
-    let run = workflow["jobs"]["test"]["steps"]
+/// The jobs of a workflow with a rich and a poor job that run tests.
+pub const TEST_JOBS: [&str; 2] = ["rich", "poor"];
+
+pub fn run_test_step(workflow: &serde_json::Value, job: &str, files: &[(&str, &[u8])]) -> TestStep {
+    let run = workflow["jobs"][job]["steps"]
         .as_array()
         .unwrap()
         .iter()
@@ -57,6 +60,7 @@ pub fn run_test_step(workflow: &serde_json::Value, files: &[(&str, &[u8])]) -> T
         .env("RUNNER_TEMP", &temp)
         .env("GITHUB_WORKSPACE", workspace.path())
         .env("GITHUB_SHA", "f".repeat(40))
+        .env("GITHUB_OUTPUT", workspace.path().join("output"))
         .env("HISTORY_REMOTE", "https://example.invalid/repo.git")
         .env("GREENSHIFT_TEST_ARGV", &argv_file)
         .output()
@@ -80,4 +84,19 @@ pub fn run_test_step(workflow: &serde_json::Value, files: &[(&str, &[u8])]) -> T
         _workspace: workspace,
         project,
     }
+}
+
+/// Check that greenshift was run with `argv` as the test step of `job` runs
+/// it, for `backend`: the rich job plans from the history and hands the split
+/// on, and the poor job takes that split and is given no history to plan from.
+pub fn assert_runs_its_group(argv: &[String], backend: &str, job: &str) {
+    let first = match job {
+        "rich" => "--history-remote",
+        "poor" => "--poor-from",
+        other => panic!("{other} is neither rich nor poor"),
+    };
+    assert_eq!(argv[..3], ["run", backend, first], "{argv:?}");
+    let given = |flag: &str| argv.iter().any(|arg| arg == flag);
+    assert_eq!(given("--rich-to"), job == "rich", "{argv:?}");
+    assert_eq!(given("--history-cache-dir"), job == "rich", "{argv:?}");
 }
