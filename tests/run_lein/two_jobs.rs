@@ -237,6 +237,7 @@ fn every_test_poor(tests: &[(&str, &str)]) -> Handoff {
         commit: COMMIT.parse().unwrap(),
         partial_run: None,
         rich_junit: Vec::new(),
+        rich_stopped: false,
         rich: Vec::new(),
         poor: tests
             .iter()
@@ -308,4 +309,75 @@ fn a_plan_that_does_not_match_the_listing_is_refused() {
     let poor = project.poor_job(&[]);
     assert!(poor.status.success(), "{}", text(&poor.stderr));
     assert_eq!(project.runs()[0].results, results(&[]));
+}
+
+/// lein lists a test that its namespace's `test-ns-hook` leaves out, and
+/// reports one that a test of another group calls. Both are healthy.
+#[test]
+fn a_run_is_full_when_every_planned_test_is_reported_and_partial_when_one_is_not() {
+    let _turn = turn();
+    if !lein_ready() {
+        return;
+    }
+    let project = Project::passing();
+    for (file, text) in [
+        (
+            "hook_test",
+            "(ns scratch.hook-test (:require [clojure.test :refer :all]))\n\
+             (deftest hooked (is true))\n\
+             (deftest left-out (is true))\n\
+             (defn test-ns-hook [] (hooked))\n",
+        ),
+        (
+            "calls_test",
+            "(ns scratch.calls-test\n\
+             \x20 (:require [clojure.test :refer :all] [scratch.plain-test :as p]\n\
+             \x20           [scratch.support :as s]))\n\
+             (deftest calls (p/adds) (is (not (s/fail? \"calls\"))))\n",
+        ),
+    ] {
+        std::fs::write(
+            project.root().join(format!("test/scratch/{file}.clj")),
+            text,
+        )
+        .unwrap();
+    }
+    let seed = project.run(&["--min-runs", "1"], &["calls"]);
+    assert_eq!(seed.status.code(), Some(1), "{}", text(&seed.stderr));
+    let rich = project.rich_job(&[]);
+    assert!(rich.status.success(), "{}", text(&rich.stderr));
+    let handed = project.dir.path().join("handed-on");
+    let report = greenshift::junit::parse_file(&handed.join("rich-1.xml")).unwrap();
+    let mut reported: Vec<_> = report.cases().iter().map(|c| c.name().as_raw()).collect();
+    reported.sort();
+    // left-out has never passed, so it is rich; adds is poor.
+    assert_eq!(reported, ["adds", "calls", "left-out"]);
+    let good = Handoff::read(&handed, "lein", "lein", &COMMIT.parse().unwrap()).unwrap();
+    assert_eq!(good.rich.len(), 2);
+
+    let poor = project.poor_job(&[]);
+    assert!(poor.status.success(), "{}", text(&poor.stderr));
+    let runs = project.runs();
+    assert!(!runs[1].partial, "{}", text(&poor.stderr));
+    assert!(runs[1].results.contains(&(
+        "scratch.hook-test".into(),
+        "left-out".into(),
+        "skipped".into()
+    )));
+
+    // flips is moved to the rich group, which did not run it.
+    let mut moved = good;
+    moved.partial_run = None;
+    let at = moved.poor.iter().position(|t| t.name().as_raw() == "flips");
+    let flips = moved.poor.remove(at.unwrap());
+    moved.rich.push(flips);
+    moved.write(&handed).unwrap();
+    let poor = project.poor_job(&[]);
+    assert!(poor.status.success(), "{}", text(&poor.stderr));
+    let err = text(&poor.stderr);
+    assert!(
+        err.contains("1 planned test has no result (first: scratch.plain-test flips)"),
+        "{err}"
+    );
+    assert!(project.runs()[2].partial, "{err}");
 }

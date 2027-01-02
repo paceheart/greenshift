@@ -22,6 +22,7 @@ use std::process::Stdio;
 use anyhow::Context;
 
 use super::{Backend, Invocation, Listed};
+use crate::junit::{Outcome, TestCase};
 use crate::plan::InventoryTest;
 use crate::select::Class;
 use crate::tainted::Tainted;
@@ -363,6 +364,24 @@ impl Backend for Nextest {
                 })
             })
             .collect()
+    }
+
+    /// nextest reports a test as skipped only when the run left it out, and
+    /// only with `junit.report-skipped` set.
+    fn is_result(&self, case: &TestCase) -> bool {
+        case.outcome() != Outcome::Skipped
+    }
+
+    /// nextest reports the tests it ran and, when they are set to be
+    /// reported, its setup scripts, under suites of their own. It drops
+    /// control characters from the names it writes, so beside a test with
+    /// one in its name, an unknown name in the same binary can be that test.
+    fn outside_group(&self, case: &TestCase, group: &[InventoryTest]) -> bool {
+        self.is_result(case)
+            && !case.suite().as_raw().starts_with("@setup-script:")
+            && !group.iter().any(|test| {
+                test.suite() == case.suite() && test.name().as_raw().contains(char::is_control)
+            })
     }
 }
 

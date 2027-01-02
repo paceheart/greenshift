@@ -772,3 +772,263 @@ fn the_rich_job_refuses_a_directory_that_is_not_empty() {
     std::fs::remove_file(p.handed().join("plan.json")).unwrap();
     assert!(p.rich_job(&[]).status.success());
 }
+
+/// The digest of the handed-on rich report, as the plan names it.
+fn report_digest(p: &Project) -> String {
+    use sha2::{Digest, Sha256};
+    let report = std::fs::read(p.handed().join("rich-1.xml")).unwrap();
+    format!("{:x}", Sha256::digest(report))
+}
+
+/// Move the test `name` from one group of the handed-on plan to the other.
+fn move_test(p: &Project, name: &str, from: &str, to: &str) {
+    let mut plan = p.plan();
+    let group = plan[from].as_array_mut().unwrap();
+    let at = group.iter().position(|test| test["name"] == name).unwrap();
+    let test = group.remove(at);
+    plan[to].as_array_mut().unwrap().push(test);
+    p.write_plan(&plan);
+}
+
+/// The newest run is partial, and stderr says that `tests` planned tests
+/// have no result, the first of them `first`.
+fn partial_for_want_of(p: &Project, out: &Output, tests: usize, first: &str) {
+    let (noun, verb) = if tests == 1 {
+        ("test", "has")
+    } else {
+        ("tests", "have")
+    };
+    let why = format!("{tests} planned {noun} {verb} no result (first: {first})");
+    assert!(stderr(out).contains(&why), "{why}: {}", stderr(out));
+    let runs = p.runs();
+    let run = runs.last().unwrap();
+    assert!(run.partial, "{run:?}");
+    assert_eq!(p.whole(&p.at("poor.sqlite"))[0].run, *run);
+}
+
+#[test]
+fn a_planned_test_that_neither_job_ran_leaves_the_run_partial() {
+    let p = Project::with_beta_rich();
+    assert!(p.rich_job(&[]).status.success());
+    move_test(&p, "alpha", "poor", "rich");
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    assert!(!p.ran().contains(&"alpha".to_owned()));
+    partial_for_want_of(&p, &poor, 1, "run-me::one alpha");
+    assert_eq!(p.runs()[2].results.len(), 4);
+}
+
+/// `args` with one test at a time, stopping at the first that fails, which
+/// is nextest's default.
+fn fail_fast(p: &Project, args: &[&str], fail: &[&str]) -> Output {
+    let args = [&["--commit", COMMIT][..], args, &["--", "-j1"]].concat();
+    p.run(&args, fail)
+}
+
+/// The newest run is partial for want of the tests nextest did not reach.
+/// It may start one more before it stops, so how many varies.
+fn stopped_early(p: &Project, out: &Output) {
+    let runs = p.runs();
+    let results = &runs.last().unwrap().results;
+    let reached = |name: &str| results.iter().any(|(_, result, _)| result == name);
+    assert!(reached("alpha"), "{results:?}");
+    let missing = every_name().len() - results.len();
+    assert!(missing > 1, "nextest did not stop: {results:?}");
+    let plan = p.plan();
+    let planned = ["rich", "poor"].map(|group| plan[group].as_array().unwrap());
+    let first = planned
+        .into_iter()
+        .flatten()
+        .map(|test| {
+            (
+                test["suite"].as_str().unwrap(),
+                test["name"].as_str().unwrap(),
+            )
+        })
+        .find(|(_, name)| !reached(name))
+        .unwrap();
+    partial_for_want_of(p, out, missing, &format!("{} {}", first.0, first.1));
+}
+
+#[test]
+fn a_rich_job_stopped_at_its_first_failure_leaves_the_run_partial() {
+    let p = Project::new();
+    let (handed, artifact) = (p.handed(), p.at("poor.sqlite"));
+    let rich = fail_fast(&p, &["--rich-to", utf8(&handed)], &["alpha"]);
+    assert_eq!(rich.status.code(), Some(100), "{}", stderr(&rich));
+    let args = [
+        "--poor-from",
+        utf8(&handed),
+        "--history-artifact",
+        utf8(&artifact),
+    ];
+    let poor = fail_fast(&p, &args, &["alpha"]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    stopped_early(&p, &poor);
+}
+
+#[test]
+fn a_poor_job_stopped_at_its_first_failure_leaves_the_run_partial() {
+    let p = Project::with_beta_rich();
+    assert!(p.rich_job(&[]).status.success());
+    let (handed, artifact) = (p.handed(), p.at("poor.sqlite"));
+    let args = [
+        "--poor-from",
+        utf8(&handed),
+        "--history-artifact",
+        utf8(&artifact),
+        "--history-artifact-mode",
+        "delta",
+    ];
+    let poor = fail_fast(&p, &args, &["alpha"]);
+    assert_eq!(poor.status.code(), Some(100), "{}", stderr(&poor));
+    stopped_early(&p, &poor);
+}
+
+/// As many results as planned tests, but one test has two and another none.
+#[test]
+fn a_test_reported_twice_does_not_stand_in_for_one_with_no_result() {
+    let p = Project::new();
+    assert!(p.rich_job(&[]).status.success());
+    let report = p.handed().join("rich-1.xml");
+    let xml = std::fs::read_to_string(&report).unwrap();
+    assert_eq!(xml.matches("name=\"epsilon\"").count(), 1, "{xml}");
+    let twice = xml.replace("name=\"epsilon\"", "name=\"delta\"");
+    assert_eq!(twice.matches("<testcase ").count(), 5, "{twice}");
+    std::fs::write(&report, twice).unwrap();
+    let mut plan = p.plan();
+    plan["rich_junit"][0] = report_digest(&p).into();
+    p.write_plan(&plan);
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    partial_for_want_of(&p, &poor, 1, "run-me::two epsilon");
+}
+
+/// The rich report holds a result of a test that is now poor, or that no
+/// group names.
+#[test]
+fn a_rich_result_of_a_test_that_is_not_rich_is_refused() {
+    let p = Project::with_beta_rich();
+    assert!(p.rich_job(&[]).status.success());
+    let good = p.plan();
+    move_test(&p, "beta (b), c", "rich", "poor");
+    let why = "rich-1.xml holds a result of run-me::one beta (b), c, which the plan";
+    refused(&p, &p.poor_job(&[]), why);
+    p.write_plan(&good);
+
+    let report = p.handed().join("rich-1.xml");
+    let xml = std::fs::read_to_string(&report).unwrap();
+    let other = xml.replace("name=\"beta (b), c\"", "name=\"zeta\"");
+    assert_ne!(other, xml);
+    std::fs::write(&report, other).unwrap();
+    let mut plan = good.clone();
+    plan["rich_junit"][0] = report_digest(&p).into();
+    p.write_plan(&plan);
+    let why = "rich-1.xml holds a result of run-me::one zeta, which the plan";
+    refused(&p, &p.poor_job(&[]), why);
+
+    std::fs::write(&report, "<html/>").unwrap();
+    plan["rich_junit"][0] = report_digest(&p).into();
+    p.write_plan(&plan);
+    refused(&p, &p.poor_job(&[]), "rich-1.xml cannot be read as JUnit");
+
+    std::fs::write(&report, xml).unwrap();
+    p.write_plan(&good);
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    assert!(!p.runs()[2].partial);
+}
+
+/// A project can have nextest report setup scripts, and the tests each run
+/// leaves out as skipped. Neither is a test's result.
+#[test]
+fn reported_setup_scripts_and_left_out_tests_are_not_results() {
+    let p = Project::with_beta_rich();
+    let config = p.root().join(".config/nextest.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        format!(
+            "experimental = [\"setup-scripts\"]\n{}\n\
+             [scripts.setup.prepare]\ncommand = \"true\"\n\
+             [[profile.default.scripts]]\nfilter = \"all()\"\nsetup = \"prepare\"\n",
+            text.replace(
+                "path = \"junit.xml\"",
+                "path = \"junit.xml\"\nreport-skipped = \"all\""
+            )
+        ),
+    )
+    .unwrap();
+    let rich = p.rich_job(&[]);
+    assert!(rich.status.success(), "{}", stderr(&rich));
+    let xml = std::fs::read_to_string(p.handed().join("rich-1.xml")).unwrap();
+    assert!(xml.contains("@setup-script:prepare"), "{xml}");
+    assert_eq!(xml.matches("<skipped").count(), 2, "{xml}");
+    let handed = p.at("as-written");
+    std::fs::create_dir(&handed).unwrap();
+    for name in ["plan.json", "rich-1.xml"] {
+        std::fs::copy(p.handed().join(name), handed.join(name)).unwrap();
+    }
+    // alpha is skipped in the rich report, and nothing ran it.
+    move_test(&p, "alpha", "poor", "rich");
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    partial_for_want_of(&p, &poor, 1, "run-me::one alpha");
+    // The plan as it was written gives a full run.
+    std::fs::copy(handed.join("plan.json"), p.handed().join("plan.json")).unwrap();
+    std::fs::remove_file(p.at("poor.sqlite")).unwrap();
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    assert!(!p.runs()[2].partial, "{}", stderr(&poor));
+}
+
+/// A `cargo` that runs the real one and, once a `nextest run` has written
+/// its JUnit, ends by a signal.
+#[cfg(unix)]
+#[test]
+fn a_rich_run_ended_by_a_signal_leaves_the_run_partial() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::with_beta_rich();
+    let bin = p.at("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    std::fs::write(
+        bin.join("cargo"),
+        format!(
+            "#!/bin/sh\nPATH='{path}'\ncargo \"$@\" || exit\n\
+             if [ \"$2\" = run ]; then kill -KILL $$; fi\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("cargo"), PermissionsExt::from_mode(0o755)).unwrap();
+    let rich = p.run_in_env(
+        &[
+            "--commit",
+            COMMIT,
+            "--min-runs",
+            "1",
+            "--rich-to",
+            utf8(&p.handed()),
+        ],
+        &[],
+        &[
+            ("PATH", &format!("{}:{path}", utf8(&bin))),
+            ("RAN", utf8(&p.at("ran"))),
+        ],
+    );
+    assert_eq!(rich.status.code(), Some(128 + 9), "{}", stderr(&rich));
+    let xml = std::fs::read_to_string(p.handed().join("rich-1.xml")).unwrap();
+    assert!(xml.contains("beta (b), c"), "{xml}");
+    let mut plan = p.plan();
+    assert_eq!(plan["rich_stopped"], true);
+    plan["rich_stopped"] = "no".into();
+    p.write_plan(&plan);
+    refused(&p, &p.poor_job(&[]), "rich_stopped");
+    plan["rich_stopped"] = true.into();
+    p.write_plan(&plan);
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    let runs = p.runs();
+    assert_eq!(runs[2].results, every_test(&[]));
+    assert!(runs[2].partial, "{}", stderr(&poor));
+}

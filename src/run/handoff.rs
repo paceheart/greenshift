@@ -11,11 +11,22 @@
 //!   or null when it recorded none. The run of both groups takes this id.
 //! - `rich_junit`: for each rich invocation, in order, the SHA-256 of the
 //!   JUnit it wrote, or null when it wrote none.
+//! - `rich_stopped`: whether a signal ended a rich invocation.
 //! - `rich`, `poor`: the groups, as `greenshift plan` prints them.
 //!
-//! It comes from another job, so everything in it is checked before a test
-//! runs. `plan.json` is written last: a directory without it was not
-//! finished.
+//! `plan.json` is written last: a directory without it was not finished.
+//!
+//! It comes from another job. Before a test runs, the poor job refuses a
+//! directory that is missing or damaged, a report that is not the one handed
+//! on or cannot be read, a plan of another commit, backend or source, one
+//! that does not name exactly the tests listed now, each once, and one whose
+//! rich reports hold a result of a test it does not list as rich
+//! ([`Backend::outside_group`]; lein's reports are not checked for that).
+//!
+//! The rest shows only once the poor group has run, and is recorded, as a
+//! partial run: a planned test with no result in any report, as when a
+//! runner stopped early or the plan lists as rich a test the rich job did
+//! not run; an invocation that wrote no JUnit; one that a signal ended.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,8 +34,11 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::Backend;
+use crate::junit::{self, JunitError};
 use crate::plan::InventoryTest;
-use crate::store::CommitId;
+use crate::report_key::lower_hex;
+use crate::store::{is_history_id, CommitId};
 use crate::tainted::Tainted;
 
 /// The version of the directory's layout.
@@ -57,6 +71,14 @@ pub enum HandoffError {
     Damaged { path: Tainted, why: String },
     #[error("{0} is not the report the plan was handed on with")]
     Report(Tainted),
+    #[error("{path} cannot be read as JUnit: {source}")]
+    Junit { path: Tainted, source: JunitError },
+    #[error("{path} holds a result of {suite} {name}, which the plan does not list as rich")]
+    Stray {
+        path: Tainted,
+        suite: Tainted,
+        name: Tainted,
+    },
     #[error("the plan {path} is of {what} {theirs}, not {ours}")]
     Other {
         path: Tainted,
@@ -77,6 +99,8 @@ pub struct Handoff {
     pub partial_run: Option<String>,
     /// Each rich invocation's JUnit, `None` for one that wrote none.
     pub rich_junit: Vec<Option<Vec<u8>>>,
+    /// Whether a signal ended a rich invocation.
+    pub rich_stopped: bool,
     pub rich: Vec<InventoryTest>,
     pub poor: Vec<InventoryTest>,
 }
@@ -150,6 +174,7 @@ impl Handoff {
             "commit": self.commit.as_str(),
             "partial_run": self.partial_run,
             "rich_junit": digests,
+            "rich_stopped": self.rich_stopped,
             "rich": group(&self.rich),
             "poor": group(&self.poor),
         });
@@ -191,7 +216,7 @@ impl Handoff {
         other("source", quoted(plan.string("source")?), quoted(source))?;
         let partial_run = match plan.get("partial_run")? {
             Value::Null => None,
-            Value::String(id) if lower_hex(id, 32) => Some(id.clone()),
+            Value::String(id) if is_history_id(id) => Some(id.clone()),
             _ => return Err(plan.damaged("its partial_run is not a history id".to_owned())),
         };
         let rich = plan.tests("rich")?;
@@ -208,7 +233,7 @@ impl Handoff {
         for (at, entry) in plan.array("rich_junit")?.iter().enumerate() {
             rich_junit.push(match entry {
                 Value::Null => None,
-                Value::String(expected) if lower_hex(expected, 64) => {
+                Value::String(expected) if expected.len() == 64 && lower_hex(expected) => {
                     let report = dir.join(report_name(at));
                     let bytes = read(&report)?;
                     if digest(&bytes) != *expected {
@@ -222,15 +247,68 @@ impl Handoff {
         if rich_junit.is_empty() && !rich.is_empty() {
             return Err(plan.damaged("it has rich tests but no rich_junit".to_owned()));
         }
+        let rich_stopped = plan
+            .get("rich_stopped")?
+            .as_bool()
+            .ok_or_else(|| plan.damaged("its rich_stopped is not true or false".to_owned()))?;
         Ok(Handoff {
             backend: backend.to_owned(),
             source: source.to_owned(),
             commit: theirs,
             partial_run,
             rich_junit,
+            rich_stopped,
             rich,
             poor,
         })
+    }
+
+    /// Check that the rich reports hold no result that says another test than
+    /// the rich group's ran, as `backend` reads them. `dir` is where it was
+    /// read.
+    pub fn check_reports(&self, dir: &Path, backend: &dyn Backend) -> Result<(), HandoffError> {
+        let rich: HashSet<_> = self.rich.iter().map(key).collect();
+        for (at, report) in self.rich_junit.iter().enumerate() {
+            let Some(bytes) = report else { continue };
+            let path = || Tainted::from(dir.join(report_name(at)).as_path());
+            let report = std::str::from_utf8(bytes)
+                .map_err(|_| JunitError::NotUtf8)
+                .and_then(junit::parse_str)
+                .map_err(|source| HandoffError::Junit {
+                    path: path(),
+                    source,
+                })?;
+            let stray = report.cases().iter().find(|case| {
+                !rich.contains(&(case.suite().as_raw(), case.name().as_raw()))
+                    && backend.outside_group(case, &self.rich)
+            });
+            if let Some(case) = stray {
+                return Err(HandoffError::Stray {
+                    path: path(),
+                    suite: case.suite().clone(),
+                    name: case.name().clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The planned tests, rich then poor, that no case of `cases` is a
+    /// result of. Tests are told apart by suite and name, so a test with
+    /// several results counts once.
+    pub fn without_result<'c>(
+        &self,
+        cases: impl IntoIterator<Item = &'c junit::TestCase>,
+    ) -> Vec<&InventoryTest> {
+        let reported: HashSet<(&str, &str)> = cases
+            .into_iter()
+            .map(|case| (case.suite().as_raw(), case.name().as_raw()))
+            .collect();
+        self.rich
+            .iter()
+            .chain(&self.poor)
+            .filter(|test| !reported.contains(&key(test)))
+            .collect()
     }
 
     /// Check that the tests `listed` now are exactly the plan's, so that
@@ -370,11 +448,4 @@ fn read(path: &Path) -> Result<Vec<u8>, HandoffError> {
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-fn lower_hex(text: &str, length: usize) -> bool {
-    text.len() == length
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }

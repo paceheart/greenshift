@@ -29,6 +29,7 @@ use std::process::{ExitCode, ExitStatus};
 use anyhow::Context;
 
 use crate::cli::{self, HistoryArtifactMode, IngestArgs, RunOptions};
+use crate::junit::{self, TestCase};
 use crate::plan::{Inventory, InventoryTest};
 use crate::select::Class;
 use crate::tainted::Tainted;
@@ -95,6 +96,19 @@ pub trait Backend {
     /// more invocations and records nothing. None by default.
     fn refused(&self, _invocation: &Invocation) -> Option<String> {
         None
+    }
+
+    /// Whether `case`, from a run's JUnit, is a result of its test, and not
+    /// a note that the run left the test out. Every case by default.
+    fn is_result(&self, _case: &TestCase) -> bool {
+        true
+    }
+
+    /// Whether `case`, from the JUnit of a run of `group` and of none of its
+    /// tests, shows that the run was of another group. Never by default: a
+    /// runner can report more than the tests it was given.
+    fn outside_group(&self, _case: &TestCase, _group: &[InventoryTest]) -> bool {
+        false
     }
 }
 
@@ -198,7 +212,17 @@ pub(crate) fn run_with_control(
         record(options, backend.name(), &junit, Part::Rich)
     };
     if let Some(to) = &options.rich_to {
-        hand_on(options, backend.name(), to, &groups, &junit, &recorded);
+        let handed = handoff::reports(&junit).map(|rich_junit| Handoff {
+            backend: backend.name().to_owned(),
+            source: record_source(options, backend.name()).to_owned(),
+            commit: given_commit(options).clone(),
+            partial_run: recorded.clone(),
+            rich_junit,
+            rich_stopped: stopped(&codes),
+            rich: groups.rich().iter().map(|&test| test.clone()).collect(),
+            poor: groups.poor().iter().map(|&test| test.clone()).collect(),
+        });
+        hand_on(handed, to);
     }
     if let Some(path) = &options.history_artifact {
         export_history_artifact(options, path, recorded);
@@ -232,35 +256,20 @@ fn execute_all(backend: &dyn Backend, invocations: &[Invocation]) -> Option<Vec<
     Some(codes)
 }
 
+/// Whether a signal ended one of the invocations with exit statuses `codes`.
+fn stopped(codes: &[u8]) -> bool {
+    codes.iter().any(|&code| code > 128)
+}
+
 /// Write the plan and the rich group's results to `to`, for the poor job.
 /// A failure is named on stderr and does not change the exit status: the
 /// poor job finds no plan, and fails.
-fn hand_on(
-    options: &RunOptions,
-    backend: &str,
-    to: &Path,
-    groups: &crate::plan::Plan<'_>,
-    junit: &[PathBuf],
-    recorded: &Option<String>,
-) {
-    let owned = |tests: &[&InventoryTest]| tests.iter().map(|&test| test.clone()).collect();
-    let written = handoff::reports(junit).and_then(|rich_junit| {
-        Handoff {
-            backend: backend.to_owned(),
-            source: record_source(options, backend).to_owned(),
-            commit: given_commit(options).clone(),
-            partial_run: recorded.clone(),
-            rich_junit,
-            rich: owned(groups.rich()),
-            poor: owned(groups.poor()),
-        }
-        .write(to)
-    });
+fn hand_on(handed: Result<Handoff, HandoffError>, to: &Path) {
+    let written = handed.and_then(|handed| handed.write(to).map(|()| handed.poor.len()));
     match written {
-        Ok(()) => eprintln!(
-            "greenshift: handed on {} poor test{} in {}",
-            groups.poor().len(),
-            if groups.poor().len() == 1 { "" } else { "s" },
+        Ok(poor) => eprintln!(
+            "greenshift: handed on {poor} poor test{} in {}",
+            if poor == 1 { "" } else { "s" },
             Tainted::from(to)
         ),
         Err(err) => eprintln!("greenshift: ⚠ {err}; the poor tests cannot run from it"),
@@ -297,6 +306,9 @@ fn run_poor(backend: &dyn Backend, options: &RunOptions, from: &Path) -> anyhow:
     if let Err(err) = handed.check_listing(from, &tests) {
         return refuse(&err);
     }
+    if let Err(err) = handed.check_reports(from, backend) {
+        return refuse(&err);
+    }
     let mut junit = handed.unpack(&dir)?;
     let poor: Vec<&InventoryTest> = handed.poor.iter().collect();
     let invocations = if poor.is_empty() {
@@ -319,7 +331,9 @@ fn run_poor(backend: &dyn Backend, options: &RunOptions, from: &Path) -> anyhow:
     } else {
         let part = Part::Both {
             partial_run: handed.partial_run.as_deref(),
-            stopped: codes.iter().any(|&code| code > 128),
+            incomplete: handed.rich_stopped
+                || stopped(&codes)
+                || lacks_results(backend, &handed, &junit),
         };
         record(options, backend.name(), &junit, part)
     };
@@ -327,6 +341,34 @@ fn run_poor(backend: &dyn Backend, options: &RunOptions, from: &Path) -> anyhow:
         export_history_artifact(options, path, recorded);
     }
     Ok(ExitCode::from(combined(codes)))
+}
+
+/// Whether a test planned in `handed` has no result in the files `junit`
+/// that exist, having said on stderr how many have none. A file that cannot
+/// be read is left for [`record`] to name.
+fn lacks_results(backend: &dyn Backend, handed: &Handoff, junit: &[PathBuf]) -> bool {
+    let cases: Vec<TestCase> = junit
+        .iter()
+        .filter_map(|file| junit::parse_file(file).ok())
+        .flat_map(junit::Report::into_cases)
+        .filter(|case| backend.is_result(case))
+        .collect();
+    let without = handed.without_result(&cases);
+    let Some(first) = without.first() else {
+        return false;
+    };
+    let (noun, verb) = if without.len() == 1 {
+        ("test", "has")
+    } else {
+        ("tests", "have")
+    };
+    eprintln!(
+        "greenshift: {} planned {noun} {verb} no result (first: {} {}), so the run is partial",
+        without.len(),
+        first.suite(),
+        first.name()
+    );
+    true
 }
 
 /// The groups to run, in order: rich, then poor, each only if it has a
@@ -449,8 +491,9 @@ enum Part<'a> {
     Both {
         /// The partial run that job recorded, which this one replaces.
         partial_run: Option<&'a str>,
-        /// A signal ended a poor invocation: a partial run.
-        stopped: bool,
+        /// A signal ended an invocation, or a planned test has no result: a
+        /// partial run.
+        incomplete: bool,
     },
 }
 
@@ -491,7 +534,15 @@ fn record(
         db: options.select.db.clone(),
         commit: options.commit.clone(),
         source: record_source(options, backend).to_owned(),
-        partial: missing || matches!(part, Part::Rich | Part::Both { stopped: true, .. }),
+        partial: missing
+            || matches!(
+                part,
+                Part::Rich
+                    | Part::Both {
+                        incomplete: true,
+                        ..
+                    }
+            ),
         branch: options.branch.clone(),
         tag: options.tag.clone(),
     };

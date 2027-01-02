@@ -366,3 +366,46 @@ fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
         assert!(!sidecar.exists(), "a delta was written at {suffix}");
     }
 }
+
+fn case(suite: &str, name: &str, outcome: crate::junit::Outcome) -> TestCase {
+    TestCase::new(Tainted::raw(suite), Tainted::raw(name), outcome, None)
+}
+
+#[test]
+fn a_planned_tests_result_is_its_own_suites_however_many_there_are() {
+    use crate::junit::Outcome::Passed;
+    let handed = Handoff {
+        backend: "nextest".into(),
+        source: "nextest".into(),
+        commit: "abcdef1".parse().unwrap(),
+        partial_run: None,
+        rich_junit: Vec::new(),
+        rich_stopped: false,
+        rich: vec![test("one", "turns"), test("one", "holds")],
+        poor: vec![test("two", "turns")],
+    };
+    let (one, holds) = (case("one", "turns", Passed), case("one", "holds", Passed));
+    // Three results of three planned tests, but two are of one test.
+    assert_eq!(
+        handed.without_result([&one, &holds, &one]),
+        [&test("two", "turns")]
+    );
+    let two = case("two", "turns", Passed);
+    assert!(handed.without_result([&one, &holds, &two]).is_empty());
+    assert_eq!(handed.without_result([]).len(), 3);
+}
+
+#[test]
+fn nextest_results_outside_the_group_are_told_from_what_else_it_reports() {
+    use crate::junit::Outcome::{Failed, Passed, Skipped};
+    let nextest = nextest::Nextest::new(&[], None, 1000).unwrap();
+    let group = [test("one", "turns"), test("two", "tab\there")];
+    let outside = |case: TestCase| nextest.outside_group(&case, &group);
+    assert!(outside(case("one", "holds", Passed)));
+    assert!(outside(case("one", "holds", Failed)));
+    assert!(outside(case("three", "turns", Passed)));
+    assert!(!outside(case("one", "holds", Skipped)));
+    assert!(!outside(case("@setup-script:prepare", "prepare", Passed)));
+    // How nextest writes the second test's name.
+    assert!(!outside(case("two", "tabhere", Passed)));
+}

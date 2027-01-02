@@ -321,6 +321,8 @@ pub enum StoreError {
     BadVersion { path: Tainted, found: i64 },
     #[error("history store {path} has an invalid durable run identity")]
     InvalidHistoryId { path: Tainted },
+    #[error("history store {path}: run id \"{history_id}\" is not 32 lowercase hex digits; nothing was recorded")]
+    MalformedHistoryId { path: Tainted, history_id: Tainted },
     #[error("history store {path}: report key namespace does not match the import commit")]
     ReportKeyNamespaceMismatch { path: Tainted },
     #[error("history store {path}: existing report membership has a different owner commit")]
@@ -362,6 +364,11 @@ pub struct NewRun<'a> {
     /// known: backfill gives its CI run's start. `None` records the time it
     /// is recorded, which is also its `ingested_at`.
     pub started_at: Option<&'a str>,
+}
+
+/// Whether `text` can be a run's history id: 32 lowercase hex digits.
+pub fn is_history_id(text: &str) -> bool {
+    text.len() == 32 && crate::report_key::lower_hex(text)
 }
 
 /// What [`Store::record_run`] wrote.
@@ -616,13 +623,20 @@ impl Store {
     /// `history_id` (32 lowercase hex digits), in place of the partial run
     /// that has it, if the store holds one. A run with that id that is not
     /// partial, or is of another commit or source, is left as it is, and
-    /// nothing is recorded: [`StoreError::RunTaken`].
+    /// nothing is recorded: [`StoreError::RunTaken`]. An id that is no
+    /// history id is refused: [`StoreError::MalformedHistoryId`].
     pub fn complete_run<'c>(
         &mut self,
         run: &NewRun<'_>,
         history_id: &str,
         cases: impl IntoIterator<Item = &'c TestCase>,
     ) -> Result<Recorded, StoreError> {
+        if !is_history_id(history_id) {
+            return Err(StoreError::MalformedHistoryId {
+                path: self.path.clone(),
+                history_id: Tainted::raw(history_id),
+            });
+        }
         let merged = merge_duplicates(cases);
         let path = &self.path;
         let sqlite = sqlite_err(path);
@@ -1579,6 +1593,34 @@ mod import_tests {
         let recorded = store.complete_run(&full, &fresh, [&a]).unwrap();
         assert_eq!(recorded.history_id, fresh);
         assert_eq!(counts(&store), [2, 0, 2, 3, 0]);
+    }
+
+    #[test]
+    fn test_complete_run_refuses_a_malformed_history_id_and_the_store_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let case = case("a", Outcome::Passed, Some(1));
+        let mut store = Store::open(&path).unwrap();
+        store.record_run(&RUN, [&case]).unwrap();
+        for id in [
+            "",
+            "bad",
+            &"0F".repeat(16),
+            &"0g".repeat(16),
+            &"0".repeat(33),
+        ] {
+            let refused = store.complete_run(&RUN, id, [&case]);
+            assert!(
+                matches!(refused, Err(StoreError::MalformedHistoryId { .. })),
+                "{id:?}: {refused:?}"
+            );
+        }
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(counts(&store), [1, 0, 1, 1, 0]);
+        store.complete_run(&RUN, &"0f".repeat(16), [&case]).unwrap();
+        drop(store);
+        assert_eq!(counts(&Store::open(&path).unwrap()), [2, 0, 1, 2, 0]);
     }
 
     #[test]

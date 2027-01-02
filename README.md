@@ -1080,17 +1080,33 @@ same tests.
   group's. If `DIR` cannot be written after the tests have run, stderr says
   so, the exit status stands, and the second job fails for want of a plan.
 - **`--poor-from DIR`** runs the poor group of the plan in `DIR` and records
-  both groups as one run, which is not partial. It does not plan, and reads
-  no history to choose tests: `--min-runs`, `--coverage`, `--confidence`,
-  `--estimator`, `--history-remote` and `--history-cache-dir` are usage
-  errors with it. With no poor test, none runs and the run is still recorded
-  as full. The exit status is the poor group's. The run is partial only when
-  a group left no JUnit file, or a signal ended the test runner.
-- **Checks.** `--poor-from` lists the tests again. It refuses, with exit
-  status 2, no test run and nothing recorded, a plan that is missing or
-  damaged, whose JUnit files are not the ones it was written with, that is of
-  another commit, source or test runner, or that does not name exactly the
-  tests listed now.
+  both groups as one run. It does not plan, and reads no history to choose
+  tests: `--min-runs`, `--coverage`, `--confidence`, `--estimator`,
+  `--history-remote` and `--history-cache-dir` are usage errors with it. With
+  no poor test, none runs and both groups are still recorded. The exit status
+  is the poor group's.
+- **Full or partial.** The run is full when every planned test, by suite and
+  name, has a result in the two groups' JUnit files. It is partial when one
+  has none, and stderr says how many have none and names the first: a runner
+  that stops at its first failure leaves tests out, so pass `--no-fail-fast`
+  to nextest in both jobs. It is also partial when a run of the test runner
+  left no JUnit file, or a signal ended one, in either job.
+  - nextest: a test reported as skipped (`junit.report-skipped`) has no
+    result. nextest leaves control characters out of the names in its JUnit,
+    so a test with one in its name never has a result.
+  - lein: a test that never ran, because a fixture threw, the JVM exited or
+    its namespace's `test-ns-hook` left it out, is in the JUnit file as
+    skipped, and that counts as its result. lein exits 1 when a signal ends
+    the project's JVM, so greenshift does not see that signal.
+- **Checks.** `--poor-from` lists the tests again. Before any test runs, it
+  refuses, with exit status 2 and nothing recorded, a plan that is missing or
+  damaged, whose JUnit files are not the ones it was written with or cannot
+  be read, that is of another commit, source or test runner, or that does not
+  name exactly the tests listed now. With nextest it also refuses a plan
+  whose rich JUnit files hold a result of a test that the plan does not list
+  as rich; lein can report such a test, when a rich test calls it. A plan
+  that lists as rich a test the first job did not run is not refused: the
+  poor tests run, and the run is recorded as partial.
 - **One run.** The run of both groups has the same history id as the partial
   run. In one store it replaces the partial run. Published history keeps
   whichever of the two is published first: publishing the other changes
