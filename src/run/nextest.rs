@@ -374,13 +374,14 @@ impl Backend for Nextest {
 
     /// nextest reports the tests it ran and, when they are set to be
     /// reported, its setup scripts, under suites of their own. It drops
-    /// control characters from the names it writes, so beside a test with
-    /// one in its name, an unknown name in the same binary can be that test.
+    /// control characters from the names it writes, so a name can be that of
+    /// a test with some in its name.
     fn outside_group(&self, case: &TestCase, group: &[InventoryTest]) -> bool {
         self.is_result(case)
             && !case.suite().as_raw().starts_with("@setup-script:")
             && !group.iter().any(|test| {
-                test.suite() == case.suite() && test.name().as_raw().contains(char::is_control)
+                let written = test.name().as_raw().chars().filter(|c| !c.is_control());
+                test.suite() == case.suite() && written.eq(case.name().as_raw().chars())
             })
     }
 }

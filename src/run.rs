@@ -193,7 +193,7 @@ pub(crate) fn run_with_control(
             invocations.extend(backend.invocations(class, group, &dir)?);
         }
     }
-    let Some(codes) = execute_all(backend, &invocations) else {
+    let Some(ended) = execute_all(backend, &invocations) else {
         return Ok(ExitCode::from(2));
     };
     let junit: Vec<PathBuf> = invocations.into_iter().map(|inv| inv.junit).collect();
@@ -218,7 +218,7 @@ pub(crate) fn run_with_control(
             commit: given_commit(options).clone(),
             partial_run: recorded.clone(),
             rich_junit,
-            rich_stopped: stopped(&codes),
+            rich_stopped: ended.stopped,
             rich: groups.rich().iter().map(|&test| test.clone()).collect(),
             poor: groups.poor().iter().map(|&test| test.clone()).collect(),
         });
@@ -227,7 +227,7 @@ pub(crate) fn run_with_control(
     if let Some(path) = &options.history_artifact {
         export_history_artifact(options, path, recorded);
     }
-    Ok(ExitCode::from(combined(codes)))
+    Ok(ExitCode::from(combined(ended.codes)))
 }
 
 /// A scratch directory for the run, removed when the first value is
@@ -242,23 +242,31 @@ fn scratch() -> anyhow::Result<(tempfile::TempDir, PathBuf)> {
     Ok((scratch, dir))
 }
 
-/// Run each invocation in order, and give their exit statuses, or `None`
+/// How the invocations of a job ended.
+struct Ended {
+    /// Their exit statuses, in order, as [`exit_code`] gives them.
+    codes: Vec<u8>,
+    /// Whether a signal ended one of them. Its code alone does not say so: a
+    /// process can exit with 137 by itself.
+    stopped: bool,
+}
+
+/// Run each invocation in order, and say how they ended, or give `None`
 /// once the backend refuses the run, having said why on stderr.
-fn execute_all(backend: &dyn Backend, invocations: &[Invocation]) -> Option<Vec<u8>> {
+fn execute_all(backend: &dyn Backend, invocations: &[Invocation]) -> Option<Ended> {
     let mut codes = Vec::new();
+    let mut stopped = false;
     for invocation in invocations {
-        codes.push(execute(invocation));
+        let status = execute(invocation);
+        // A process that exited has a code; one a signal ended has none.
+        stopped |= status.is_some_and(|status| status.code().is_none());
+        codes.push(status.map_or(1, exit_code));
         if let Some(why) = backend.refused(invocation) {
             eprintln!("greenshift: {why}; nothing was recorded");
             return None;
         }
     }
-    Some(codes)
-}
-
-/// Whether a signal ended one of the invocations with exit statuses `codes`.
-fn stopped(codes: &[u8]) -> bool {
-    codes.iter().any(|&code| code > 128)
+    Some(Ended { codes, stopped })
 }
 
 /// Write the plan and the rich group's results to `to`, for the poor job.
@@ -317,7 +325,7 @@ fn run_poor(backend: &dyn Backend, options: &RunOptions, from: &Path) -> anyhow:
     } else {
         backend.invocations(Class::Poor, &poor, &dir)?
     };
-    let Some(codes) = execute_all(backend, &invocations) else {
+    let Some(ended) = execute_all(backend, &invocations) else {
         return Ok(ExitCode::from(2));
     };
     let ran: Vec<PathBuf> = invocations.into_iter().map(|inv| inv.junit).collect();
@@ -329,18 +337,18 @@ fn run_poor(backend: &dyn Backend, options: &RunOptions, from: &Path) -> anyhow:
         eprintln!("greenshift: no tests to run, so nothing to record");
         None
     } else {
+        // Asked first, so that it says what is missing whatever else is wrong.
+        let lacking = lacks_results(backend, &handed, &junit);
         let part = Part::Both {
             partial_run: handed.partial_run.as_deref(),
-            incomplete: handed.rich_stopped
-                || stopped(&codes)
-                || lacks_results(backend, &handed, &junit),
+            incomplete: lacking || handed.rich_stopped || ended.stopped,
         };
         record(options, backend.name(), &junit, part)
     };
     if let Some(path) = &options.history_artifact {
         export_history_artifact(options, path, recorded);
     }
-    Ok(ExitCode::from(combined(codes)))
+    Ok(ExitCode::from(combined(ended.codes)))
 }
 
 /// Whether a test planned in `handed` has no result in the files `junit`
@@ -397,9 +405,9 @@ pub fn planned_groups<'g, 't>(
 }
 
 /// Write the invocation's setup files and run it, its output going to
-/// greenshift's own, and return its exit status. One that cannot start
-/// is named on stderr and counts as exit status 1.
-fn execute(invocation: &Invocation) -> u8 {
+/// greenshift's own, and return how it ended. One that cannot start
+/// is named on stderr, and is `None`.
+fn execute(invocation: &Invocation) -> Option<ExitStatus> {
     let started = (|| -> anyhow::Result<ExitStatus> {
         for (path, content) in &invocation.setup {
             std::fs::write(path, content).with_context(|| Tainted::from(path.as_path()))?;
@@ -416,10 +424,10 @@ fn execute(invocation: &Invocation) -> u8 {
             })
     })();
     match started {
-        Ok(status) => exit_code(status),
+        Ok(status) => Some(status),
         Err(err) => {
             cli::show_error(&err);
-            1
+            None
         }
     }
 }

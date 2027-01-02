@@ -408,4 +408,7 @@ fn nextest_results_outside_the_group_are_told_from_what_else_it_reports() {
     assert!(!outside(case("@setup-script:prepare", "prepare", Passed)));
     // How nextest writes the second test's name.
     assert!(!outside(case("two", "tabhere", Passed)));
+    // That excuses no other name of the suite, nor the name in another suite.
+    assert!(outside(case("two", "zeta", Passed)));
+    assert!(outside(case("one", "tabhere", Passed)));
 }

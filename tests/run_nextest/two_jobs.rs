@@ -984,11 +984,11 @@ fn reported_setup_scripts_and_left_out_tests_are_not_results() {
 
 /// A `cargo` that runs the real one and, once a `nextest run` has written
 /// its JUnit, ends by a signal.
+/// The rich job, with `end` run by the test runner's own process once nextest
+/// has passed and written its report.
 #[cfg(unix)]
-#[test]
-fn a_rich_run_ended_by_a_signal_leaves_the_run_partial() {
+fn rich_job_ending(p: &Project, end: &str) -> Output {
     use std::os::unix::fs::PermissionsExt;
-    let p = Project::with_beta_rich();
     let bin = p.at("bin");
     std::fs::create_dir(&bin).unwrap();
     let path = std::env::var("PATH").unwrap();
@@ -996,12 +996,12 @@ fn a_rich_run_ended_by_a_signal_leaves_the_run_partial() {
         bin.join("cargo"),
         format!(
             "#!/bin/sh\nPATH='{path}'\ncargo \"$@\" || exit\n\
-             if [ \"$2\" = run ]; then kill -KILL $$; fi\n"
+             if [ \"$2\" = run ]; then {end}; fi\n"
         ),
     )
     .unwrap();
     std::fs::set_permissions(bin.join("cargo"), PermissionsExt::from_mode(0o755)).unwrap();
-    let rich = p.run_in_env(
+    p.run_in_env(
         &[
             "--commit",
             COMMIT,
@@ -1015,7 +1015,14 @@ fn a_rich_run_ended_by_a_signal_leaves_the_run_partial() {
             ("PATH", &format!("{}:{path}", utf8(&bin))),
             ("RAN", utf8(&p.at("ran"))),
         ],
-    );
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rich_run_ended_by_a_signal_leaves_the_run_partial() {
+    let p = Project::with_beta_rich();
+    let rich = rich_job_ending(&p, "kill -KILL $$");
     assert_eq!(rich.status.code(), Some(128 + 9), "{}", stderr(&rich));
     let xml = std::fs::read_to_string(p.handed().join("rich-1.xml")).unwrap();
     assert!(xml.contains("beta (b), c"), "{xml}");
@@ -1031,4 +1038,28 @@ fn a_rich_run_ended_by_a_signal_leaves_the_run_partial() {
     let runs = p.runs();
     assert_eq!(runs[2].results, every_test(&[]));
     assert!(runs[2].partial, "{}", stderr(&poor));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rich_run_that_exits_as_a_shell_reports_a_signal_was_not_ended_by_one() {
+    let p = Project::with_beta_rich();
+    let rich = rich_job_ending(&p, "exit 137");
+    assert_eq!(rich.status.code(), Some(137), "{}", stderr(&rich));
+    assert_eq!(p.plan()["rich_stopped"], false);
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    let runs = p.runs();
+    assert!(!runs[2].partial, "{}", stderr(&poor));
+}
+
+#[cfg(unix)]
+#[test]
+fn tests_without_a_result_are_named_when_a_signal_ended_the_rich_run_too() {
+    let p = Project::with_beta_rich();
+    rich_job_ending(&p, "kill -KILL $$");
+    move_test(&p, "alpha", "poor", "rich");
+    let poor = p.poor_job(&[]);
+    assert!(poor.status.success(), "{}", stderr(&poor));
+    partial_for_want_of(&p, &poor, 1, "run-me::one alpha");
 }
