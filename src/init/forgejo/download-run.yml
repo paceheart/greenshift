@@ -1,0 +1,7 @@
+      - name: Download SQLite data
+        id: artifact
+        continue-on-error: true
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-history
+          path: data

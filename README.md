@@ -910,15 +910,22 @@ jobs, so that a merge waits for the rich tests and not for the poor ones:
   none and passes. It fails when there is no split, as when `rich` failed
   before it ran a test. It checks out the tested commit by its hash and no push
   or merge cancels it, so it finishes after its branch is merged and deleted.
-- **`publish`** records both groups as one run. When `poor` recorded none
-  (cancelled, out of time, never started), it records the rich results alone,
-  as a partial run. Running `poor` again after that does not replace the run
-  already published; run all the jobs again to record a full one.
+- **`publish`** records both groups as one run, whether or not a test failed.
+  When `poor` uploaded no run (cancelled, out of time, never started), it
+  records the rich results alone, as a partial run. Running `poor` again does
+  not replace a partial run already published; run all the jobs again to record
+  a full one. When a run was uploaded but cannot be downloaded, `publish`
+  publishes nothing and fails: re-run it within a day, while the artifacts are
+  kept. On GitHub a publish that is waiting to start can be replaced by a newer
+  one, and its run is then lost; re-running that publish job within the same day
+  saves it.
 - **On Forgejo**, cancelling a run cancels its `publish` job too, so the rich
   results of a run cancelled by hand are lost. A push would cancel the whole run
   in the same way, so the workflow tells Forgejo not to: every push's `rich` job
   runs to its end, where on GitHub a newer push to a branch other than the
-  default one cancels it.
+  default one cancels it. When `rich` failed before it uploaded anything,
+  `publish` fails as well, as Forgejo answers a list of no artifacts with an
+  error.
 - **`--single-job`** writes one job, `test`, that runs every test, and the
   publisher. `init` then gives no advice on what to require.
 

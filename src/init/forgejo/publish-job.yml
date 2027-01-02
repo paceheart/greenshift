@@ -18,14 +18,7 @@
         shell: bash
         run: |
 @INSTALL@
-      - name: Download SQLite data
-        id: artifact
-        continue-on-error: true
-        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
-        with:
-          name: greenshift-history
-          path: data
-@RICH_RUN@
+@DOWNLOAD@
       - name: Validate, merge and publish
         id: save
         if: ${{ @HAS_RUN@ }}
@@ -61,5 +54,5 @@
         if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
         run: echo '::warning::⚠ History cache save failed; durable ref was published independently'
       - name: Report missing history artifact
-        if: ${{ !cancelled() && @NO_RUN@ }}
+        if: ${{ @NO_RUN@ }}
         run: echo '::warning::⚠ No history artifact available; keeping the canonical ref unchanged'

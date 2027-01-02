@@ -21,8 +21,9 @@
 # required one, and neither `poor` nor `publish`: a merge then waits only for
 # the rich tests. It still waits for any other required check, so a workflow of
 # the repository's own that runs the whole suite must stop being one. The
-# publisher records both groups as one run or, when `poor` recorded none,
-# cancelled say, the rich results alone as a partial run.
+# publisher records both groups as one run or, when `poor` uploaded none,
+# cancelled say, the rich results alone as a partial run. When an uploaded run
+# cannot be downloaded it publishes nothing and fails: re-run it.
 #
 # It runs on pushes to develop and trunk (from --branches), and by hand, not on
 # pull requests; add `pull_request` below to run it there too (pull requests
@@ -252,12 +253,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      # Without the split, the job fails here.
-      - name: Download the split
-        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
-        with:
-          name: greenshift-handoff
-          path: .greenshift/handoff
       - name: Install pinned greenshift release
         shell: bash
         run: |
@@ -323,6 +318,13 @@ jobs:
           key: greenshift-m2-${{ runner.os }}-jdk21-${{ hashFiles('app/project.clj') }}
           restore-keys: |
             greenshift-m2-${{ runner.os }}-jdk21-
+      # After the setup, which may clean ignored files, .greenshift/ among
+      # them. Without the split, the job fails here.
+      - name: Download the split
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
       - name: Run tests and export data
         working-directory: 'app'
         shell: bash
@@ -400,28 +402,53 @@ jobs:
           fi
           chmod +x "$bin.download"
           mv "$bin.download" "$bin"
+      # A runner kept between jobs may still have an earlier run's.
+      - name: Clear old data
+        shell: bash
+        run: rm -rf data
+      # By pattern, not by name: then an artifact that was never uploaded is no
+      # error, and one that was but cannot be read fails the job, so that a
+      # re-run can publish it. Whether the poor job passed says neither, and
+      # Forgejo passes on no output of a job that failed. With no artifact at all,
+      # not even the split, Forgejo answers 404, and the job fails too.
       - name: Download SQLite data
         id: artifact
-        continue-on-error: true
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
         with:
-          name: greenshift-history
+          pattern: greenshift-history
           path: data
-      # The poor job recorded no run: take the rich job's, a partial one.
+          merge-multiple: true
+      - name: Look for the run of both groups
+        id: both
+        shell: bash
+        run: |
+          if [[ -f data/publish.sqlite ]]; then
+            echo 'run=both' >> "$GITHUB_OUTPUT"
+          fi
+      # The poor job uploaded none: take the rich job's, a partial one.
       - name: Download the rich tests' data alone
-        id: rich
-        if: ${{ steps.artifact.outcome == 'failure' }}
-        continue-on-error: true
+        id: alone
+        if: ${{ steps.both.outputs.run == '' }}
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
         with:
-          name: greenshift-history-rich
+          pattern: greenshift-history-rich
           path: data
-      - name: Report a partial run
-        if: ${{ steps.rich.outcome == 'success' }}
-        run: echo '::warning::⚠ The poor tests recorded no run; publishing the rich results alone, as a partial run'
+          merge-multiple: true
+      - name: Look for the rich tests' run
+        id: rich
+        if: ${{ steps.both.outputs.run == '' }}
+        shell: bash
+        run: |
+          if [[ -f data/publish.sqlite ]]; then
+            echo '::warning::⚠ The poor job uploaded no run; publishing the rich results alone, as a partial run'
+            echo 'run=rich' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Report unreadable artifacts
+        if: ${{ failure() && (steps.artifact.outcome == 'failure' || steps.alone.outcome == 'failure') }}
+        run: echo '::error::Artifacts could not be listed or read, so nothing was published; if a test job uploaded a run, re-run this job while it is kept (one day)'
       - name: Validate, merge and publish
         id: save
-        if: ${{ steps.artifact.outcome == 'success' || steps.rich.outcome == 'success' }}
+        if: ${{ steps.both.outputs.run != '' || steps.rich.outputs.run != '' }}
         shell: bash
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
@@ -454,5 +481,5 @@ jobs:
         if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
         run: echo '::warning::⚠ History cache save failed; durable ref was published independently'
       - name: Report missing history artifact
-        if: ${{ !cancelled() && steps.rich.outcome == 'failure' }}
+        if: ${{ steps.both.outputs.run == '' && steps.rich.outputs.run == '' }}
         run: echo '::warning::⚠ No history artifact available; keeping the canonical ref unchanged'

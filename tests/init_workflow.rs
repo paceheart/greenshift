@@ -113,17 +113,12 @@ fn assert_publisher_separation(workflow: &Value) {
     assert!(save["if"]
         .as_str()
         .unwrap()
-        .contains("steps.artifact.outcome == 'success'"));
+        .contains("steps.both.outputs.run != ''"));
     assert!(save["run"]
         .as_str()
         .unwrap()
         .contains("--default-branch \"$DEFAULT_BRANCH\""));
-    for (job, id) in [
-        ("rich", "cache"),
-        ("publish", "artifact"),
-        ("publish", "rich"),
-        ("publish", "cache"),
-    ] {
+    for (job, id) in [("rich", "cache"), ("publish", "cache")] {
         let step = steps(workflow, job)
             .iter()
             .find(|step| step["id"] == id)

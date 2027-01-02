@@ -241,8 +241,8 @@ pub struct Common<'a> {
     pub single_job: bool,
 }
 
-/// A forge's job templates, and the steps only the workflow with a rich and
-/// a poor job has.
+/// A forge's job templates, and the steps that differ between a workflow with
+/// one test job and one with a rich and a poor job.
 struct JobTemplates {
     /// The job that plans: `test`, or `rich`.
     test: &'static str,
@@ -250,8 +250,10 @@ struct JobTemplates {
     publish: &'static str,
     /// The rich job's step that uploads the split.
     hand_on: &'static str,
-    /// The publish job's steps that take the rich job's run.
-    rich_run: &'static str,
+    /// The publish job's step that takes the one test job's run.
+    download_run: &'static str,
+    /// Its steps that take the poor job's run, or else the rich job's.
+    download_either_run: &'static str,
 }
 
 impl JobTemplates {
@@ -262,14 +264,16 @@ impl JobTemplates {
                 poor: include_str!("github/poor-job.yml"),
                 publish: include_str!("github/publish-job.yml"),
                 hand_on: include_str!("github/hand-on.yml"),
-                rich_run: include_str!("github/rich-run.yml"),
+                download_run: include_str!("github/download-run.yml"),
+                download_either_run: include_str!("github/download-either-run.yml"),
             },
             Forge::Forgejo => JobTemplates {
                 test: include_str!("forgejo/test-job.yml"),
                 poor: include_str!("forgejo/poor-job.yml"),
                 publish: include_str!("forgejo/publish-job.yml"),
                 hand_on: include_str!("forgejo/hand-on.yml"),
-                rich_run: include_str!("forgejo/rich-run.yml"),
+                download_run: include_str!("forgejo/download-run.yml"),
+                download_either_run: include_str!("forgejo/download-either-run.yml"),
             },
         }
     }
@@ -296,9 +300,12 @@ impl Common<'_> {
                 of.publish,
                 &[
                     ("@AFTER_TESTS@\n", &after),
-                    ("@RICH_RUN@\n", ""),
+                    ("@DOWNLOAD@\n", of.download_run),
                     ("@HAS_RUN@", "steps.artifact.outcome == 'success'"),
-                    ("@NO_RUN@", "steps.artifact.outcome == 'failure'"),
+                    (
+                        "@NO_RUN@",
+                        "!cancelled() && steps.artifact.outcome == 'failure'",
+                    ),
                 ],
             );
             return format!("{test}\n{publish}");
@@ -322,12 +329,15 @@ impl Common<'_> {
             of.publish,
             &[
                 ("@AFTER_TESTS@\n", &after),
-                ("@RICH_RUN@\n", of.rich_run),
+                ("@DOWNLOAD@\n", of.download_either_run),
                 (
                     "@HAS_RUN@",
-                    "steps.artifact.outcome == 'success' || steps.rich.outcome == 'success'",
+                    "steps.both.outputs.run != '' || steps.rich.outputs.run != ''",
                 ),
-                ("@NO_RUN@", "steps.rich.outcome == 'failure'"),
+                (
+                    "@NO_RUN@",
+                    "steps.both.outputs.run == '' && steps.rich.outputs.run == ''",
+                ),
             ],
         );
         format!("{rich}\n{}\n{publish}", of.poor)
@@ -464,8 +474,9 @@ impl Common<'_> {
              neither `{POOR_JOB}` nor `publish`: a merge then waits only for the rich tests. It \
              still waits for any other required check, so a workflow of the repository's own \
              that runs the whole suite must stop being one. The publisher records both groups as \
-             one run or, when `{POOR_JOB}` recorded none, cancelled say, the rich results alone \
-             as a partial run.",
+             one run or, when `{POOR_JOB}` uploaded none, cancelled say, the rich results alone \
+             as a partial run. When an uploaded run cannot be downloaded it publishes nothing and \
+             fails: re-run it.",
             self.forge.check(RICH_JOB, "push")
         )
     }

@@ -19,14 +19,7 @@
         shell: bash
         run: |
 @INSTALL@
-      - name: Download SQLite data
-        id: artifact
-        continue-on-error: true
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: greenshift-history
-          path: data
-@RICH_RUN@
+@DOWNLOAD@
       - name: Validate, merge and publish
         id: save
         if: ${{ @HAS_RUN@ }}
@@ -62,5 +55,5 @@
         if: ${{ !cancelled() && steps.cache.outcome == 'failure' }}
         run: echo '::warning::⚠ History cache save failed; durable ref was published independently'
       - name: Report missing history artifact
-        if: ${{ !cancelled() && @NO_RUN@ }}
+        if: ${{ @NO_RUN@ }}
         run: echo '::warning::⚠ No history artifact available; keeping the canonical ref unchanged'

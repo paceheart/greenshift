@@ -321,8 +321,11 @@ passes), and a Forgejo variant that states the capability gate below instead
 of claiming isolation; `greenshift init lein` generates the same jobs.
 Where the reference has one test job, they have two, `rich` and `poor`, unless
 `--single-job` is given: `rich` plans and hands the split on, `poor` runs the
-rest of it, and the publisher takes the run `poor` recorded, or `rich`'s partial
-one when there is none.
+rest of it, and the publisher takes the run `poor` uploaded, or `rich`'s partial
+one when `poor` uploaded none. It tells the two apart by the run's artifacts,
+not by how `poor` ended: one that failed a test has a run to publish. An
+artifact that is there but cannot be read fails the publisher, which publishes
+nothing: after a partial run, the full one with its history id is refused.
 Both run on pushes and by hand, not on pull requests: pushes to the default
 branch, or to the branches the repository's own test workflows filter their
 pushes to, or that `--branches` names.

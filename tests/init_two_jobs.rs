@@ -291,49 +291,260 @@ fn the_publish_job_runs_when_poor_was_cancelled_but_not_when_rich_was() {
     }
 }
 
-#[test]
-fn the_publish_job_takes_the_rich_run_alone_only_when_poor_recorded_none() {
-    for Written { of, workflow, .. } in written(&[]) {
-        let named = |job: &str, name: &str| {
-            let step = step(&workflow, job, name);
-            step["with"]["name"].as_str().unwrap().to_owned()
+/// The artifact the step of `job` that uploads its run names.
+fn run_artifact<'w>(workflow: &'w Value, job: &str) -> &'w str {
+    step(workflow, job, "Upload SQLite data only")["with"]["name"]
+        .as_str()
+        .unwrap()
+}
+
+/// The steps of a job that have run so far, for the next one's `if`.
+#[derive(Default)]
+struct Progress {
+    failed: bool,
+    /// What each `if` may name, and whether it holds.
+    facts: Vec<(String, bool)>,
+}
+
+impl Progress {
+    /// At the start of `job`: no step with an id has run.
+    fn of(job: &Value) -> Progress {
+        let mut progress = Progress::default();
+        for step in job["steps"].as_array().unwrap() {
+            if let Some(id) = step["id"].as_str() {
+                progress.ended(id, "skipped", "");
+            }
+        }
+        progress
+    }
+
+    /// Say how the step `id` ended, and what it wrote to `$GITHUB_OUTPUT`.
+    fn ended(&mut self, id: &str, outcome: &str, output: &str) {
+        let of = format!("steps.{id}.");
+        self.facts.retain(|(fact, _)| !fact.starts_with(&of));
+        for other in ["success", "failure"] {
+            self.facts
+                .push((format!("{of}outcome == '{other}'"), outcome == other));
+        }
+        for key in ["run", "key"] {
+            let set = output
+                .lines()
+                .any(|line| line.starts_with(&format!("{key}=")));
+            self.facts.push((format!("{of}outputs.{key} == ''"), !set));
+            self.facts.push((format!("{of}outputs.{key} != ''"), set));
+        }
+    }
+
+    /// Whether `step` runs next: with no status function in its `if`, only
+    /// while no step has failed the job.
+    fn runs(&self, step: &Value) -> bool {
+        let Some(condition) = step["if"].as_str() else {
+            return !self.failed;
         };
-        let both = named("poor", "Upload SQLite data only");
-        let rich = named("rich", "Upload SQLite data only");
+        let mut facts = vec![
+            ("failure()", self.failed),
+            ("success()", !self.failed),
+            ("cancelled()", false),
+            ("always()", true),
+        ];
+        let asks = facts.iter().any(|(status, _)| condition.contains(status));
+        facts.extend(self.facts.iter().map(|(fact, is)| (fact.as_str(), *is)));
+        (asks || !self.failed) && holds(&step["if"], &facts)
+    }
+}
+
+/// An artifact of a run, by its name, and whether it can be downloaded.
+type Artifact<'a> = (&'a str, bool);
+
+/// What the publish job did.
+struct Published {
+    /// The name of the artifact whose run it published, if it did.
+    run: Option<String>,
+    failed: bool,
+    /// What its `run` steps printed.
+    said: String,
+}
+
+/// Run the publish job with `artifacts` in the run, on a runner that still has
+/// the data of an earlier one. Its downloads do what the pinned actions do: by
+/// name, an artifact that is not there is an error; by pattern it is none, but
+/// that on Forgejo a run with no artifact at all cannot be listed.
+fn publish(workflow: &Value, forge: &str, artifacts: &[Artifact]) -> Published {
+    let job = &workflow["jobs"]["publish"];
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data/publish.sqlite");
+    std::fs::create_dir(data.parent().unwrap()).unwrap();
+    std::fs::write(&data, "an earlier run").unwrap();
+    let mut progress = Progress::of(job);
+    let mut published = Published {
+        run: None,
+        failed: false,
+        said: String::new(),
+    };
+    for step in job["steps"].as_array().unwrap() {
+        if !progress.runs(step) {
+            continue;
+        }
+        let (mut ok, mut output) = (true, String::new());
+        let uses = step["uses"].as_str().unwrap_or("");
+        if uses.contains("/download-artifact@") {
+            let with = &step["with"];
+            let by_name = with["name"].as_str();
+            let wanted = by_name.or(with["pattern"].as_str()).unwrap();
+            match artifacts.iter().find(|(name, _)| *name == wanted) {
+                Some((name, true)) => {
+                    let to = dir.path().join(with["path"].as_str().unwrap());
+                    assert!(by_name.is_some() || with["merge-multiple"] == true);
+                    std::fs::create_dir_all(&to).unwrap();
+                    std::fs::write(to.join("publish.sqlite"), name).unwrap();
+                }
+                Some((_, false)) => ok = false,
+                None => ok = by_name.is_none() && !(forge == "forgejo" && artifacts.is_empty()),
+            }
+        } else if step["id"] == "save" {
+            published.run = Some(std::fs::read_to_string(&data).unwrap());
+        } else if step["name"] != "Install pinned greenshift release" && uses.is_empty() {
+            let to = dir.path().join("output");
+            std::fs::write(&to, "").unwrap();
+            let ran = std::process::Command::new("bash")
+                .args(["--noprofile", "--norc", "-eo", "pipefail", "-c"])
+                .arg(step["run"].as_str().unwrap())
+                .current_dir(dir.path())
+                .env("GITHUB_OUTPUT", &to)
+                .output()
+                .unwrap();
+            ok = ran.status.success();
+            published
+                .said
+                .push_str(&String::from_utf8(ran.stdout).unwrap());
+            output = std::fs::read_to_string(&to).unwrap();
+        }
+        if let Some(id) = step["id"].as_str() {
+            progress.ended(id, if ok { "success" } else { "failure" }, &output);
+        }
+        progress.failed |= !ok && step["continue-on-error"] != true;
+    }
+    published.failed = progress.failed;
+    published
+}
+
+/// Whether `job` uploads its run when its test step fails.
+fn uploads_after_a_failed_test(workflow: &Value, job: &str) -> bool {
+    let job = &workflow["jobs"][job];
+    let mut progress = Progress::of(job);
+    for step in job["steps"].as_array().unwrap() {
+        if step["name"] == "Upload SQLite data only" {
+            return progress.runs(step);
+        }
+        progress.failed |= step["name"] == TEST_STEP;
+    }
+    panic!("no upload step")
+}
+
+const PARTIAL: &str =
+    "::warning::⚠ The poor job uploaded no run; publishing the rich results alone";
+const NONE: &str = "::warning::⚠ No history artifact available";
+const UNREADABLE: &str = "::error::Artifacts could not be listed or read, so nothing was published";
+
+/// Assert that `published` published the run of `run`, and failed or not, and
+/// printed `said` of the three messages and neither other.
+fn assert_published(published: &Published, run: Option<&str>, said: Option<&str>, of: &str) {
+    assert_eq!(published.run.as_deref(), run, "{of}");
+    assert_eq!(published.failed, said == Some(UNREADABLE), "{of}");
+    for message in [PARTIAL, NONE, UNREADABLE] {
+        assert_eq!(
+            published.said.contains(message),
+            said == Some(message),
+            "{of}: {}",
+            published.said
+        );
+    }
+}
+
+#[test]
+fn a_poor_run_that_was_uploaded_and_can_be_read_is_the_one_published() {
+    for Written {
+        of,
+        forge,
+        workflow,
+        ..
+    } in written(&[])
+    {
+        let (both, rich) = (
+            run_artifact(&workflow, "poor"),
+            run_artifact(&workflow, "rich"),
+        );
         assert_ne!(both, rich, "{of}: a name can be uploaded once");
-        assert_eq!(named("publish", "Download SQLite data"), both, "{of}");
-        let alone = "Download the rich tests' data alone";
-        assert_eq!(named("publish", alone), rich, "{of}");
-        // Both go where the publish step reads.
-        for name in ["Download SQLite data", alone] {
-            assert_eq!(
-                step(&workflow, "publish", name)["with"]["path"],
-                "data",
-                "{of}"
-            );
-        }
-        // How each download ended, and which steps then run.
-        let publish = "Validate, merge and publish";
-        let partial = "Report a partial run";
-        let missing = "Report missing history artifact";
-        for (artifact, rich, run) in [
-            ("success", "skipped", &[publish][..]),
-            ("failure", "success", &[alone, partial, publish]),
-            ("failure", "failure", &[alone, missing]),
-        ] {
-            let facts = [
-                ("cancelled()", false),
-                ("steps.artifact.outcome == 'success'", artifact == "success"),
-                ("steps.artifact.outcome == 'failure'", artifact == "failure"),
-                ("steps.rich.outcome == 'success'", rich == "success"),
-                ("steps.rich.outcome == 'failure'", rich == "failure"),
+        for rich_readable in [true, false] {
+            let artifacts = [
+                ("greenshift-handoff", true),
+                (rich, rich_readable),
+                (both, true),
             ];
-            let ran: Vec<&str> = [alone, partial, publish, missing]
-                .into_iter()
-                .filter(|name| holds(&step(&workflow, "publish", name)["if"], &facts))
-                .collect();
-            assert_eq!(ran, run, "{of}: {artifact}, {rich}");
+            let published = publish(&workflow, forge, &artifacts);
+            assert_published(&published, Some(both), None, &of);
         }
+    }
+}
+
+#[test]
+fn a_failed_poor_jobs_run_that_cannot_be_read_fails_the_publish_job_which_can_run_again() {
+    for Written {
+        of,
+        forge,
+        workflow,
+        ..
+    } in written(&[])
+    {
+        // A poor test failed: the job fails, and its run is there all the same.
+        assert!(uploads_after_a_failed_test(&workflow, "poor"), "{of}");
+        // No `if` of a step asks how the poor job ended: `holds` refuses a
+        // term it is not given, and is given none of `needs`.
+        let (both, rich) = (
+            run_artifact(&workflow, "poor"),
+            run_artifact(&workflow, "rich"),
+        );
+        let handoff = ("greenshift-handoff", true);
+        let first = publish(&workflow, forge, &[handoff, (rich, true), (both, false)]);
+        assert_published(&first, None, Some(UNREADABLE), &of);
+        let again = publish(&workflow, forge, &[handoff, (rich, true), (both, true)]);
+        assert_published(&again, Some(both), None, &of);
+    }
+}
+
+#[test]
+fn with_no_poor_run_uploaded_the_rich_run_is_published_alone_or_fails_when_it_cannot_be_read() {
+    for Written {
+        of,
+        forge,
+        workflow,
+        ..
+    } in written(&[])
+    {
+        let rich = run_artifact(&workflow, "rich");
+        let handoff = ("greenshift-handoff", true);
+        let alone = publish(&workflow, forge, &[handoff, (rich, true)]);
+        assert_published(&alone, Some(rich), Some(PARTIAL), &of);
+        let unreadable = publish(&workflow, forge, &[handoff, (rich, false)]);
+        assert_published(&unreadable, None, Some(UNREADABLE), &of);
+    }
+}
+
+#[test]
+fn with_no_run_uploaded_the_publish_job_publishes_nothing_and_says_so() {
+    for Written {
+        of,
+        forge,
+        workflow,
+        ..
+    } in written(&[])
+    {
+        let none = publish(&workflow, forge, &[("greenshift-handoff", true)]);
+        assert_published(&none, None, Some(NONE), &of);
+        // With no artifact at all, Forgejo's list is an error like any other.
+        let said = if forge == "forgejo" { UNREADABLE } else { NONE };
+        let none = publish(&workflow, forge, &[]);
+        assert_published(&none, None, Some(said), &of);
     }
 }
 
@@ -359,12 +570,21 @@ impl Machine {
         for name in ["bin", "runner-temp", "rich", "poor"] {
             std::fs::create_dir(at(name)).unwrap();
         }
-        let git = std::process::Command::new("git")
-            .args(["init", "--quiet", "--bare"])
-            .arg(at("remote.git"))
-            .status()
-            .unwrap();
-        assert!(git.success());
+        for (repository, args) in [
+            ("remote.git", &["init", "--quiet", "--bare"][..]),
+            ("rich", &["init", "--quiet"]),
+            ("poor", &["init", "--quiet"]),
+        ] {
+            let git = std::process::Command::new("git")
+                .args(args)
+                .arg(at(repository))
+                .status()
+                .unwrap();
+            assert!(git.success());
+        }
+        for job in ["rich", "poor"] {
+            std::fs::write(at(job).join(".gitignore"), ".greenshift/\n").unwrap();
+        }
         std::os::unix::fs::symlink(
             assert_cmd::cargo::cargo_bin("greenshift"),
             at("runner-temp/greenshift"),
@@ -432,8 +652,33 @@ impl Machine {
         Machine { dir }
     }
 
-    /// Run the test step of `job` in its own workspace, as the forge runs it.
+    /// Run the steps of `job` that touch its workspace, in their order, and
+    /// give what the test step did.
     fn run(&self, workflow: &Value, job: &str) -> std::process::Output {
+        let workspace = self.dir.path().join(job);
+        let mut tested = None;
+        for step in workflow["jobs"][job]["steps"].as_array().unwrap() {
+            match step["name"].as_str().unwrap_or("") {
+                "Restore fast copy" => {
+                    let cache = workspace.join(step["with"]["path"].as_str().unwrap());
+                    std::fs::create_dir_all(&cache).unwrap();
+                    std::fs::write(cache.join("copy"), "").unwrap();
+                }
+                "Set up the project" => {
+                    let setup = self.bash(step, job);
+                    let said = String::from_utf8_lossy(&setup.stderr);
+                    assert!(setup.status.success(), "{job}: {said}");
+                }
+                "Download the split" => self.hand_on(workflow, step),
+                TEST_STEP => tested = Some(self.bash(step, job)),
+                _ => {}
+            }
+        }
+        tested.expect("a test step")
+    }
+
+    /// Run the script of `step` in the workspace of `job`, as the forge runs it.
+    fn bash(&self, step: &Value, job: &str) -> std::process::Output {
         let at = |name: &str| self.dir.path().join(name);
         let path = format!(
             "{}:{}",
@@ -445,7 +690,7 @@ impl Machine {
             cmd.env_remove(name);
         }
         cmd.args(["--noprofile", "--norc", "-eo", "pipefail", "-c"])
-            .arg(step(workflow, job, TEST_STEP)["run"].as_str().unwrap())
+            .arg(step["run"].as_str().unwrap())
             .current_dir(at(job))
             .env_remove("NEXTEST_PROFILE")
             .env("PATH", path)
@@ -458,11 +703,10 @@ impl Machine {
             .unwrap()
     }
 
-    /// Carry what the rich job's step uploads to where the poor job's
-    /// downloads it.
-    fn hand_on(&self, workflow: &Value) {
+    /// Carry what the rich job's step uploads to where `taken`, the poor
+    /// job's, downloads it.
+    fn hand_on(&self, workflow: &Value, taken: &Value) {
         let given = step(workflow, "rich", "Upload the split for the poor job");
-        let taken = step(workflow, "poor", "Download the split");
         let from = self
             .dir
             .path()
@@ -514,41 +758,65 @@ impl Machine {
     }
 }
 
+/// A setup that cleans what git ignores, `.greenshift/` too.
+const CLEAN: &str = "git clean -ffdX --quiet";
+
 #[cfg(unix)]
 #[test]
 fn with_no_history_the_poor_job_runs_no_test_and_passes_also_when_rich_failed() {
-    for written in written(&[]) {
-        // The stand-in is a cargo; lein's steps differ only in the backend.
-        if written.backend != "nextest" {
-            continue;
-        }
-        let (of, workflow) = (&written.of, &written.workflow);
-        for fails in [false, true] {
-            let machine = Machine::new(fails);
-            let rich = machine.run(workflow, "rich");
-            let said = String::from_utf8_lossy(&rich.stderr);
-            assert_eq!(rich.status.success(), !fails, "{of}: {said}");
-            assert!(said.contains("no durable history"), "{of}: {said}");
-            assert_eq!(machine.calls(), ["list", "run"], "{of}");
-            let partial = machine.uploaded(workflow, "rich");
-            assert_eq!(partial.len(), 1, "{of}");
-            let (id, is_partial, results) = &partial[0];
-            assert!(*is_partial, "{of}");
-            assert_eq!(*results, 2, "{of}: every test is rich");
+    for setup in [None, Some(CLEAN)] {
+        let args: Vec<&str> = setup.iter().flat_map(|cmd| ["--setup", *cmd]).collect();
+        for written in written(&args) {
+            // The stand-in is a cargo; lein's steps differ only in the backend.
+            if written.backend != "nextest" {
+                continue;
+            }
+            let workflow = &written.workflow;
+            for fails in [false, true] {
+                let of = format!("{}, setup={setup:?}, fails={fails}", written.of);
+                let machine = Machine::new(fails);
+                let rich = machine.run(workflow, "rich");
+                let said = String::from_utf8_lossy(&rich.stderr);
+                assert_eq!(rich.status.success(), !fails, "{of}: {said}");
+                assert!(said.contains("no durable history"), "{of}: {said}");
+                assert_eq!(machine.calls(), ["list", "run"], "{of}");
+                // The setup took the restored cache, which the run does not need.
+                let cache = machine.dir.path().join("rich/.greenshift/cache/copy");
+                assert_eq!(cache.exists(), setup.is_none(), "{of}");
+                let partial = machine.uploaded(workflow, "rich");
+                assert_eq!(partial.len(), 1, "{of}");
+                let (id, is_partial, results) = &partial[0];
+                assert!(*is_partial, "{of}");
+                assert_eq!(*results, 2, "{of}: every test is rich");
 
-            machine.hand_on(workflow);
-            let poor = machine.run(workflow, "poor");
-            let said = String::from_utf8_lossy(&poor.stderr);
-            assert!(poor.status.success(), "{of} fails={fails}: {said}");
-            assert!(said.contains("no poor tests to run"), "{of}: {said}");
-            // It listed the tests again, and ran none.
-            assert_eq!(machine.calls(), ["list", "run", "list"], "{of}");
-            assert_eq!(
-                machine.uploaded(workflow, "poor"),
-                [(id.clone(), false, 2)],
-                "{of}: both groups are one full run"
-            );
+                let poor = machine.run(workflow, "poor");
+                let said = String::from_utf8_lossy(&poor.stderr);
+                assert!(poor.status.success(), "{of}: {said}");
+                assert!(said.contains("no poor tests to run"), "{of}: {said}");
+                // It listed the tests again, and ran none.
+                assert_eq!(machine.calls(), ["list", "run", "list"], "{of}");
+                assert_eq!(
+                    machine.uploaded(workflow, "poor"),
+                    [(id.clone(), false, 2)],
+                    "{of}: both groups are one full run"
+                );
+            }
         }
+    }
+}
+
+#[test]
+fn nothing_of_the_projects_runs_between_the_split_and_the_tests() {
+    for Written { of, workflow, .. } in written(&["--setup", CLEAN]) {
+        let names: Vec<&str> = workflow["jobs"]["poor"]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|step| step["name"].as_str().unwrap_or(""))
+            .collect();
+        let split = names.iter().position(|n| *n == "Download the split");
+        let tests = names.iter().position(|n| *n == TEST_STEP);
+        assert_eq!(split.unwrap() + 1, tests.unwrap(), "{of}: {names:?}");
     }
 }
 

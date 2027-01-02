@@ -11,17 +11,18 @@
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      # Without the split, the job fails here.
-      - name: Download the split
-        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
-        with:
-          name: greenshift-handoff
-          path: .greenshift/handoff
       - name: Install pinned greenshift release
         shell: bash
         run: |
 @INSTALL@
 @TOOLCHAIN@
+      # After the setup, which may clean ignored files, .greenshift/ among
+      # them. Without the split, the job fails here.
+      - name: Download the split
+        uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
+        with:
+          name: greenshift-handoff
+          path: .greenshift/handoff
       - name: Run tests and export data
 @WORKING_DIRECTORY@
         shell: bash
