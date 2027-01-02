@@ -182,25 +182,6 @@ fn the_poor_job_runs_once_rich_has_passed_or_failed_and_not_when_it_was_cancelle
 }
 
 #[test]
-fn a_failed_rich_job_still_uploads_its_run_and_the_split() {
-    for Written { of, workflow, .. } in written(&[]) {
-        for name in [
-            "Upload SQLite data only",
-            "Upload the split for the poor job",
-        ] {
-            let upload = step(&workflow, "rich", name);
-            // `!cancelled()` holds after a failed step, unlike no `if`.
-            assert!(
-                holds(&upload["if"], &[("cancelled()", false)]),
-                "{of}: {name}"
-            );
-            // And an upload that fails does not fail the required check.
-            assert_eq!(upload["continue-on-error"], true, "{of}: {name}");
-        }
-    }
-}
-
-#[test]
 fn the_poor_job_takes_the_split_the_rich_job_hands_on_and_reads_no_history() {
     for Written {
         of,
@@ -326,6 +307,9 @@ impl Progress {
             self.facts
                 .push((format!("{of}outcome == '{other}'"), outcome == other));
         }
+        let cleared = output.lines().any(|line| line == "cleared=true");
+        self.facts
+            .push((format!("{of}outputs.cleared == 'true'"), cleared));
         for key in ["run", "key"] {
             let set = output
                 .lines()
@@ -353,8 +337,17 @@ impl Progress {
     }
 }
 
-/// An artifact of a run, by its name, and whether it can be downloaded.
-type Artifact<'a> = (&'a str, bool);
+/// What a download of an artifact comes to.
+#[derive(Clone, Copy, PartialEq)]
+enum Download {
+    Works,
+    Fails,
+    /// The server never answers: only a step timeout ends it, as a failure.
+    Hangs,
+}
+
+/// An artifact of a run, by its name.
+type Artifact<'a> = (&'a str, Download);
 
 /// What the publish job did.
 struct Published {
@@ -363,6 +356,8 @@ struct Published {
     failed: bool,
     /// What its `run` steps printed.
     said: String,
+    /// The names of the steps that ran.
+    ran: Vec<String>,
 }
 
 /// Run the publish job with `artifacts` in the run, on a runner that still has
@@ -380,11 +375,15 @@ fn publish(workflow: &Value, forge: &str, artifacts: &[Artifact]) -> Published {
         run: None,
         failed: false,
         said: String::new(),
+        ran: Vec::new(),
     };
     for step in job["steps"].as_array().unwrap() {
         if !progress.runs(step) {
             continue;
         }
+        published
+            .ran
+            .push(step["name"].as_str().unwrap().to_owned());
         let (mut ok, mut output) = (true, String::new());
         let uses = step["uses"].as_str().unwrap_or("");
         if uses.contains("/download-artifact@") {
@@ -392,13 +391,18 @@ fn publish(workflow: &Value, forge: &str, artifacts: &[Artifact]) -> Published {
             let by_name = with["name"].as_str();
             let wanted = by_name.or(with["pattern"].as_str()).unwrap();
             match artifacts.iter().find(|(name, _)| *name == wanted) {
-                Some((name, true)) => {
+                Some((name, Download::Works)) => {
                     let to = dir.path().join(with["path"].as_str().unwrap());
                     assert!(by_name.is_some() || with["merge-multiple"] == true);
                     std::fs::create_dir_all(&to).unwrap();
                     std::fs::write(to.join("publish.sqlite"), name).unwrap();
                 }
-                Some((_, false)) => ok = false,
+                Some((_, Download::Fails)) => ok = false,
+                Some((_, Download::Hangs)) => {
+                    let minutes = step["timeout-minutes"].as_i64();
+                    assert_eq!(minutes, Some(10), "{}: holds the job", step["name"]);
+                    ok = false;
+                }
                 None => ok = by_name.is_none() && !(forge == "forgejo" && artifacts.is_empty()),
             }
         } else if step["id"] == "save" {
@@ -428,17 +432,260 @@ fn publish(workflow: &Value, forge: &str, artifacts: &[Artifact]) -> Published {
     published
 }
 
-/// Whether `job` uploads its run when its test step fails.
-fn uploads_after_a_failed_test(workflow: &Value, job: &str) -> bool {
+/// How a job that runs tests goes wrong.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fault {
+    /// The checkout fails, so the tests never start.
+    Checkout,
+    /// An earlier job's output cannot be removed.
+    Removal,
+    /// greenshift ends before it writes anything.
+    BeforeWriting,
+    /// A test fails: greenshift writes what it should, and exits with 100.
+    FailedTest,
+}
+
+/// What a job that runs tests did.
+struct Tested {
+    /// Each uploaded file: its artifact, its name and what it holds.
+    uploaded: Vec<(String, String, String)>,
+    /// The files of the split greenshift was given, if it was.
+    split: Option<Vec<String>>,
+}
+
+/// The stand-in greenshift of [`run_tests`]. Like the real one, it refuses an
+/// output path that is occupied.
+const WRITER: &str = r#"#!/usr/bin/env bash
+[[ $FAULT == BeforeWriting ]] && exit 2
+while [[ $# -gt 0 ]]; do
+  case $1 in
+    --history-artifact) [[ ! -e $2 ]] || exit 2; echo new > "$2" ;;
+    --rich-to) [[ -z $(ls -A "$2" 2>/dev/null) ]] || exit 2
+      mkdir -p "$2"; echo new > "$2/plan.json" ;;
+    --poor-from) ls "$2" > "$SPLIT" ;;
+  esac
+  shift
+done
+exit 100
+"#;
+
+/// Write `text` to `path` as a program.
+#[cfg(unix)]
+fn program(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The files of `dir`, by name, with what they hold, in order.
+#[cfg(unix)]
+fn files(dir: &Path) -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            (entry.file_name().into_string().unwrap(), text)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Run `job` with `fault`, on a runner that still has an earlier job's run and
+/// split: its steps in their order, each when its `if` holds, the scripts that
+/// touch those files in bash.
+#[cfg(unix)]
+fn run_tests(workflow: &Value, job: &str, fault: Fault) -> Tested {
     let job = &workflow["jobs"][job];
-    let mut progress = Progress::of(job);
-    for step in job["steps"].as_array().unwrap() {
-        if step["name"] == "Upload SQLite data only" {
-            return progress.runs(step);
-        }
-        progress.failed |= step["name"] == TEST_STEP;
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    for name in ["bin", "runner-temp", "work/.greenshift/handoff"] {
+        std::fs::create_dir_all(at(name)).unwrap();
     }
-    panic!("no upload step")
+    for name in ["publish.sqlite", "handoff/plan.json", "handoff/rich-9.xml"] {
+        std::fs::write(at("work/.greenshift").join(name), "old\n").unwrap();
+    }
+    program(&at("runner-temp/greenshift"), WRITER);
+    if fault == Fault::Removal {
+        program(&at("bin/rm"), "#!/bin/sh\nexit 1\n");
+    }
+    let path = format!(
+        "{}:{}",
+        at("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut progress = Progress::of(job);
+    let mut uploaded = Vec::new();
+    for step in job["steps"].as_array().unwrap() {
+        if !progress.runs(step) {
+            continue;
+        }
+        let (mut ok, mut output) = (true, String::new());
+        let uses = step["uses"].as_str().unwrap_or("");
+        let name = step["name"].as_str().unwrap_or("");
+        let with = |key: &str| step["with"][key].as_str().unwrap();
+        if uses.contains("/checkout@") {
+            ok = fault != Fault::Checkout;
+        } else if uses.contains("/upload-artifact@") {
+            let from = at("work").join(with("path"));
+            let found = if from.is_dir() {
+                files(&from)
+            } else if from.exists() {
+                let text = std::fs::read_to_string(&from).unwrap();
+                vec![(String::new(), text)]
+            } else {
+                Vec::new()
+            };
+            uploaded.extend(
+                found
+                    .into_iter()
+                    .map(|(file, text)| (with("name").to_owned(), file, text.trim().to_owned())),
+            );
+        } else if uses.contains("/download-artifact@") {
+            let to = at("work").join(with("path"));
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::write(to.join("plan.json"), "new\n").unwrap();
+        } else if name == TEST_STEP || (name == "Clear an old split" && fault != Fault::Removal) {
+            std::fs::write(at("output"), "").unwrap();
+            let ran = std::process::Command::new("bash")
+                .args(["--noprofile", "--norc", "-eo", "pipefail", "-c"])
+                .arg(step["run"].as_str().unwrap())
+                .current_dir(at("work"))
+                .env("PATH", &path)
+                .env("RUNNER_TEMP", at("runner-temp"))
+                .env("GITHUB_WORKSPACE", at("work"))
+                .env("GITHUB_OUTPUT", at("output"))
+                .env("GITHUB_SHA", "f".repeat(40))
+                .env("HISTORY_REMOTE", "https://forge.invalid/sprockets.git")
+                .env("FAULT", format!("{fault:?}"))
+                .env("SPLIT", at("split"))
+                .output()
+                .unwrap();
+            ok = ran.status.success();
+            output = std::fs::read_to_string(at("output")).unwrap();
+        }
+        if let Some(id) = step["id"].as_str() {
+            progress.ended(id, if ok { "success" } else { "failure" }, &output);
+        }
+        progress.failed |= !ok && step["continue-on-error"] != true;
+    }
+    assert!(progress.failed, "{fault:?} fails the job");
+    Tested {
+        uploaded,
+        split: std::fs::read_to_string(at("split"))
+            .ok()
+            .map(|names| names.lines().map(str::to_owned).collect()),
+    }
+}
+
+/// Each workflow with each of its jobs that run tests, the one job of
+/// `--single-job` too.
+fn testing_jobs() -> Vec<(Written, &'static str)> {
+    let two = ["rich", "poor"].into_iter().flat_map(|job| {
+        written(&[])
+            .into_iter()
+            .map(move |workflow| (workflow, job))
+    });
+    let one = written(&["--single-job"])
+        .into_iter()
+        .map(|workflow| (workflow, "test"));
+    two.chain(one).collect()
+}
+
+/// The artifacts `tested` uploaded, each of which can be downloaded.
+fn artifacts(tested: &Tested) -> Vec<Artifact<'_>> {
+    let mut names: Vec<&str> = tested.uploaded.iter().map(|(name, ..)| &**name).collect();
+    names.dedup();
+    names
+        .into_iter()
+        .map(|name| (name, Download::Works))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_run_is_not_uploaded_when_the_checkout_fails_and_the_rich_run_is_published() {
+    for (Written { of, workflow, .. }, job) in testing_jobs() {
+        let tested = run_tests(&workflow, job, Fault::Checkout);
+        assert!(tested.split.is_none(), "{of} {job}: no test ran");
+        assert!(tested.uploaded.is_empty(), "{of} {job}");
+    }
+    for Written {
+        of,
+        forge,
+        workflow,
+        ..
+    } in written(&[])
+    {
+        let rich = run_tests(&workflow, "rich", Fault::FailedTest);
+        let poor = run_tests(&workflow, "poor", Fault::Checkout);
+        let there = [artifacts(&rich), artifacts(&poor)].concat();
+        let published = publish(&workflow, forge, &there);
+        let rich = run_artifact(&workflow, "rich");
+        assert_published(&published, Some(rich), Some(PARTIAL), &of);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_run_is_not_uploaded_when_the_tests_start_and_fail_before_writing() {
+    for (Written { of, workflow, .. }, job) in testing_jobs() {
+        // Also when what is there cannot be removed.
+        for fault in [Fault::BeforeWriting, Fault::Removal] {
+            let tested = run_tests(&workflow, job, fault);
+            assert!(tested.uploaded.is_empty(), "{of} {job}: {fault:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_tests_own_run_is_uploaded_in_place_of_an_old_one() {
+    for (Written { of, workflow, .. }, job) in testing_jobs() {
+        let tested = run_tests(&workflow, job, Fault::FailedTest);
+        let run = (
+            run_artifact(&workflow, job).to_owned(),
+            String::new(),
+            "new".to_owned(),
+        );
+        assert!(
+            tested.uploaded.contains(&run),
+            "{of} {job}: {:?}",
+            tested.uploaded
+        );
+        assert!(
+            tested.uploaded.iter().all(|(.., text)| text == "new"),
+            "{of} {job}: {:?}",
+            tested.uploaded
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_split_is_never_handed_on_nor_mixed_with_the_one_downloaded() {
+    for Written { of, workflow, .. } in written(&[]) {
+        let split = step(&workflow, "rich", "Upload the split for the poor job");
+        let split = split["with"]["name"].as_str().unwrap();
+        for (fault, handed) in [
+            (Fault::Checkout, &[][..]),
+            (Fault::Removal, &[]),
+            (Fault::BeforeWriting, &[]),
+            (Fault::FailedTest, &[("plan.json", "new")]),
+        ] {
+            let rich = run_tests(&workflow, "rich", fault);
+            let files: Vec<(&str, &str)> = rich
+                .uploaded
+                .iter()
+                .filter(|(artifact, ..)| artifact == split)
+                .map(|(_, file, text)| (&**file, &**text))
+                .collect();
+            assert_eq!(files, handed, "{of}: {fault:?}");
+        }
+        let poor = run_tests(&workflow, "poor", Fault::FailedTest);
+        assert_eq!(poor.split.unwrap(), ["plan.json"], "{of}");
+    }
 }
 
 const PARTIAL: &str =
@@ -475,11 +722,11 @@ fn a_poor_run_that_was_uploaded_and_can_be_read_is_the_one_published() {
             run_artifact(&workflow, "rich"),
         );
         assert_ne!(both, rich, "{of}: a name can be uploaded once");
-        for rich_readable in [true, false] {
+        for rich_download in [Download::Works, Download::Fails] {
             let artifacts = [
-                ("greenshift-handoff", true),
-                (rich, rich_readable),
-                (both, true),
+                ("greenshift-handoff", Download::Works),
+                (rich, rich_download),
+                (both, Download::Works),
             ];
             let published = publish(&workflow, forge, &artifacts);
             assert_published(&published, Some(both), None, &of);
@@ -496,18 +743,25 @@ fn a_failed_poor_jobs_run_that_cannot_be_read_fails_the_publish_job_which_can_ru
         ..
     } in written(&[])
     {
-        // A poor test failed: the job fails, and its run is there all the same.
-        assert!(uploads_after_a_failed_test(&workflow, "poor"), "{of}");
-        // No `if` of a step asks how the poor job ended: `holds` refuses a
-        // term it is not given, and is given none of `needs`.
+        // A poor job that failed a test uploads its run (the test above). No
+        // `if` of a step asks how that job ended: `holds` refuses a term it is
+        // not given, and is given none of `needs`.
         let (both, rich) = (
             run_artifact(&workflow, "poor"),
             run_artifact(&workflow, "rich"),
         );
-        let handoff = ("greenshift-handoff", true);
-        let first = publish(&workflow, forge, &[handoff, (rich, true), (both, false)]);
+        let handoff = ("greenshift-handoff", Download::Works);
+        let first = publish(
+            &workflow,
+            forge,
+            &[handoff, (rich, Download::Works), (both, Download::Fails)],
+        );
         assert_published(&first, None, Some(UNREADABLE), &of);
-        let again = publish(&workflow, forge, &[handoff, (rich, true), (both, true)]);
+        let again = publish(
+            &workflow,
+            forge,
+            &[handoff, (rich, Download::Works), (both, Download::Works)],
+        );
         assert_published(&again, Some(both), None, &of);
     }
 }
@@ -522,10 +776,10 @@ fn with_no_poor_run_uploaded_the_rich_run_is_published_alone_or_fails_when_it_ca
     } in written(&[])
     {
         let rich = run_artifact(&workflow, "rich");
-        let handoff = ("greenshift-handoff", true);
-        let alone = publish(&workflow, forge, &[handoff, (rich, true)]);
+        let handoff = ("greenshift-handoff", Download::Works);
+        let alone = publish(&workflow, forge, &[handoff, (rich, Download::Works)]);
         assert_published(&alone, Some(rich), Some(PARTIAL), &of);
-        let unreadable = publish(&workflow, forge, &[handoff, (rich, false)]);
+        let unreadable = publish(&workflow, forge, &[handoff, (rich, Download::Fails)]);
         assert_published(&unreadable, None, Some(UNREADABLE), &of);
     }
 }
@@ -539,12 +793,54 @@ fn with_no_run_uploaded_the_publish_job_publishes_nothing_and_says_so() {
         ..
     } in written(&[])
     {
-        let none = publish(&workflow, forge, &[("greenshift-handoff", true)]);
+        let none = publish(&workflow, forge, &[("greenshift-handoff", Download::Works)]);
         assert_published(&none, None, Some(NONE), &of);
         // With no artifact at all, Forgejo's list is an error like any other.
         let said = if forge == "forgejo" { UNREADABLE } else { NONE };
         let none = publish(&workflow, forge, &[]);
         assert_published(&none, None, Some(said), &of);
+    }
+}
+
+#[test]
+fn a_download_that_is_never_answered_times_out_and_then_no_history_is_written() {
+    let alone = "Download the rich tests' data alone";
+    for Written {
+        of,
+        forge,
+        workflow,
+        ..
+    } in written(&[])
+    {
+        let (both, rich) = (
+            run_artifact(&workflow, "poor"),
+            run_artifact(&workflow, "rich"),
+        );
+        let handoff = ("greenshift-handoff", Download::Works);
+        for (artifacts, fell_back) in [
+            (
+                &[handoff, (rich, Download::Works), (both, Download::Hangs)][..],
+                false,
+            ),
+            (&[handoff, (rich, Download::Hangs)], true),
+        ] {
+            let published = publish(&workflow, forge, artifacts);
+            assert_published(&published, None, Some(UNREADABLE), &of);
+            let ran = |name: &str| published.ran.iter().any(|step| step == name);
+            assert_eq!(ran(alone), fell_back, "{of}: {:?}", published.ran);
+            assert!(!ran("Validate, merge and publish"), "{of}");
+        }
+    }
+    for Written {
+        of,
+        forge,
+        workflow,
+        ..
+    } in written(&["--single-job"])
+    {
+        let run = run_artifact(&workflow, "test");
+        let published = publish(&workflow, forge, &[(run, Download::Hangs)]);
+        assert_published(&published, None, Some(NONE), &of);
     }
 }
 
@@ -697,6 +993,7 @@ impl Machine {
             .env("RUNNER_TEMP", at("runner-temp"))
             .env("GITHUB_WORKSPACE", at(job))
             .env("GITHUB_SHA", "f".repeat(40))
+            .env("GITHUB_OUTPUT", at("output"))
             .env("GITHUB_REF_NAME", "main")
             .env("HISTORY_REMOTE", at("remote.git"))
             .output()

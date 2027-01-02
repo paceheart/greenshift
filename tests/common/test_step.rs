@@ -60,6 +60,7 @@ pub fn run_test_step(workflow: &serde_json::Value, job: &str, files: &[(&str, &[
         .env("RUNNER_TEMP", &temp)
         .env("GITHUB_WORKSPACE", workspace.path())
         .env("GITHUB_SHA", "f".repeat(40))
+        .env("GITHUB_OUTPUT", workspace.path().join("output"))
         .env("HISTORY_REMOTE", "https://example.invalid/repo.git")
         .env("GREENSHIFT_TEST_ARGV", &argv_file)
         .output()

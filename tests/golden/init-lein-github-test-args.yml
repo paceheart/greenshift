@@ -151,10 +151,15 @@ jobs:
           restore-keys: |
             greenshift-m2-${{ runner.os }}-jdk25-
       - name: Run tests and export data
+        id: tests
         shell: bash
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
         run: |
+          # An earlier job's output can still be here on a runner that is kept.
+          # Once it is gone, what is uploaded is what these tests wrote.
+          rm -rf .greenshift/publish.sqlite .greenshift/handoff
+          echo 'cleared=true' >> "$GITHUB_OUTPUT"
           # From --test-args-file: the arguments for lein test, one per line, blank
           # (empty or whitespace-only) lines skipped, each given as it is.
           args_file='test-selection'
@@ -179,8 +184,9 @@ jobs:
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
             --history-artifact-mode delta --rich-to .greenshift/handoff \
             --commit "$GITHUB_SHA" -- "${args[@]}"
+      # Only once the tests started, or there is no run of theirs to upload.
       - name: Upload SQLite data only
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -191,7 +197,7 @@ jobs:
           retention-days: 1
       # Also when a rich test failed: the poor tests run all the same.
       - name: Upload the split for the poor job
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -259,6 +265,9 @@ jobs:
           key: greenshift-m2-${{ runner.os }}-jdk25-${{ hashFiles('project.clj') }}
           restore-keys: |
             greenshift-m2-${{ runner.os }}-jdk25-
+      - name: Clear an old split
+        shell: bash
+        run: rm -rf .greenshift/handoff
       # After the setup, which may clean ignored files, .greenshift/ among
       # them. Without the split, the job fails here.
       - name: Download the split
@@ -267,8 +276,13 @@ jobs:
           name: greenshift-handoff
           path: .greenshift/handoff
       - name: Run tests and export data
+        id: tests
         shell: bash
         run: |
+          # An earlier job's output can still be here on a runner that is kept.
+          # Once it is gone, what is uploaded is what these tests wrote.
+          rm -rf .greenshift/publish.sqlite
+          echo 'cleared=true' >> "$GITHUB_OUTPUT"
           # From --test-args-file: the arguments for lein test, one per line, blank
           # (empty or whitespace-only) lines skipped, each given as it is.
           args_file='test-selection'
@@ -292,8 +306,9 @@ jobs:
           "$RUNNER_TEMP/greenshift" run lein --poor-from .greenshift/handoff \
             --history-artifact .greenshift/publish.sqlite --history-artifact-mode delta \
             --commit "$GITHUB_SHA" -- "${args[@]}"
+      # Only once the tests started, or there is no run of theirs to upload.
       - name: Upload SQLite data only
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -353,6 +368,8 @@ jobs:
       # re-run can publish it. Whether the poor job passed says neither.
       - name: Download SQLite data
         id: artifact
+        # An artifact server that never answers fails the step too.
+        timeout-minutes: 10
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: greenshift-history
@@ -369,6 +386,7 @@ jobs:
       - name: Download the rich tests' data alone
         id: alone
         if: ${{ steps.both.outputs.run == '' }}
+        timeout-minutes: 10
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: greenshift-history-rich

@@ -326,6 +326,17 @@ one when `poor` uploaded none. It tells the two apart by the run's artifacts,
 not by how `poor` ended: one that failed a test has a run to publish. An
 artifact that is there but cannot be read fails the publisher, which publishes
 nothing: after a partial run, the full one with its history id is refused.
+The pinned download actions, given a name pattern, succeed on an empty list, and
+fail on HTTP 503 after five tries and on 404 at once; a step timeout of ten
+minutes fails one that gets no answer.
+
+A test job uploads only what its own tests wrote. On a runner kept between jobs
+an earlier job's output can still be there, so the test step removes it first
+and then sets its output `cleared`; the uploads run only when that is set, so
+not when the tests never started or the removal failed. Removal keeps one fixed
+path for the run, the upload and the next job. A path fresh for each run would
+have to name the run, the attempt and the job, and would leave a file behind for
+each.
 Both run on pushes and by hand, not on pull requests: pushes to the default
 branch, or to the branches the repository's own test workflows filter their
 pushes to, or that `--branches` names.

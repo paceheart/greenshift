@@ -9,6 +9,8 @@
       # not even the split, Forgejo answers 404, and the job fails too.
       - name: Download SQLite data
         id: artifact
+        # An artifact server that never answers fails the step too.
+        timeout-minutes: 10
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
         with:
           pattern: greenshift-history
@@ -25,6 +27,7 @@
       - name: Download the rich tests' data alone
         id: alone
         if: ${{ steps.both.outputs.run == '' }}
+        timeout-minutes: 10
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
         with:
           pattern: greenshift-history-rich

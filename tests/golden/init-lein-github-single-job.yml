@@ -137,16 +137,22 @@ jobs:
           restore-keys: |
             greenshift-m2-${{ runner.os }}-jdk25-
       - name: Run tests and export data
+        id: tests
         shell: bash
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
         run: |
+          # An earlier job's output can still be here on a runner that is kept.
+          # Once it is gone, what is uploaded is what these tests wrote.
+          rm -rf .greenshift/publish.sqlite
+          echo 'cleared=true' >> "$GITHUB_OUTPUT"
           "$RUNNER_TEMP/greenshift" run lein --history-remote "$HISTORY_REMOTE" \
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
             --history-artifact-mode delta \
             --commit "$GITHUB_SHA"
+      # Only once the tests started, or there is no run of theirs to upload.
       - name: Upload SQLite data only
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -202,6 +208,7 @@ jobs:
       - name: Download SQLite data
         id: artifact
         continue-on-error: true
+        timeout-minutes: 10
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: greenshift-history

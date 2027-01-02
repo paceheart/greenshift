@@ -292,6 +292,7 @@ impl Common<'_> {
                 &[
                     ("@JOB@", "test"),
                     ("@RICH_TO@", ""),
+                    ("@OLD_OUTPUT@", "@RUN_FILE@"),
                     ("@RUN_ARTIFACT@", "greenshift-history"),
                     ("@HAND_ON@\n", ""),
                 ],
@@ -321,6 +322,7 @@ impl Common<'_> {
             &[
                 ("@JOB@", RICH_JOB),
                 ("@RICH_TO@", " --rich-to @HANDOFF@"),
+                ("@OLD_OUTPUT@", "@RUN_FILE@ @HANDOFF@"),
                 ("@RUN_ARTIFACT@", "greenshift-history-rich"),
                 ("@HAND_ON@\n", of.hand_on),
             ],

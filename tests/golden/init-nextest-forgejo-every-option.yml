@@ -175,10 +175,15 @@ jobs:
           echo CARGO_BUILD_JOBS=2 >> "$GITHUB_ENV"
           echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: Run tests and export data
+        id: tests
         shell: bash
         env:
           GREENSHIFT_HISTORY_TOKEN: ${{ github.token }}
         run: |
+          # An earlier job's output can still be here on a runner that is kept.
+          # Once it is gone, what is uploaded is what these tests wrote.
+          rm -rf .greenshift/publish.sqlite .greenshift/handoff
+          echo 'cleared=true' >> "$GITHUB_OUTPUT"
           # From --test-args-file: the arguments for cargo nextest run, one per line, blank
           # (empty or whitespace-only) lines skipped, each given as it is.
           args_file='ci/nextest-args'
@@ -203,8 +208,9 @@ jobs:
             --history-cache-dir .greenshift/cache --history-artifact .greenshift/publish.sqlite \
             --history-artifact-mode delta --rich-to .greenshift/handoff \
             --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}"
+      # Only once the tests started, or there is no run of theirs to upload.
       - name: Upload SQLite data only
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
         with:
@@ -214,7 +220,7 @@ jobs:
           retention-days: 1
       # Also when a rich test failed: the poor tests run all the same.
       - name: Upload the split for the poor job
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
         with:
@@ -296,6 +302,9 @@ jobs:
         run: |
           echo CARGO_BUILD_JOBS=2 >> "$GITHUB_ENV"
           echo CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - name: Clear an old split
+        shell: bash
+        run: rm -rf .greenshift/handoff
       # After the setup, which may clean ignored files, .greenshift/ among
       # them. Without the split, the job fails here.
       - name: Download the split
@@ -304,8 +313,13 @@ jobs:
           name: greenshift-handoff
           path: .greenshift/handoff
       - name: Run tests and export data
+        id: tests
         shell: bash
         run: |
+          # An earlier job's output can still be here on a runner that is kept.
+          # Once it is gone, what is uploaded is what these tests wrote.
+          rm -rf .greenshift/publish.sqlite
+          echo 'cleared=true' >> "$GITHUB_OUTPUT"
           # From --test-args-file: the arguments for cargo nextest run, one per line, blank
           # (empty or whitespace-only) lines skipped, each given as it is.
           args_file='ci/nextest-args'
@@ -329,8 +343,9 @@ jobs:
           "$RUNNER_TEMP/greenshift" run nextest --poor-from .greenshift/handoff \
             --history-artifact .greenshift/publish.sqlite --history-artifact-mode delta \
             --commit "$GITHUB_SHA" -- --no-fail-fast "${args[@]}"
+      # Only once the tests started, or there is no run of theirs to upload.
       - name: Upload SQLite data only
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4: v4.3.1, GHES check disabled
         with:
@@ -390,6 +405,8 @@ jobs:
       # not even the split, Forgejo answers 404, and the job fails too.
       - name: Download SQLite data
         id: artifact
+        # An artifact server that never answers fails the step too.
+        timeout-minutes: 10
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
         with:
           pattern: greenshift-history
@@ -406,6 +423,7 @@ jobs:
       - name: Download the rich tests' data alone
         id: alone
         if: ${{ steps.both.outputs.run == '' }}
+        timeout-minutes: 10
         uses: https://code.forgejo.org/forgejo/download-artifact@d8d0a99033603453ad2255e58720b460a0555e1e # v4: v4.1.4, GHES check disabled
         with:
           pattern: greenshift-history-rich

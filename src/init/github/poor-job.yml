@@ -20,6 +20,9 @@
         run: |
 @INSTALL@
 @TOOLCHAIN@
+      - name: Clear an old split
+        shell: bash
+        run: rm -rf .greenshift/handoff
       # After the setup, which may clean ignored files, .greenshift/ among
       # them. Without the split, the job fails here.
       - name: Download the split
@@ -28,15 +31,21 @@
           name: greenshift-handoff
           path: .greenshift/handoff
       - name: Run tests and export data
+        id: tests
 @WORKING_DIRECTORY@
         shell: bash
         run: |
+          # An earlier job's output can still be here on a runner that is kept.
+          # Once it is gone, what is uploaded is what these tests wrote.
+          rm -rf @RUN_FILE@
+          echo 'cleared=true' >> "$GITHUB_OUTPUT"
 @READ_TEST_ARGS@
           "$RUNNER_TEMP/greenshift" run @BACKEND@ --poor-from @HANDOFF@ \
             --history-artifact @RUN_FILE@ --history-artifact-mode delta \
             --commit "$GITHUB_SHA"@RUN_ARGS@@TEST_ARGS@
+      # Only once the tests started, or there is no run of theirs to upload.
       - name: Upload SQLite data only
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outputs.cleared == 'true' }}
         continue-on-error: true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
