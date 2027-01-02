@@ -16,6 +16,9 @@ use std::time::Instant;
 
 use rusqlite::Connection;
 
+#[path = "run_lein/two_jobs.rs"]
+mod two_jobs;
+
 /// A turn to run lein: held until dropped. One test holds it at a time,
 /// in this process or another.
 struct Turn(#[allow(dead_code)] std::fs::File);

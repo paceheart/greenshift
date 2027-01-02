@@ -90,8 +90,8 @@ fn test_record_identical_execution_reports_create_distinct_unkeyed_observations(
     ]);
     // The real runner adapter must record executions, not import retries.
     // Keep the file bytes and commit identical across both calls.
-    record(&opts, "nextest", std::slice::from_ref(&file));
-    record(&opts, "nextest", std::slice::from_ref(&file));
+    record(&opts, "nextest", std::slice::from_ref(&file), Part::Whole);
+    record(&opts, "nextest", std::slice::from_ref(&file), Part::Whole);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), xml);
     let connection = rusqlite::Connection::open(database).unwrap();
     let counts: (i64, i64, i64, i64) = connection
@@ -177,6 +177,34 @@ fn run_takes_options_and_arguments_after_a_separator() {
         Some("topic")
     );
     assert_eq!(options(&["--tag", "v1.2.0"]).tag.as_deref(), Some("v1.2.0"));
+}
+
+#[test]
+fn one_group_needs_a_commit_and_the_poor_one_takes_no_history_to_plan_from() {
+    let refuses = |args: &[&str]| {
+        for runner in ["nextest", "lein"] {
+            let run = ["greenshift", "run", runner];
+            assert!(parse(run.iter().chain(args)).is_err(), "{runner} {args:?}");
+        }
+    };
+    refuses(&["--rich-to", "d"]);
+    refuses(&["--poor-from", "d"]);
+    let commit = ["--commit", "abcdef1"];
+    refuses(&[&commit[..], &["--rich-to", "d", "--poor-from", "d"]].concat());
+    for planning in [
+        ["--min-runs", "3"],
+        ["--coverage", "90"],
+        ["--confidence", "90"],
+        ["--estimator", "wilson"],
+        ["--history-remote", "r"],
+        ["--history-cache-dir", "c"],
+    ] {
+        refuses(&[&commit[..], &["--poor-from", "d"], &planning].concat());
+        let rich = options(&[&commit[..], &["--rich-to", "d"], &planning].concat());
+        assert_eq!(rich.rich_to.as_deref(), Some(Path::new("d")));
+    }
+    let poor = options(&[&commit[..], &["--poor-from", "d", "--source", "ci"]].concat());
+    assert_eq!(poor.poor_from.as_deref(), Some(Path::new("d")));
 }
 
 /// A backend that fails the test if the run gets as far as listing or
@@ -322,7 +350,7 @@ fn a_delta_artifact_at_an_absent_store_sidecar_path_is_not_written() {
     )
     .unwrap();
     let opts = options(&["--db", db.to_str().unwrap(), "--branch", "fixture"]);
-    let history_id = record(&opts, "nextest", std::slice::from_ref(&file)).unwrap();
+    let history_id = record(&opts, "nextest", std::slice::from_ref(&file), Part::Whole).unwrap();
     for suffix in ["-journal", "-wal", "-shm"] {
         let sidecar = sidecar(&db, suffix);
         let opts = options(&[

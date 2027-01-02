@@ -522,6 +522,27 @@ pub struct RunOptions {
     /// on. A file there of the same name is replaced; others are left.
     #[arg(long, value_name = "DIR")]
     pub junit_dir: Option<PathBuf>,
+
+    /// Run only the rich tests, record them as a partial run, and write the
+    /// plan and their results to DIR (created if missing, else empty) for a
+    /// later --poor-from. The exit status is the rich group's.
+    #[arg(
+        long,
+        value_name = "DIR",
+        requires = "commit",
+        conflicts_with = "poor_from"
+    )]
+    pub rich_to: Option<PathBuf>,
+
+    /// Run only the poor tests of the plan --rich-to wrote to DIR, and record
+    /// both groups as one run. Nothing is planned, so the options that choose
+    /// or restore the history to plan from are refused. The plan must be of
+    /// this commit, source and runner, and name exactly the tests listed now.
+    /// The exit status is the poor group's.
+    #[arg(long, value_name = "DIR", requires = "commit",
+          conflicts_with_all = ["min_runs", "coverage", "confidence", "estimator",
+                                "history_remote", "history_cache_dir"])]
+    pub poor_from: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -1513,7 +1534,7 @@ pub fn show_warning(err: &anyhow::Error) {
 /// Parse every file first, so a bad file leaves the store untouched, then
 /// record them all in one transaction.
 pub fn ingest(args: &IngestArgs) -> anyhow::Result<()> {
-    record_reports(args, true).map(|_| ())
+    record_reports(args, Recording::Import).map(|_| ())
 }
 
 /// A real execution is a new observation even when its reports are identical.
@@ -1521,13 +1542,33 @@ pub fn ingest(args: &IngestArgs) -> anyhow::Result<()> {
 /// deduplicates against an existing run, so `record_reports` cannot return
 /// `None` here; the error exists only to keep this total if that changes.
 pub(crate) fn record_execution(args: &IngestArgs) -> anyhow::Result<String> {
-    record_reports(args, false)?
+    record_reports(args, Recording::Execution)?
         .ok_or_else(|| anyhow::anyhow!("an execution was not recorded as a new run"))
+}
+
+/// Record an execution as [`record_execution`] does, with the history id
+/// `history_id`, in place of the partial run that has it; see
+/// [`Store::complete_run`].
+pub(crate) fn complete_execution(args: &IngestArgs, history_id: &str) -> anyhow::Result<String> {
+    record_reports(args, Recording::Completion(history_id))?
+        .ok_or_else(|| anyhow::anyhow!("an execution was not recorded as a new run"))
+}
+
+/// How reports are recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recording<'a> {
+    /// Keyed by their bytes, so once.
+    Import,
+    /// As a new run.
+    Execution,
+    /// As the run with this history id, in place of a partial one.
+    Completion(&'a str),
 }
 
 /// Record the reports, returning the new run's history id, or `None` when a
 /// keyed import was already recorded.
-fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<String>> {
+fn record_reports(args: &IngestArgs, how: Recording<'_>) -> anyhow::Result<Option<String>> {
+    let keyed = how == Recording::Import;
     let mut cases = Vec::new();
     let mut files = Vec::new();
     let mut keys = HashSet::new();
@@ -1599,6 +1640,8 @@ fn record_reports(args: &IngestArgs, keyed: bool) -> anyhow::Result<Option<Strin
                 return Ok(None);
             }
         }
+    } else if let Recording::Completion(history_id) = how {
+        store.complete_run(&run, history_id, &cases)?
     } else {
         store.record_run(&run, &cases)?
     };
